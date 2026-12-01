@@ -26,8 +26,8 @@ use crate::metaslab::MetaslabLayout;
 use crate::types::Epoch;
 use crate::types::MetaslabIdx;
 use crate::vdev::Topology;
+use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::types::{Domain, Grant};
@@ -107,7 +107,7 @@ impl crate::types::FenceObserver for ServerFence {
 #[derive(Debug, Default)]
 #[cfg(not(target_arch = "wasm32"))]
 pub struct ServerFence {
-    inner: std::sync::Mutex<FenceInner>,
+    inner: parking_lot::Mutex<FenceInner>,
 }
 
 #[derive(Debug, Default)]
@@ -187,10 +187,10 @@ impl FenceInner {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ServerFence {
-    fn lock(&self) -> std::sync::MutexGuard<'_, FenceInner> {
-        // Nothing panics under this lock; a poisoned one still holds a
-        // consistent state (every update is a single assignment).
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> parking_lot::MutexGuard<'_, FenceInner> {
+        // (Never poisoned: see H-28. Nothing panics under it anyway, and
+        // every update is a single assignment.)
+        self.inner.lock()
     }
 
     /// A fence that has done its startup (tests, and servers of raw disks
@@ -473,26 +473,20 @@ impl ClientFence {
 
     /// Metaslab `idx` is lent to this client's writer at `epoch`.
     pub fn set_lent(&self, idx: MetaslabIdx, epoch: Epoch) {
-        self.metaslabs
-            .write()
-            .unwrap()
-            .insert(idx, Stamp::Lent(epoch));
+        self.metaslabs.write().insert(idx, Stamp::Lent(epoch));
     }
 
     /// Metaslab `idx` was returned to this client's committer at `epoch`.
     pub fn set_returned(&self, idx: MetaslabIdx, epoch: Epoch) {
-        self.metaslabs
-            .write()
-            .unwrap()
-            .insert(idx, Stamp::Returned(epoch));
+        self.metaslabs.write().insert(idx, Stamp::Returned(epoch));
     }
 
     pub fn clear_metaslab(&self, idx: MetaslabIdx) {
-        self.metaslabs.write().unwrap().remove(&idx);
+        self.metaslabs.write().remove(&idx);
     }
 
     pub fn set_map(&self, map: FenceMap) {
-        *self.map.write().unwrap() = Some(map);
+        *self.map.write() = Some(map);
     }
 
     /// The stamp for raw block `block` of pool leaf `disk`.
@@ -532,8 +526,8 @@ impl ClientFence {
         count: u32,
     ) -> Vec<(RawDiskBlock, u32, Stamp)> {
         let pool = Stamp::Pool(self.pool_epoch());
-        let ms = self.metaslabs.read().unwrap();
-        let map = self.map.read().unwrap();
+        let ms = self.metaslabs.read();
+        let map = self.map.read();
         let (false, Some(map), Some(disk)) = (ms.is_empty(), map.as_ref(), disk) else {
             return vec![(block, count, pool)];
         };

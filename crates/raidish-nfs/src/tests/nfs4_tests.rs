@@ -750,20 +750,20 @@ use super::{Server, V4Cluster, V4Forward, V4Forwarded};
 /// the client records.
 #[derive(Default)]
 struct TestCluster {
-    owner: std::sync::Mutex<Option<String>>,
-    servers: std::sync::Mutex<std::collections::HashMap<String, Arc<Server<Pool, Committer>>>>,
-    records: std::sync::Mutex<std::collections::BTreeSet<Vec<u8>>>,
+    owner: parking_lot::Mutex<Option<String>>,
+    servers: parking_lot::Mutex<std::collections::HashMap<String, Arc<Server<Pool, Committer>>>>,
+    records: parking_lot::Mutex<std::collections::BTreeSet<Vec<u8>>>,
     locations: Vec<String>,
-    devices: std::sync::Mutex<Vec<super::Device>>,
+    devices: parking_lot::Mutex<Vec<super::Device>>,
 }
 
 #[async_trait::async_trait]
 impl V4Cluster for TestCluster {
     fn owner(&self) -> Option<String> {
-        self.owner.lock().unwrap().clone()
+        self.owner.lock().clone()
     }
     async fn forward(&self, node: &str, req: &V4Forward) -> Result<V4Forwarded, String> {
-        let s = self.servers.lock().unwrap().get(node).cloned();
+        let s = self.servers.lock().get(node).cloned();
         match s {
             Some(s) => Ok(s.serve_forward(req.clone()).await),
             None => Err(format!("no node {}", node)),
@@ -773,10 +773,10 @@ impl V4Cluster for TestCluster {
         self.locations.clone()
     }
     fn devices(&self) -> Vec<super::Device> {
-        self.devices.lock().unwrap().clone()
+        self.devices.lock().clone()
     }
     async fn record(&self, client: &[u8], present: bool) -> Result<(), String> {
-        let mut r = self.records.lock().unwrap();
+        let mut r = self.records.lock();
         if present {
             r.insert(client.to_vec());
         } else {
@@ -789,15 +789,15 @@ impl V4Cluster for TestCluster {
 impl TestCluster {
     /// Make `node` the state owner (the other, a follower).
     fn hand_to(&self, node: &str) {
-        let records: Vec<Vec<u8>> = self.records.lock().unwrap().iter().cloned().collect();
-        for (n, s) in self.servers.lock().unwrap().iter() {
+        let records: Vec<Vec<u8>> = self.records.lock().iter().cloned().collect();
+        for (n, s) in self.servers.lock().iter() {
             if n == node {
                 s.become_owner(records.clone());
             } else {
                 s.become_follower();
             }
         }
-        *self.owner.lock().unwrap() = Some(node.into());
+        *self.owner.lock() = Some(node.into());
     }
 }
 
@@ -824,7 +824,7 @@ async fn two_nodes(
         )
         .await
         .unwrap();
-        cluster.servers.lock().unwrap().insert(node.into(), server);
+        cluster.servers.lock().insert(node.into(), server);
         addrs.push(addr);
     }
     cluster.hand_to("a");
@@ -860,7 +860,7 @@ async fn state_lives_on_the_owner() {
     let (cluster, on_a, on_b) = two_nodes(fs.clone()).await;
     let mut x = V4::connect(on_b, "client-x").await;
     let mut y = V4::connect(on_a, "client-y").await;
-    assert_eq!(cluster.records.lock().unwrap().len(), 2, "both recorded");
+    assert_eq!(cluster.records.lock().len(), 2, "both recorded");
 
     // x opens and locks through b.
     let res = x
@@ -1302,7 +1302,7 @@ async fn flexfiles_layouts_point_at_every_node() {
     .await
     .unwrap();
     let (cluster, on_a, on_b) = two_nodes(fs.clone()).await;
-    *cluster.devices.lock().unwrap() = [(0, "a", on_a), (1, "b", on_b)]
+    *cluster.devices.lock() = [(0, "a", on_a), (1, "b", on_b)]
         .iter()
         .map(|(id, node, addr)| super::Device {
             id: *id,
@@ -1440,11 +1440,11 @@ async fn flexfiles_layouts_point_at_every_node() {
         }))
         .await;
     assert_eq!(res.status, 0);
-    let owner = cluster.servers.lock().unwrap()["a"].clone();
+    let owner = cluster.servers.lock()["a"].clone();
     let id = fs.file_id(Path::new("f")).await.unwrap();
     assert!(!owner.st().has_layout(cid, id));
     // Layouts on a non-cluster server: unavailable.
-    *cluster.devices.lock().unwrap() = Vec::new();
+    *cluster.devices.lock() = Vec::new();
     let res = x.call(layoutget(1, sx)).await;
     assert_eq!(res.status, err::LAYOUTUNAVAILABLE);
 }

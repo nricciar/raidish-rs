@@ -29,6 +29,14 @@
 //!
 //! The preambles carry this protocol's version (`/2`); a node answers one
 //! of another version with `ERR`, naming its own.
+//!
+//! Resending is only safe if the copy on the old connection can't land
+//! after it: a request may still be unread on a socket the proxy gave up
+//! on, or running on the writer. So the writer answers a node's new
+//! connection to a volume only once that node's previous one to it has
+//! stopped reading requests and finished running those it started (H-15,
+//! see `Fences`): anything resent then runs after whatever the old one
+//! got to.
 
 use crate::api_types::Role;
 use crate::fs::FileSystemError;
@@ -40,13 +48,14 @@ use crate::types::DatasetName;
 use crate::types::Epoch;
 use crate::volume_io::{SwitchableIo, VolumeIo};
 use async_trait::async_trait;
+use parking_lot::Mutex as SyncMutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// The peer I/O port, unless configured otherwise.
@@ -116,10 +125,12 @@ pub async fn serve(
     volumes: Arc<dyn PeerVolumes>,
     conns: Option<Arc<crate::http::Connections>>,
 ) {
+    let fences = Arc::new(Fences::default());
     crate::net::accept_loop(listener, "peer-io", move |sock, peer| {
         let (tls, volumes, conns) = (tls.clone(), volumes.clone(), conns.clone());
+        let fences = fences.clone();
         async move {
-            if let Err(e) = serve_conn(sock, tls, volumes, conns.as_deref()).await {
+            if let Err(e) = serve_conn(sock, tls, volumes, conns.as_deref(), &fences).await {
                 eprintln!("peer-io: {}: {}", peer, e);
             }
         }
@@ -132,11 +143,13 @@ async fn serve_conn(
     tls: TlsAcceptor,
     volumes: Arc<dyn PeerVolumes>,
     conns: Option<&crate::http::Connections>,
+    fences: &Fences,
 ) -> std::io::Result<()> {
     let tls = crate::net::tls_accept(&tls, sock).await?;
     if crate::tls::peer_role(&tls) != Some(Role::Node) {
         return Ok(()); // only nodes proxy volumes
     }
+    let peer = crate::tls::peer_name(&tls).unwrap_or_default();
     let tls = crate::net::revocable(tls, conns);
     let (rd, mut wr) = tokio::io::split(tls);
     let mut rd = BufReader::new(rd);
@@ -194,6 +207,9 @@ async fn serve_conn(
         wr.flush().await?;
         return Ok(());
     };
+    // Before the export is looked at (whose hold would keep it from closing
+    // meanwhile): the peer's earlier connection to the volume is done.
+    let fenced = fences.admit(&peer, &volume).await;
     let export = match volumes.export(&volume, epoch) {
         Ok(e) => e,
         Err(why) => {
@@ -206,7 +222,61 @@ async fn serve_conn(
     wr.write_all(format!("OK {} {}\n", export.size, export.from).as_bytes())
         .await?;
     wr.flush().await?;
-    crate::nbd::serve_requests(rd, wr, &volume, export.io, export.session).await
+    crate::nbd::serve_requests(rd, wr, &volume, export.io, export.session, Some(fenced)).await
+}
+
+/// Each peer node's latest connection to each volume (H-15, see the module
+/// docs). A slot is held while a new connection waits for the one before it.
+#[derive(Default)]
+struct Fences(SyncMutex<HashMap<(String, DatasetName), Slot>>);
+
+/// A peer's latest connection to a volume, if it has one.
+type Slot = Arc<Mutex<Option<Fence>>>;
+
+/// A connection's fence, as the next one sees it: told to `stop`, it has
+/// stopped when every sender of `busy` is gone (see `nbd::Fenced`).
+struct Fence {
+    stop: watch::Sender<bool>,
+    busy: mpsc::Receiver<()>,
+}
+
+impl Fences {
+    /// Stop `peer`'s previous connection to `volume` and wait until nothing
+    /// it started is still running; then this one is the latest.
+    async fn admit(&self, peer: &str, volume: &DatasetName) -> crate::nbd::Fenced {
+        let slot = self
+            .0
+            .lock()
+            .entry((peer.to_string(), volume.clone()))
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().await;
+        if let Some(mut old) = slot.take() {
+            old.stop.send_replace(true);
+            let started = Instant::now();
+            loop {
+                // Never given up on: answering before the old requests are
+                // done is the very race this prevents.
+                match tokio::time::timeout(CONNECT_TIMEOUT, old.busy.recv()).await {
+                    Ok(_) => break, // nothing sends: every sender is gone
+                    Err(_) => eprintln!(
+                        "peer-io: '{}': {}'s new connection still waiting ({:?}) for \
+                         requests on its previous one to finish",
+                        volume,
+                        peer,
+                        started.elapsed()
+                    ),
+                }
+            }
+        }
+        let (stop, stopped) = watch::channel(false);
+        let (busy, done) = mpsc::channel(1);
+        *slot = Some(Fence { stop, busy: done });
+        crate::nbd::Fenced {
+            stop: stopped,
+            busy,
+        }
+    }
 }
 
 pub async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(rd: &mut R) -> std::io::Result<String> {
@@ -271,21 +341,21 @@ struct Conn {
     from: Epoch,
     writer: Mutex<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
     /// Requests sent and not answered: handle → (read length, reply).
-    pending: StdMutex<HashMap<u64, (Option<u32>, oneshot::Sender<Reply>)>>,
+    pending: SyncMutex<HashMap<u64, (Option<u32>, oneshot::Sender<Reply>)>>,
     next: AtomicU64,
     dead: AtomicBool,
     /// The task reading replies: stopped on `kill`, so the stream's read
     /// half goes with it (the write half goes with the last `Arc`, and
     /// nothing is written once dead), not left open until a timeout.
-    reader: StdMutex<Option<tokio::task::AbortHandle>>,
+    reader: SyncMutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl Conn {
     /// Fail everything pending: the connection is gone.
     fn kill(&self) {
         self.dead.store(true, Ordering::SeqCst);
-        self.pending.lock().unwrap().clear(); // dropped senders: the waiters see it
-        if let Some(r) = self.reader.lock().unwrap().take() {
+        self.pending.lock().clear(); // dropped senders: the waiters see it
+        if let Some(r) = self.reader.lock().take() {
             r.abort();
         }
     }
@@ -322,7 +392,7 @@ impl Durability {
 
 /// A volume's I/O, proxied to its writer on another node.
 pub struct PeerIo {
-    durability: StdMutex<Durability>,
+    durability: SyncMutex<Durability>,
     volume: DatasetName,
     connector: TlsConnector,
     locate: Arc<dyn Locate>,
@@ -406,7 +476,7 @@ impl PeerIo {
     /// acknowledged and nobody flushed are lost, unless `c` took the
     /// volume over from that writer cleanly.
     fn reached(&self, c: &Conn) {
-        let mut d = self.durability.lock().unwrap();
+        let mut d = self.durability.lock();
         if d.epoch == c.epoch {
             return;
         }
@@ -428,7 +498,7 @@ impl PeerIo {
     /// if this proxy is retired for a writer that didn't take over cleanly,
     /// they're lost. Ask once nothing is in flight (after `pause_owned`).
     pub fn unflushed(&self) -> bool {
-        let d = self.durability.lock().unwrap();
+        let d = self.durability.lock();
         d.lost || d.acked > d.flushed
     }
 
@@ -436,7 +506,7 @@ impl PeerIo {
     /// `unflushed`): what a clean takeover must still report.
     #[cfg(test)]
     pub fn lost(&self) -> bool {
-        self.durability.lock().unwrap().lost
+        self.durability.lock().lost
     }
 
     /// Whether a clean handoff from the writer at `from` still owes a
@@ -447,7 +517,7 @@ impl PeerIo {
     /// cleanly from theirs is a hop further back than a proxy knows: count
     /// them lost, which fails safe.) Ask once nothing is in flight.
     pub fn owed_on_handoff(&self, from: Epoch) -> bool {
-        let d = self.durability.lock().unwrap();
+        let d = self.durability.lock();
         d.lost || (d.epoch != from && d.acked > d.flushed)
     }
 
@@ -472,10 +542,10 @@ impl PeerIo {
             epoch,
             from,
             writer: Mutex::new(wr),
-            pending: StdMutex::new(HashMap::new()),
+            pending: SyncMutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             dead: AtomicBool::new(false),
-            reader: StdMutex::new(None),
+            reader: SyncMutex::new(None),
         });
         let c = conn.clone();
         let reader = tokio::spawn(async move {
@@ -486,7 +556,7 @@ impl PeerIo {
             }
             c.kill();
         });
-        *conn.reader.lock().unwrap() = Some(reader.abort_handle());
+        *conn.reader.lock() = Some(reader.abort_handle());
         if conn.dead.load(Ordering::SeqCst) {
             // Died before the handle was stored: stop it now.
             reader.abort();
@@ -508,9 +578,9 @@ impl PeerIo {
         let handle = conn.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         let read_len = (cmd == NBD_CMD_READ).then_some(len);
-        conn.pending.lock().unwrap().insert(handle, (read_len, tx));
+        conn.pending.lock().insert(handle, (read_len, tx));
         if conn.dead.load(Ordering::SeqCst) {
-            conn.pending.lock().unwrap().remove(&handle);
+            conn.pending.lock().remove(&handle);
             return Err(None);
         }
         let mut msg = Vec::with_capacity(28 + data.len());
@@ -526,7 +596,7 @@ impl PeerIo {
             // Killed while this waited for the stream: a frame cut short
             // may be on it, so nothing more may follow.
             if conn.dead.load(Ordering::SeqCst) {
-                conn.pending.lock().unwrap().remove(&handle);
+                conn.pending.lock().remove(&handle);
                 return Err(None);
             }
             // Dropped mid-write (a caller giving up), the stream would hold
@@ -579,12 +649,12 @@ impl PeerIo {
             let attempt = async {
                 let conn = self.conn().await.map_err(|e| (None, e))?;
                 // What a flush sent now covers (acknowledged before it).
-                let covers = self.durability.lock().unwrap().acked;
+                let covers = self.durability.lock().acked;
                 let r = self
                     .send(&conn, cmd, offset, len, data)
                     .await
                     .map_err(|e| (e, String::from("connection lost")))?;
-                let mut d = self.durability.lock().unwrap();
+                let mut d = self.durability.lock();
                 if cmd == NBD_CMD_FLUSH {
                     if d.epoch == conn.epoch {
                         d.flushed = d.flushed.max(covers);
@@ -664,7 +734,7 @@ async fn read_replies<R: tokio::io::AsyncRead + Unpin>(
         }
         let error = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
         let handle = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
-        let Some((read_len, tx)) = conn.pending.lock().unwrap().remove(&handle) else {
+        let Some((read_len, tx)) = conn.pending.lock().remove(&handle) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("reply for unknown handle {}", handle),
@@ -710,7 +780,7 @@ impl VolumeIo for PeerIo {
     }
     async fn flush(&self) -> Result<(), FileSystemError> {
         self.call(NBD_CMD_FLUSH, 0, 0, &[]).await?;
-        let lost = std::mem::take(&mut self.durability.lock().unwrap().lost);
+        let lost = std::mem::take(&mut self.durability.lock().lost);
         self.lost_result(lost)
     }
     /// What this node has to commit for the volume: nothing (the writer
@@ -721,7 +791,7 @@ impl VolumeIo for PeerIo {
     /// (structural triage I-24 review).
     async fn sync(&self) -> Result<(), FileSystemError> {
         self.call(NBD_CMD_FLUSH, 0, 0, &[]).await?;
-        let lost = self.durability.lock().unwrap().lost;
+        let lost = self.durability.lock().lost;
         self.lost_result(lost)
     }
     fn retired(&self) -> bool {

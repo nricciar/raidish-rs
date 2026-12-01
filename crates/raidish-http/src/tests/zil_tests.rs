@@ -13,7 +13,7 @@ use crate::types::Txg;
 use crate::types::{Epoch, Holding, LeaseRef, MetaslabIdx};
 use crate::vdev::Pool;
 use crate::zil::*;
-use raidish_core::role::WriterFs;
+use raidish_core::role::{CommitterFs, WriterFs};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +159,6 @@ async fn cursor<R: raidish_core::role::Role>(fs: &FileSystem<Pool, R>) -> Option
         .unwrap()
         .cursor
         .lock()
-        .unwrap()
         .clone()
 }
 
@@ -295,7 +294,7 @@ async fn a_commit_rotates_the_log_and_the_space_adds_up() {
     // Gone from the writer, log cursor and all: it can't even be opened
     // there any more (structural triage I-23).
     assert!(w.fs.open_dataset(&dsn("a")).await.is_err());
-    assert!(!w.fs.open_datasets.lock().unwrap().contains_key("a"));
+    assert!(!w.fs.open_datasets.lock().contains_key("a"));
     assert!(s.committer.fs().dataset_logs().await.unwrap().is_empty());
     w.fs.return_metaslabs().await;
     assert_clean(&s).await;
@@ -360,7 +359,7 @@ async fn no_acknowledgement_without_a_fresh_lease() {
 
 /// Make the `ds/a` lease look as if it expired `ago_ms` ago.
 fn expire_volume_lease(s: &Setup, ago_ms: u64) {
-    let mut state = s.auth.0.lock().unwrap();
+    let mut state = s.auth.0.lock();
     let l = state.leases.get_mut(&dataset_resource("a")).unwrap();
     l.expires_ms = crate::cluster::now_ms() - ago_ms;
 }
@@ -646,19 +645,33 @@ async fn a_faulted_pool_keeps_the_log_for_later() {
     w.fs.flush().await.unwrap();
     w.die(&s).await;
 
-    // More disks need a resilver than raidz2 can cover: unreadable records
-    // would look like the end of the log, so nothing is replayed (or dropped).
-    let disks = s.committer.fs().disk_count();
-    for d in 0..3 {
-        s.committer
-            .fs()
-            .mark_degraded(PoolDiskIdx::new(d).unwrap(), Txg::from_raw(1));
-    }
-    s.committer.reclaim().await;
-    assert_eq!(s.committer.fs().dataset_logs().await.unwrap().len(), 1);
+    // A disk unavailable and two more awaiting a resilver: a record the
+    // two missed is on too few disks raidz2 can read, and an unreadable
+    // record would look like the end of the log. Nothing is replayed (or
+    // dropped).
+    let mark = |fs: &CommitterFs<Pool>, ds: &[usize]| {
+        for &d in ds {
+            fs.mark_degraded(PoolDiskIdx::new(d).unwrap(), Txg::from_raw(1));
+        }
+    };
+    let logs = s.committer.fs().dataset_logs().await.unwrap();
+    assert_eq!(logs.len(), 1);
+    let short = FileSystem::load(s.pool.dev_without(&[0]).await)
+        .await
+        .unwrap();
+    mark(&short, &[1, 2]);
+    assert!(matches!(
+        short.replay_dataset_log(&logs[0].0, &logs[0].1).await,
+        Err(FileSystemError::Unavailable(_))
+    ));
+    drop(short);
+    assert_eq!(s.committer.fs().dataset_logs().await.unwrap(), logs);
 
-    // Resilvered: now it's replayed.
-    *s.committer.fs().degraded.lock().unwrap() = vec![None; disks];
+    // H-29: every disk awaiting a resilver, but all online. A record is
+    // stale on at most two of them (it was acknowledged only once three
+    // took it), so it's read whichever two: replayed, not kept until a
+    // resilver that may itself be waiting on this replay.
+    mark(s.committer.fs(), &[0, 1, 2, 3, 4]);
     s.committer.reclaim().await;
     assert!(s.committer.fs().dataset_logs().await.unwrap().is_empty());
     let fresh = s.pool.load().await;
@@ -690,14 +703,14 @@ async fn a_writer_heals_what_a_disk_missed_in_its_lent_space() {
         .unwrap();
     a.sync().await.unwrap();
     assert!(s.committer.fs().degraded_disks()[1].is_some());
-    let lent = a.writer_state().lent.lock().unwrap().clone();
+    let lent = a.writer_state().lent.lock().clone();
     assert!(!lent.is_empty());
 
     // The same writer, once it reaches disk 1 again, repairs its lent space.
     let b = FileSystem::load_writer(s.pool.dev().await, sink())
         .await
         .unwrap();
-    b.writer_state().lent.lock().unwrap().extend(lent);
+    b.writer_state().lent.lock().extend(lent);
     let report = b.heal_lent().await.unwrap().expect("a heal pass");
     assert!(report.repaired() > 0, "{}", report);
     assert!(report.is_clean(), "{}", report);
@@ -723,8 +736,8 @@ async fn a_failed_disk_flush_leaves_no_gap_before_later_records() {
         .await
         .unwrap();
     let cursor = |fs: &FileSystem<FaultyDev<Pool>, _>| {
-        let vol = fs.open_datasets.lock().unwrap().get("a").cloned().unwrap();
-        vol.cursor.lock().unwrap().clone()
+        let vol = fs.open_datasets.lock().get("a").cloned().unwrap();
+        vol.cursor.lock().clone()
     };
 
     fs.block_write(&dsn("a"), 0, &pattern(300_000, 1))
@@ -1049,7 +1062,6 @@ async fn kv_cursor<R: raidish_core::role::Role>(fs: &FileSystem<Pool, R>) -> Opt
         .unwrap()
         .cursor
         .lock()
-        .unwrap()
         .clone()
 }
 
@@ -1236,12 +1248,12 @@ async fn committed_kv_operations_leave_the_queue() {
     }
     // No writer: nothing logs them, a commit has them.
     let ds = fs.open_dataset(&dsn("k")).await.unwrap();
-    assert_eq!(ds.obj.dirty.lock().unwrap().ops.len(), 50);
+    assert_eq!(ds.obj.dirty.lock().ops.len(), 50);
     fs.sync().await.unwrap();
-    assert!(ds.obj.dirty.lock().unwrap().ops.is_empty());
+    assert!(ds.obj.dirty.lock().ops.is_empty());
     // A delete of nothing changes nothing, so it queues nothing.
     fs.kv_delete(&dsn("k"), b"absent").await.unwrap();
-    assert!(ds.obj.dirty.lock().unwrap().ops.is_empty());
+    assert!(ds.obj.dirty.lock().ops.is_empty());
 }
 
 #[tokio::test]
@@ -1276,7 +1288,7 @@ async fn misses_no_commit_carried_are_reported_on_their_own() {
         .await
         .unwrap();
     assert!(fs.unaccounted_misses()[2]);
-    *s.committer.fs().degraded.lock().unwrap() = vec![None; s.committer.fs().disk_count()];
+    *s.committer.fs().degraded.lock() = vec![None; s.committer.fs().disk_count()];
     fs.writer_report_misses(&vol).await.unwrap();
     assert!(txg(&s).await > before, "committed");
     assert!(!fs.unaccounted_misses()[2]);
@@ -1389,7 +1401,6 @@ async fn h2_a_failed_replay_leaves_no_partial_dirty_records() {
             .unwrap()
             .log
             .lock()
-            .unwrap()
             .clone()
             .unwrap();
     w.die(&s).await;
@@ -1418,4 +1429,57 @@ async fn h2_a_failed_replay_leaves_no_partial_dirty_records() {
         .unwrap();
     let fresh = s.pool.load().await;
     assert_eq!(read(&fresh, 48 * 1024, 1000).await, vec![0u8; 1000]);
+}
+
+/// H-11 step 2 / I-30 lock order: replay takes the dataset's operations lock
+/// before the commit lock, like `recv_frames` (which commits under its
+/// operations lock). With replay holding the commit lock while it waits for
+/// the operations lock, a holder of that lock that commits would deadlock.
+#[tokio::test]
+async fn i30_replay_waits_for_ops_lock_without_holding_the_commit_lock() {
+    let s = setup().await;
+    let w = writer(&s, "1", None).await;
+    w.fs.block_write(&dsn("a"), 0, &pattern(1000, 1))
+        .await
+        .unwrap();
+    w.fs.flush().await.unwrap();
+    let log =
+        w.fs.open_dataset(&dsn("a"))
+            .await
+            .unwrap()
+            .log
+            .lock()
+            .clone()
+            .unwrap();
+    // Someone (a receive, say) holds the dataset's operations on the
+    // committer, from before the writer dies: the committer's own replay
+    // (started once the writer's lease goes) has to wait for them too.
+    let fs = s.committer.fs().clone();
+    let vol = fs.open_dataset(&dsn("a")).await.unwrap();
+    let ops = vol.ops.write().await;
+    w.die(&s).await;
+    assert!(vol.log.lock().is_some());
+    let replay = {
+        let (fs, log) = (fs.clone(), log.clone());
+        tokio::spawn(async move { fs.replay_dataset_log(&dsn("a"), &log).await })
+    };
+    // Long enough for the replay to get past its pool check (a few hundred
+    // ms) to its locks. Too short only lets a regression slip by; it never
+    // fails the test with the fix in place.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // ...and commits while holding them: replay mustn't hold the commit lock.
+    tokio::time::timeout(std::time::Duration::from_secs(5), fs.commit_txg())
+        .await
+        .expect("commit deadlocked behind a replay waiting for the operations lock")
+        .unwrap();
+    drop(ops);
+    // Done by this replay or the committer's own (which waits on the same
+    // lock): either way the log is applied once the lock is free.
+    tokio::time::timeout(std::time::Duration::from_secs(10), replay)
+        .await
+        .expect("replay never finished")
+        .unwrap()
+        .unwrap();
+    assert!(vol.log.lock().is_none(), "the log must be replayed");
+    assert_eq!(read(&fs, 0, 1000).await, pattern(1000, 1));
 }

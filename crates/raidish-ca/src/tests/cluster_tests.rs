@@ -49,15 +49,14 @@ async fn wait_for(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
 /// The activity log, as a node's `EventSink` would keep it.
 #[derive(Default)]
 struct TestEvents {
-    log: std::sync::Mutex<Vec<(EventKind, Subject, String)>>,
-    last: std::sync::Mutex<std::collections::HashMap<Subject, String>>,
+    log: parking_lot::Mutex<Vec<(EventKind, Subject, String)>>,
+    last: parking_lot::Mutex<std::collections::HashMap<Subject, String>>,
 }
 
 impl TestEvents {
     fn of(&self, kind: EventKind) -> Vec<(Subject, String)> {
         self.log
             .lock()
-            .unwrap()
             .iter()
             .filter(|(k, _, _)| *k == kind)
             .map(|(_, s, m)| (s.clone(), m.clone()))
@@ -74,21 +73,18 @@ impl crate::CaEvents for TestEvents {
         message: String,
         _: Option<String>,
     ) {
-        self.log.lock().unwrap().push((kind, subject, message));
+        self.log.lock().push((kind, subject, message));
     }
     fn once(&self, level: Level, kind: EventKind, subject: Subject, message: String) -> bool {
-        if self.last.lock().unwrap().get(&subject) == Some(&message) {
+        if self.last.lock().get(&subject) == Some(&message) {
             return false;
         }
-        self.last
-            .lock()
-            .unwrap()
-            .insert(subject.clone(), message.clone());
+        self.last.lock().insert(subject.clone(), message.clone());
         self.emit(level, kind, subject, message, None);
         true
     }
     fn clear(&self, subject: &Subject) -> bool {
-        self.last.lock().unwrap().remove(subject).is_some()
+        self.last.lock().remove(subject).is_some()
     }
 }
 
@@ -1610,7 +1606,7 @@ async fn node_keys_unseal_their_own_node_only() {
         !up.nodes[2].ca.unsealed(),
         "node 2 never tries node 1's slot"
     );
-    assert!(up.nodes[2].ca.node_key_seen.lock().unwrap().is_empty());
+    assert!(up.nodes[2].ca.node_key_seen.lock().is_empty());
 
     // A slot for node 2 appears, made with another key: it tries it once,
     // fails, and doesn't try again on later changes.
@@ -1620,7 +1616,6 @@ async fn node_keys_unseal_their_own_node_only() {
             .ca
             .node_key_seen
             .lock()
-            .unwrap()
             .contains(&key2.id))
         .await
     );

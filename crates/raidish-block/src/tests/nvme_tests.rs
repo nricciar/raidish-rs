@@ -947,7 +947,7 @@ async fn a_second_connect_on_a_queue_is_refused() {
         }
     }
     assert_eq!(ok, 1, "both Connects made a controller");
-    assert_eq!(server.target.ctrls.lock().unwrap().len(), 1);
+    assert_eq!(server.target.ctrls.lock().len(), 1);
 }
 
 /// Controller IDs wrap within the dynamic range and skip live ones. They

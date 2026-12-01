@@ -5,6 +5,7 @@ edition = "2024"
 description = "The RAIDish NFS server: NFSv3 and NFSv4.1 (sessions, delegations, pNFS layouts) over a filesystem dataset."
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
 raidish-auth = { workspace = true }

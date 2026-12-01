@@ -8,9 +8,10 @@
 //! open connections and streams ([`Connections`]).
 
 use crate::http::Connections;
+use parking_lot::RwLock;
 use raidish_types::pki::{IssuerStatus, KeyId, PkiObserver, PkiState, Serial};
 use std::collections::HashSet;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// The refused, as of the last state applied.
 #[derive(Default, Debug)]
@@ -57,7 +58,7 @@ impl Trust {
     }
 
     fn current(&self) -> Arc<Revoked> {
-        self.revoked.read().unwrap().clone()
+        self.revoked.read().clone()
     }
 
     /// Whether the certificate `der` (a leaf that has passed its chain
@@ -108,7 +109,7 @@ impl PkiObserver for Trust {
             }
         }
         let next = Arc::new(next);
-        let prev = std::mem::replace(&mut *self.revoked.write().unwrap(), next.clone());
+        let prev = std::mem::replace(&mut *self.revoked.write(), next.clone());
         // What's newly refused can't keep what it has open.
         for s in next.serials.difference(&prev.serials) {
             self.conns.close(s);

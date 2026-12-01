@@ -195,8 +195,8 @@ async fn two_writers_two_volumes() {
 /// Wraps a sink and keeps the last commit, to resend it.
 struct Recording {
     inner: DirectSink<Pool>,
-    last: std::sync::Mutex<Option<DatasetCommit>>,
-    last_fs: std::sync::Mutex<Option<FsCommit>>,
+    last: parking_lot::Mutex<Option<DatasetCommit>>,
+    last_fs: parking_lot::Mutex<Option<FsCommit>>,
 }
 
 #[async_trait]
@@ -211,11 +211,11 @@ impl CommitSink for Recording {
         self.inner.return_metaslab(idx).await
     }
     async fn commit(&self, c: DatasetCommit) -> Result<Committed, CommitError> {
-        *self.last.lock().unwrap() = Some(c.clone());
+        *self.last.lock() = Some(c.clone());
         self.inner.commit(c).await
     }
     async fn commit_fs(&self, c: FsCommit) -> Result<FsCommitted, CommitError> {
-        *self.last_fs.lock().unwrap() = Some(c.clone());
+        *self.last_fs.lock() = Some(c.clone());
         self.inner.commit_fs(c).await
     }
     async fn claim_dataset(
@@ -251,7 +251,7 @@ async fn commits_are_compare_and_swap() {
         .await
         .unwrap();
     fs.sync().await.unwrap();
-    let first = sink.last.lock().unwrap().clone().unwrap();
+    let first = sink.last.lock().clone().unwrap();
 
     // Resent (the answer got lost): acknowledged, nothing changes.
     let again = s.committer.commit(&first).await.unwrap();
@@ -267,7 +267,7 @@ async fn commits_are_compare_and_swap() {
         Err(CommitError::Refused { .. })
     ));
     // Space outside what was lent: refused.
-    let mut wild = sink.last.lock().unwrap().clone().unwrap();
+    let mut wild = sink.last.lock().clone().unwrap();
     wild.base_root = wild.new_root.clone();
     wild.allocs = vec![crate::types::Extent::new(
         s.committer.fs.layout.data_start,
@@ -453,8 +453,8 @@ async fn a_writers_repairs_pin_its_lent_space() {
     // Done with the volume: its intent log no longer pins its metaslab.
     a.fs.detach_dataset(&dsn("a")).await.unwrap();
     let w = a.fs.writer_state().clone();
-    let lent = w.lent.lock().unwrap().clone();
-    assert!(w.pinned.lock().unwrap().is_empty());
+    let lent = w.lent.lock().clone();
+    assert!(w.pinned.lock().is_empty());
     let idx = lent[0];
     let layout = a.fs.layout;
     let start = |i: crate::types::MetaslabIdx| {
@@ -476,10 +476,10 @@ async fn a_writers_repairs_pin_its_lent_space() {
     let hold = a.fs.repair_hold(PoolLba::new(start(idx) + 3), 2).unwrap();
     assert_eq!(hold.pinned(), &[idx]);
     a.fs.return_metaslabs().await;
-    assert!(w.lent.lock().unwrap().contains(&idx), "pinned: kept");
+    assert!(w.lent.lock().contains(&idx), "pinned: kept");
     drop(hold);
     a.fs.return_metaslabs().await;
-    assert!(!w.lent.lock().unwrap().contains(&idx));
+    assert!(!w.lent.lock().contains(&idx));
     // Given back: no longer this writer's to repair.
     assert!(a.fs.repair_hold(PoolLba::new(start(idx)), 1).is_none());
 }
@@ -488,7 +488,7 @@ async fn a_writers_repairs_pin_its_lent_space() {
 /// follower): proposals go through, `state()` shows an older snapshot.
 struct Lagging {
     inner: Arc<LocalAuthority>,
-    view: std::sync::Mutex<ClusterState>,
+    view: parking_lot::Mutex<ClusterState>,
 }
 
 #[async_trait]
@@ -497,7 +497,7 @@ impl Authority for Lagging {
         self.inner.propose(op).await
     }
     fn state(&self) -> ClusterState {
-        self.view.lock().unwrap().clone()
+        self.view.lock().clone()
     }
 }
 
@@ -509,7 +509,7 @@ async fn a_lagging_view_doesnt_take_back_fresh_lends() {
     let v_epoch = lease(&s.auth, &dataset_resource("a"), "o").await;
     let lagging = Arc::new(Lagging {
         inner: s.auth.clone(),
-        view: std::sync::Mutex::new(s.auth.state()),
+        view: parking_lot::Mutex::new(s.auth.state()),
     });
     let pool_epoch = s.auth.state().pool_epoch();
     let committer = Arc::new(
@@ -752,7 +752,7 @@ async fn file_commits_are_compare_and_swap() {
     fs.write_file(Path::new("f"), &pattern(100_000, 1))
         .await
         .unwrap();
-    let first = sink.last_fs.lock().unwrap().clone().unwrap();
+    let first = sink.last_fs.lock().clone().unwrap();
 
     // Resent (the answer got lost): acknowledged, nothing changes.
     s.committer.commit_fs(&first).await.unwrap();
@@ -848,7 +848,7 @@ async fn offset_writes_are_compare_and_swap() {
     fs.file_write(&f, 150_000, b"middle").await.unwrap();
     fs.file_sync(&f).await.unwrap();
     expect[150_000..150_006].copy_from_slice(b"middle");
-    let update = sink.last_fs.lock().unwrap().clone().unwrap();
+    let update = sink.last_fs.lock().clone().unwrap();
     assert!(matches!(update.op, FsOp::UpdateFile { .. }));
     assert_eq!(
         s.committer.fs.read_file(Path::new("f")).await.unwrap(),
@@ -891,11 +891,90 @@ async fn offset_writes_are_compare_and_swap() {
     assert!(report.is_clean(), "{}", report);
 }
 
+/// H-5: a file update's frees are checked against the tree it replaces: a
+/// free of another file's block is refused, and that file stays intact.
+#[tokio::test]
+async fn h5_file_update_frees_are_checked_against_its_base() {
+    use crate::object::{ObjTree, Replaced, Sizing};
+    let s = setup(&[]).await;
+    let resource = "writer/1".to_string();
+    let epoch = lease(&s.auth, &resource, "1").await;
+    let sink = Arc::new(Recording {
+        inner: DirectSink {
+            committer: s.committer.clone(),
+            writer: LeaseRef::new(crate::types::res(&resource), epoch),
+        },
+        last: Default::default(),
+        last_fs: Default::default(),
+    });
+    let fs = FileSystem::load_writer(s.pool.dev().await, sink.clone())
+        .await
+        .unwrap();
+    fs.write_file(Path::new("g"), &pattern(100_000, 2))
+        .await
+        .unwrap();
+    let FsOp::WriteFile { tree: g_tree, .. } = sink.last_fs.lock().clone().unwrap().op else {
+        panic!("not a WriteFile")
+    };
+    let scratch = ObjTree::new(4096, Sizing::Growable, 0, g_tree.clone());
+    let g0 = s
+        .committer
+        .fs
+        .tree_lookup(&scratch, &g_tree, 0, 0)
+        .await
+        .unwrap()
+        .expect("g's first record");
+
+    fs.write_file(Path::new("f"), &pattern(200_000, 1))
+        .await
+        .unwrap();
+    let f = fs.open_file(Path::new("f"), None).await.unwrap();
+    fs.file_write(&f, 150_000, b"middle").await.unwrap();
+    fs.file_sync(&f).await.unwrap();
+    let mut forged = sink.last_fs.lock().clone().unwrap();
+    let FsOp::UpdateFile {
+        base,
+        tree,
+        allocs,
+        frees,
+        min_birth,
+        ..
+    } = &mut forged.op
+    else {
+        panic!("not an UpdateFile")
+    };
+    // On f as it is now, changing nothing but freeing g's record 0.
+    *base = tree.clone();
+    allocs.clear();
+    *min_birth = None;
+    *frees = vec![Replaced {
+        level: 0,
+        index: 0,
+        ptr: g0,
+    }];
+    let r = s.committer.commit_fs(&forged).await;
+    assert!(
+        matches!(&r, Err(CommitError::Refused { msg, .. }) if msg.contains("isn't the one")),
+        "{:?}",
+        r
+    );
+
+    fs.return_metaslabs().await;
+    drop(fs);
+    let fs = s.pool.load().await;
+    assert_eq!(
+        fs.read_file(Path::new("g")).await.unwrap(),
+        pattern(100_000, 2)
+    );
+    let report = fs.fsck().await.unwrap();
+    assert!(report.is_clean(), "{}", report);
+}
+
 /// Lends like a real sink, but keeps namespace commits instead of sending
 /// them (the writer is told "retry", so it keeps the space out of use).
 struct HoldingSink {
     inner: DirectSink<Pool>,
-    held: std::sync::Mutex<Vec<FsCommit>>,
+    held: parking_lot::Mutex<Vec<FsCommit>>,
 }
 
 #[async_trait]
@@ -913,7 +992,7 @@ impl CommitSink for HoldingSink {
         self.inner.commit(c).await
     }
     async fn commit_fs(&self, c: FsCommit) -> Result<FsCommitted, CommitError> {
-        self.held.lock().unwrap().push(c);
+        self.held.lock().push(c);
         Err(CommitError::Retry("held".into()))
     }
     async fn claim_dataset(
@@ -952,7 +1031,7 @@ async fn concurrent_commits_share_a_txg() {
             );
         }
         assert!(fs.mkdir(Path::new(&format!("d{}", id))).await.is_err());
-        held.extend(sink.held.lock().unwrap().drain(..));
+        held.extend(sink.held.lock().drain(..));
         writers.push(fs);
     }
     assert_eq!(held.len(), 9);
@@ -1430,7 +1509,7 @@ async fn the_committer_checks_births() {
     fs.write_file(Path::new("x"), &pattern(1000, 5))
         .await
         .unwrap();
-    let mut c = sink.last_fs.lock().unwrap().clone().unwrap();
+    let mut c = sink.last_fs.lock().clone().unwrap();
     let open = s.committer.fs.open_txg().await;
     if let FsOp::WriteFile {
         path,
@@ -2089,7 +2168,7 @@ async fn a_write_after_detach_doesnt_reopen_the_volume() {
             .await
             .is_err()
     );
-    assert!(!w.fs.open_datasets.lock().unwrap().contains_key("a"));
+    assert!(!w.fs.open_datasets.lock().contains_key("a"));
     w.fs.block_write(&dsn("b"), 0, &pattern(8192, 3))
         .await
         .unwrap();

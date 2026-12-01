@@ -26,10 +26,11 @@ use crate::nbd::DEFAULT_BIND;
 use crate::types::DatasetName;
 use crate::volume_io::ensure_sync_loop;
 use crate::volume_io::{LocalIo, SwitchableIo, VolumeIo};
+use parking_lot::Mutex;
 use raidish_core::role::Mutable;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -531,10 +532,10 @@ async fn handle_connection<D: PoolDevice + Send + Sync + 'static, R: Mutable>(
 
     // An admin queue going away tears down its controller, and its I/O
     // queues with it: they used to go on serving with no controller.
-    if let Some(q) = conn.queue.lock().unwrap().as_ref()
+    if let Some(q) = conn.queue.lock().as_ref()
         && q.qid == 0
     {
-        conn.target.ctrls.lock().unwrap().remove(&q.ctrl.cntlid);
+        conn.target.ctrls.lock().remove(&q.ctrl.cntlid);
         q.ctrl.gone.send_replace(true);
         trace!("nvme: {}: controller {} removed", conn.peer, q.ctrl.cntlid);
     }
@@ -595,16 +596,10 @@ async fn connection_loop<D: PoolDevice + Send + Sync + 'static, R: Mutable>(
         tokio::pin!(read);
         let pdu = loop {
             if closed.is_none() {
-                closed = conn
-                    .session
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|s| s.close_signal());
+                closed = conn.session.lock().as_ref().map(|s| s.close_signal());
                 ctrl_gone = conn
                     .queue
                     .lock()
-                    .unwrap()
                     .as_ref()
                     .filter(|q| q.qid != 0)
                     .map(|q| q.ctrl.gone.subscribe());
@@ -802,7 +797,7 @@ async fn send_completion<D: PoolDevice, R: Mutable>(
         }
     }
 
-    let (sqid, sqsize) = match conn.queue.lock().unwrap().as_ref() {
+    let (sqid, sqsize) = match conn.queue.lock().as_ref() {
         Some(q) => (q.qid, q.sqsize as u32 + 1),
         None => (0, QUEUE_ENTRIES as u32),
     };
@@ -829,7 +824,7 @@ async fn execute<D: PoolDevice + Send + Sync + 'static, R: Mutable>(
     sqe: Sqe,
     data: Vec<u8>,
 ) -> std::io::Result<()> {
-    let queue = conn.queue.lock().unwrap().clone();
+    let queue = conn.queue.lock().clone();
     let completion = if sqe.opcode() == OPC_FABRICS {
         if let Some(q) = queue.as_ref().filter(|q| q.qid == 0)
             && shutdown_requested(&sqe)
@@ -902,7 +897,7 @@ fn fabrics<D: PoolDevice, R: Mutable>(
             // queue each used to see none yet, and make a controller, the
             // first of them left in `ctrls` for good.
             let _ = queue;
-            let mut slot = conn.queue.lock().unwrap();
+            let mut slot = conn.queue.lock();
             if slot.is_some() {
                 return Some(Completion::generic(SC_CMD_SEQ_ERROR));
             }
@@ -941,7 +936,7 @@ fn fabrics<D: PoolDevice, R: Mutable>(
                 if cntlid != 0xffff && cntlid != 0xfffe {
                     return Some(bad(true, 16));
                 }
-                let mut ctrls = target.ctrls.lock().unwrap();
+                let mut ctrls = target.ctrls.lock();
                 let Some(id) = alloc_cntlid(&target.next_cntlid, |id| ctrls.contains_key(&id))
                 else {
                     return Some(Completion::generic(SC_INTERNAL));
@@ -960,14 +955,14 @@ fn fabrics<D: PoolDevice, R: Mutable>(
                 ctrls.insert(id, ctrl.clone());
                 ctrl
             } else {
-                let Some(ctrl) = target.ctrls.lock().unwrap().get(&cntlid).cloned() else {
+                let Some(ctrl) = target.ctrls.lock().get(&cntlid).cloned() else {
                     return Some(bad(true, 16));
                 };
                 if !Arc::ptr_eq(&ctrl.export, &export) {
                     // That controller belongs to another subsystem.
                     return Some(bad(true, 16));
                 }
-                let regs = ctrl.regs.lock().unwrap();
+                let regs = ctrl.regs.lock();
                 if regs.csts & 1 == 0 || qid > regs.io_queues.max(1) {
                     drop(regs);
                     return Some(bad(false, 42));
@@ -979,7 +974,7 @@ fn fabrics<D: PoolDevice, R: Mutable>(
             let cntlid = ctrl.cntlid;
             *slot = Some(QueueInfo { qid, sqsize, ctrl });
             drop(slot);
-            *conn.session.lock().unwrap() = Some(session);
+            *conn.session.lock() = Some(session);
             conn.connected.notify_one();
             conn.sqhd.store(0, Ordering::Relaxed);
             Completion::with_dw0(cntlid as u32)
@@ -989,7 +984,7 @@ fn fabrics<D: PoolDevice, R: Mutable>(
                 return Some(Completion::generic(SC_CMD_SEQ_ERROR));
             };
             let offset = le32(&sqe.0, 44);
-            let mut regs = q.ctrl.regs.lock().unwrap();
+            let mut regs = q.ctrl.regs.lock();
             if sqe.fctype() == FCT_PROP_GET {
                 let value: u64 = match offset {
                     PROP_CAP => {
@@ -1085,7 +1080,7 @@ fn admin<D: PoolDevice, R: Mutable>(
         ADM_SET_FEATURES | ADM_GET_FEATURES => {
             let fid = sqe.cdw(10) & 0xff;
             let set = sqe.opcode() == ADM_SET_FEATURES;
-            let mut regs = q.ctrl.regs.lock().unwrap();
+            let mut regs = q.ctrl.regs.lock();
             match fid {
                 0x07 => {
                     // Number of queues (0-based in both directions).

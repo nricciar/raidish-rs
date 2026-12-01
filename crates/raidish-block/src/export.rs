@@ -10,8 +10,9 @@ use crate::fs::FileSystemError;
 use crate::peer_io::PeerExport;
 use crate::types::DatasetName;
 use crate::volume_io::{SwitchableIo, VolumeIo};
+use parking_lot::Mutex as SyncMutex;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -53,7 +54,7 @@ pub(crate) trait Exported: Send + Sync + 'static {
 /// volume).
 pub(crate) struct ExportTable<E> {
     /// Shared with the handles, which take their own entry out.
-    by_key: Arc<StdMutex<BTreeMap<String, Arc<E>>>>,
+    by_key: Arc<SyncMutex<BTreeMap<String, Arc<E>>>>,
     key: fn(&str) -> String,
     /// Names the server in log messages.
     label: &'static str,
@@ -75,7 +76,7 @@ impl<E: Exported> ExportTable<E> {
         let k = (self.key)(export.volume());
         let e = Arc::new(export);
         {
-            let mut m = self.by_key.lock().unwrap();
+            let mut m = self.by_key.lock();
             if m.contains_key(&k) {
                 return Err(FileSystemError::AlreadyExists);
             }
@@ -87,7 +88,7 @@ impl<E: Exported> ExportTable<E> {
                 what: format!("{}: {}", self.label, k),
                 export: e,
                 unlist: Box::new(move || {
-                    let mut m = map.lock().unwrap();
+                    let mut m = map.lock();
                     if m.get(&key).is_some_and(|x| Arc::ptr_eq(x, &mine)) {
                         m.remove(&key);
                     }
@@ -98,12 +99,12 @@ impl<E: Exported> ExportTable<E> {
 
     /// By the protocol's name for it.
     pub fn by_key(&self, key: &str) -> Option<Arc<E>> {
-        self.by_key.lock().unwrap().get(key).cloned()
+        self.by_key.lock().get(key).cloned()
     }
 
     /// The only export, if there is exactly one.
     pub fn only(&self) -> Option<Arc<E>> {
-        let m = self.by_key.lock().unwrap();
+        let m = self.by_key.lock();
         match m.len() {
             1 => m.values().next().cloned(),
             _ => None,
@@ -116,12 +117,12 @@ impl<E: Exported> ExportTable<E> {
 
     /// Every export, in key order.
     pub fn all(&self) -> Vec<Arc<E>> {
-        self.by_key.lock().unwrap().values().cloned().collect()
+        self.by_key.lock().values().cloned().collect()
     }
 
     /// The protocol's names for the exports, sorted.
     pub fn keys(&self) -> Vec<String> {
-        self.by_key.lock().unwrap().keys().cloned().collect()
+        self.by_key.lock().keys().cloned().collect()
     }
 
     #[cfg(test)]
@@ -220,6 +221,26 @@ impl ExportHandle {
     }
 }
 
+impl ExportHandle {
+    /// Take it down without its last sync, for a volume whose lease or
+    /// writer is lost (H-16): nothing it holds may be committed, and a sync
+    /// could only fail, after waiting on a pool this node no longer writes.
+    /// The caller abandons the dataset first, so requests still in flight
+    /// fail at once instead of being drained into it; they're still waited
+    /// for (up to the drain timeout), then it's unlisted.
+    ///
+    /// Dropped partway, `Drop` finishes it with the usual sync, which fails
+    /// fast on an abandoned dataset (and is only logged).
+    pub async fn abort(mut self) {
+        if let Some(e) = &self.entry {
+            e.export.life().close(&e.what).await;
+        }
+        if let Some(e) = self.entry.take() {
+            (e.unlist)();
+        }
+    }
+}
+
 impl Drop for ExportHandle {
     fn drop(&mut self) {
         let Some(e) = self.entry.take() else {
@@ -259,7 +280,7 @@ impl std::fmt::Debug for ExportHandle {
 /// they attach and watch for `close`, which waits until they have all gone.
 pub(crate) struct ExportLife {
     closed: watch::Sender<bool>,
-    alive: StdMutex<Option<mpsc::Sender<()>>>,
+    alive: SyncMutex<Option<mpsc::Sender<()>>>,
     drained: Mutex<mpsc::Receiver<()>>,
 }
 
@@ -290,14 +311,14 @@ impl ExportLife {
         let (tx, rx) = mpsc::channel(1);
         ExportLife {
             closed: watch::Sender::new(false),
-            alive: StdMutex::new(Some(tx)),
+            alive: SyncMutex::new(Some(tx)),
             drained: Mutex::new(rx),
         }
     }
 
     /// Attach a connection; `None` once the export is closing.
     pub(crate) fn join(&self) -> Option<ExportSession> {
-        let alive = self.alive.lock().unwrap().clone()?;
+        let alive = self.alive.lock().clone()?;
         Some(ExportSession {
             _alive: alive,
             closed: self.closed.subscribe(),
@@ -306,7 +327,7 @@ impl ExportLife {
 
     /// Refuse new connections and tell current ones to stop.
     pub(crate) fn shut(&self) {
-        self.alive.lock().unwrap().take();
+        self.alive.lock().take();
         self.closed.send_replace(true);
     }
 

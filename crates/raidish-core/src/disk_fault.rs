@@ -25,11 +25,12 @@
 //! totally ordered and nothing races the switches.
 
 use super::{BLOCK_SIZE, Block, DiskError, read_at_zero_fill};
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::{oneshot, watch};
 
 /// The error an injected fault reports (`DiskError` itself isn't `Clone`).
@@ -162,8 +163,8 @@ impl FaultDisk {
         &self.path
     }
 
-    fn st(&self) -> std::sync::MutexGuard<'_, State> {
-        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    fn st(&self) -> parking_lot::MutexGuard<'_, State> {
+        self.st.lock()
     }
 
     // ---- switches ----

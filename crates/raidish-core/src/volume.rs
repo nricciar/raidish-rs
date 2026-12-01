@@ -232,7 +232,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
             let ptrs: Vec<BlockPtr> = current.iter().map(|(_, p)| p.clone()).collect();
             let datas = self.read_records(&ptrs).await?;
             {
-                let mut d = vol.obj.dirty.lock().unwrap();
+                let mut d = vol.obj.dirty.lock();
                 for ((idx, _), mut data) in current.iter().zip(datas) {
                     if d.get(*idx).is_none() {
                         data.resize(vol.blksz, 0);

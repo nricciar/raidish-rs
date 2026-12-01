@@ -10,13 +10,14 @@
 use crate::Bundle;
 use crate::api::{EnrollRequest, Enrolled, Issued, JoinRequest};
 use crate::token::JoinToken;
+use parking_lot::Mutex;
 use raidish_auth::ca::{fingerprint, pem_certs};
 use raidish_auth::envelope::ct_eq;
 use raidish_types::types::NodeId;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Accepts any server certificate (still checking the handshake was signed
@@ -36,7 +37,7 @@ impl ServerCertVerifier for Unverified {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        *self.seen.lock().unwrap() = Some(end_entity.to_vec());
+        *self.seen.lock() = Some(end_entity.to_vec());
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -113,12 +114,7 @@ pub async fn pinned_root(base: &str, token: &JoinToken) -> Result<(String, Vec<u
             token.root
         ));
     }
-    let seen = verifier
-        .seen
-        .lock()
-        .unwrap()
-        .take()
-        .ok_or("no server certificate")?;
+    let seen = verifier.seen.lock().take().ok_or("no server certificate")?;
     Ok((pem, seen))
 }
 

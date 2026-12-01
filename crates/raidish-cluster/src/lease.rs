@@ -269,7 +269,7 @@ pub struct HeldLease {
     state: AtomicHoldState,
     /// When the last successful grant or renewal was *sent* (the lease is
     /// good for a TTL from then, at the earliest).
-    renewed: std::sync::Mutex<Instant>,
+    renewed: parking_lot::Mutex<Instant>,
 }
 
 /// Why [`HeldLease::transfer`] didn't hand the lease over.
@@ -356,7 +356,7 @@ impl HeldLease {
             owner: owner.into(),
             epoch,
             state: Default::default(),
-            renewed: std::sync::Mutex::new(sent),
+            renewed: parking_lot::Mutex::new(sent),
         }
     }
 
@@ -491,7 +491,7 @@ impl HeldLease {
             // between acquiring and holding has less left, audit R3a).
             let mut valid_from = *weak
                 .upgrade()
-                .map(|me| *me.renewed.lock().unwrap())
+                .map(|me| *me.renewed.lock())
                 .get_or_insert_with(Instant::now);
             // The first renewal a third of a TTL after the grant was sent,
             // not after now (audit R3a).
@@ -533,7 +533,7 @@ impl HeldLease {
                 match result {
                     Ok(Response::Granted { epoch, .. }) if epoch == me.epoch => {
                         valid_from = sent;
-                        *me.renewed.lock().unwrap() = sent;
+                        *me.renewed.lock() = sent;
                         pause = ttl / 3;
                         // Renewed as this holder: a transfer in doubt didn't
                         // go through.
@@ -583,8 +583,7 @@ impl HeldLease {
     /// Never while it's being handed off or once released: the new holder
     /// may be acting already (audit R3b).
     pub fn fresh(&self) -> bool {
-        self.state.get() == HoldState::Held
-            && self.renewed.lock().unwrap().elapsed() < LEASE_TTL * 2 / 3
+        self.state.get() == HoldState::Held && self.renewed.lock().elapsed() < LEASE_TTL * 2 / 3
     }
 
     pub async fn release(&self) {

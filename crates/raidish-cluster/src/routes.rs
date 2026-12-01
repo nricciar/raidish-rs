@@ -98,7 +98,7 @@ pub async fn vote(
         // refused as Raft refuses a stale term, with a newer vote, so the
         // candidate moves past it at once instead of a term per election.
         Some(super::Refusal::Below(floor)) => Ok(Json(Ok(VoteResponse {
-            vote: openraft::Vote::new(floor + 1, cluster.members.me),
+            vote: openraft::Vote::new(floor.saturating_add(1), cluster.members.me),
             vote_granted: false,
             last_log_id: None,
         }))),

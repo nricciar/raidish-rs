@@ -40,7 +40,8 @@ use crate::types::{DatasetName, Epoch};
 use crate::volume_io::LocalIo;
 use crate::{Lost, hold, note, or_lost};
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -234,7 +235,7 @@ impl PeerVolumes for Shared {
         let owner = owner_id();
         let ready = Msg::Ready {
             owner: owner.clone(),
-            holder: self.desc.lock().unwrap().clone(),
+            holder: self.desc.lock().clone(),
         };
         if ready.send(&mut wr).await.is_err() {
             // Unpaused first: taking a dead proxy down syncs through it.
@@ -325,10 +326,10 @@ impl PeerVolumes for Shared {
                 vol.export.io().poison();
             }
             drop(paused);
-            if let Err(e) = vol.export.close().await {
-                eprintln!("agent: unexporting '{}': {}", volume, e);
-            }
+            // Let go of before the export goes, which then has nothing to
+            // sync or drain into (H-16).
             w.fs.abandon_dataset(volume);
+            vol.export.abort().await;
             vol.lease.release().await;
             refuse!("this node's writer went away meanwhile")
         }
@@ -478,7 +479,8 @@ impl HandOff {
                 attach_tried,
             };
             if let Err(vol) = marker.abort_handoff(vol) {
-                super::wind_down(&*cx.attacher, Some(&w), &name, vol, true).await;
+                // Its writer is gone: nothing can be committed (H-16).
+                super::wind_down(&*cx.attacher, Some(&w), &name, vol, false).await;
             }
             return Err(format!("last sync: {}", e));
         }

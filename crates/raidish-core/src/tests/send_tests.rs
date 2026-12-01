@@ -350,7 +350,7 @@ async fn no_incremental_over_a_pending_intent_log() {
     // A writer ran it and went away, its log not replayed yet.
     {
         let vol = dst.open_dataset(&ds("vol")).await.unwrap();
-        *vol.log.lock().unwrap() = Some(crate::inode::DatasetLog {
+        *vol.log.lock() = Some(crate::inode::DatasetLog {
             regions: Vec::new(),
             from_seq: 0,
             writer: LeaseRef::new(crate::types::res("writer/1"), ep(1)),

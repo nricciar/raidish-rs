@@ -30,8 +30,9 @@ use crate::types::Bytes;
 use crate::vm::{El, Virsh, VmError, VmRuntime, parse_root};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// libvirt's TLS port.
@@ -289,7 +290,7 @@ impl rustls::client::danger::ServerCertVerifier for Capture {
             .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
             .map(|_| ())
             .map_err(|e| e.to_string());
-        *self.seen.lock().unwrap() = Some((end_entity.to_vec(), r));
+        *self.seen.lock() = Some((end_entity.to_vec(), r));
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -383,7 +384,7 @@ pub async fn probe_tls(
     };
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let handshake = tokio::time::timeout(PROBE_TIMEOUT, connector.connect(name, tcp)).await;
-    let seen = capture.seen.lock().unwrap().take();
+    let seen = capture.seen.lock().take();
     let Some((der, verified)) = seen else {
         let why = match handshake {
             Ok(Err(e)) => e.to_string(),
@@ -540,7 +541,7 @@ impl FactsState {
     /// against it (and collected into the facts) for `TLS_NOTE_MS`, or
     /// until one succeeds.
     pub fn note_migration(&self, to: &str, result: &Result<(), String>) {
-        let mut m = self.migrate_tls.lock().unwrap();
+        let mut m = self.migrate_tls.lock();
         let changed = match result {
             Ok(()) => m.remove(to).is_some(),
             Err(e) if is_tls_error(e) => {
@@ -555,14 +556,14 @@ impl FactsState {
     }
 
     pub fn latest(&self) -> Option<NodeFacts> {
-        self.latest.lock().unwrap().clone()
+        self.latest.lock().clone()
     }
 
     /// This node's facts with `node`'s libvirt probed again now, rather
     /// than as last collected (a migration is about to rely on it).
     pub async fn with_fresh_probe(&self, node: &str) -> Option<NodeFacts> {
         let mut f = self.latest()?;
-        let conf = self.probe.lock().unwrap().clone();
+        let conf = self.probe.lock().clone();
         let host = f.peers.get(node).map(|p| p.host.clone());
         if let (Some((roots, bin)), Some(host)) = (conf, host) {
             if !roots.is_empty() && f.libvirt.is_some() {
@@ -621,7 +622,7 @@ impl Collector {
         };
         let peer_io = !self.roots.is_empty();
         let tls_notes = {
-            let mut m = self.state.migrate_tls.lock().unwrap();
+            let mut m = self.state.migrate_tls.lock();
             let now = crate::cluster::now_ms();
             m.retain(|_, (_, at)| now.saturating_sub(*at) < TLS_NOTE_MS);
             m.clone()
@@ -675,7 +676,7 @@ impl Collector {
 
     /// Collect at start, every `REFRESH` and when poked; store what changed.
     pub async fn run(self) {
-        *self.state.probe.lock().unwrap() = self
+        *self.state.probe.lock() = self
             .vm
             .as_ref()
             .map(|vm| (self.roots.clone(), vm.virsh.bin.clone()));
@@ -696,7 +697,7 @@ impl Collector {
                 }
                 said = Some(err);
             }
-            *self.state.latest.lock().unwrap() = Some(f.clone());
+            *self.state.latest.lock() = Some(f.clone());
             let due = match &stored {
                 Some(s) => {
                     !s.same_as(&f) || f.collected_at.saturating_sub(s.collected_at) >= REWRITE_MS

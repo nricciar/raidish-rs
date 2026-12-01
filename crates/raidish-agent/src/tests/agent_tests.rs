@@ -1352,3 +1352,38 @@ async fn h10_slow_handoff_past_8s_survives_and_retries_transient_renew() {
         let _ = o.export.close().await;
     }
 }
+
+/// Never asked to attach or detach anything.
+struct NoDevices;
+
+#[async_trait::async_trait]
+impl crate::attach::Attacher for NoDevices {
+    async fn attach(&self, _: &DatasetName, _: Transport) -> Result<Option<String>, String> {
+        unreachable!("attach")
+    }
+    async fn detach(&self, _: &DatasetName, _: Transport) -> Result<(), String> {
+        unreachable!("detach")
+    }
+}
+
+/// H-16: a volume whose lease is lost is let go of before its export goes,
+/// and the export goes without its last sync: writes not yet flushed are
+/// dropped here (the next owner has what its intent log holds), not
+/// committed by a node that no longer holds the volume.
+#[tokio::test]
+async fn an_unclean_stop_commits_nothing() {
+    let n = node().await;
+    let o = n.owned(5, Attach::Exported).await;
+    use crate::volume_io::VolumeIo;
+    o.export.io().write(0, &[7u8; 4096]).await.unwrap();
+    volumes::wind_down(&NoDevices, Some(&n.parts), &vol(), o, false).await;
+    assert!(!n.exported(&n.parts), "still exported");
+
+    let fs = n._pool.load().await;
+    let mut got = vec![0u8; 4096];
+    fs.block_read(&vol(), 0, &mut got).await.unwrap();
+    assert!(
+        got.iter().all(|&b| b == 0),
+        "an unflushed write was committed"
+    );
+}

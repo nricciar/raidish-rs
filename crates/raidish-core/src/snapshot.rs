@@ -241,7 +241,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             .iter()
             .find(|s| short(s) == snap)
             .ok_or(FileSystemError::FileNotFound)?;
-        if let Some(t) = self.snap_trees.lock().unwrap().get(&r.id) {
+        if let Some(t) = self.snap_trees.lock().get(&r.id) {
             return Ok(t.clone());
         }
         let d = self.read_dnode(r.id).await?;
@@ -251,7 +251,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             d.size,
             d.tree,
         ));
-        self.snap_trees.lock().unwrap().insert(r.id, t.clone());
+        self.snap_trees.lock().insert(r.id, t.clone());
         Ok(t)
     }
 }
@@ -378,7 +378,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         .await;
         let sid = tx.check(r).await?;
         // A cache: dropped once nothing can fail.
-        self.snap_trees.lock().unwrap().remove(&sid);
+        self.snap_trees.lock().remove(&sid);
         self.commit_locked(tx).await?;
         Ok(())
     }

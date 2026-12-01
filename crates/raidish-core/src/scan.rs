@@ -519,7 +519,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         let w = self.writer_state().clone();
         let pool = self.dev.pool();
         let lent: std::collections::HashSet<crate::types::MetaslabIdx> =
-            w.lent.lock().unwrap().iter().copied().collect();
+            w.lent.lock().iter().copied().collect();
         if lent.is_empty() {
             return Ok(None);
         }
@@ -568,11 +568,11 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             .await?;
             // And the logs of the volumes it runs: they're in its lent
             // space too, where only it can rewrite them (audit D4).
-            let names: Vec<DatasetName> = w.datasets.lock().unwrap().keys().cloned().collect();
+            let names: Vec<DatasetName> = w.datasets.lock().keys().cloned().collect();
             let mut logs = Vec::new();
             for name in names {
                 if let Ok(vol) = self.open_dataset(&name).await
-                    && let Some(log) = vol.log.lock().unwrap().clone()
+                    && let Some(log) = vol.log.lock().clone()
                 {
                     logs.push((name, log));
                 }

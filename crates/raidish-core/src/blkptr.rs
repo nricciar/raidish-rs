@@ -39,6 +39,13 @@ pub struct BlockPtr {
     pub checksum: [u8; 32],
 }
 
+/// The most rebuilt versions of one record a self-heal checksums before
+/// it reports the record bad.
+const MAX_HEAL_TRIALS: usize = 4096;
+
+/// Blocks of a record replaced by rebuilt versions: (index, block).
+type Fix = Vec<(usize, Vec<u8>)>;
+
 impl BlockPtr {
     /// A record of `data` written at `lba` in `asize` blocks, in `txg`.
     /// Refused if its sizes don't fit a pointer.
@@ -258,43 +265,74 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             (0..n).map(|i| async move { self.dev.reconstruct_candidates(lba + i).await.ok() });
         // A block nothing could rebuild stays as read under every hypothesis.
         let cands: Vec<Option<crate::disk::Candidates>> = futures::future::join_all(rebuilds).await;
-        let disks: Vec<crate::coords::PoolDiskIdx> = self.disk_indexes().collect();
 
-        // Hypotheses: every single disk and every pair of disks is bad (two
-        // is all the parity can cover). Under a hypothesis, each block on a
-        // bad disk is rebuilt without the bad disks; other blocks stay as read.
-        let mut hypotheses: Vec<Vec<crate::coords::PoolDiskIdx>> =
-            disks.iter().map(|&d| vec![d]).collect();
-        for (i, &a) in disks.iter().enumerate() {
-            for &b in &disks[i + 1..] {
-                hypotheses.push(vec![a, b]);
+        // Guess which disks are bad, then the record checksum decides
+        // (H-4). Guesses are made per vdev (its blocks only depend on its
+        // own disks), up to as many as it can lose: its parity, or its
+        // copies less one. Under a guess every block of the vdev is taken
+        // as made without the guessed disks (as read, if it can't be).
+        let mut groups: Vec<(&crate::disk::Candidates, Vec<usize>)> = Vec::new();
+        for (i, c) in cands.iter().enumerate() {
+            let Some(c) = c else { continue };
+            if c.tolerance == 0 || c.rebuilt.is_empty() {
+                continue;
+            }
+            match groups.iter_mut().find(|(g, _)| g.members == c.members) {
+                Some((_, idxs)) => idxs.push(i),
+                None => groups.push((c, vec![i])),
             }
         }
-        let mut trials: Vec<Vec<(usize, Vec<u8>)>> = Vec::new();
-        'hypothesis: for bad in &hypotheses {
-            let mut fix = Vec::new();
-            for (i, c) in cands.iter().enumerate() {
-                let Some(c) = c else { continue };
-                if c.rebuilt.is_empty() || !bad.contains(&c.disk) {
-                    continue;
-                }
-                // Rebuild without the *other* bad disk; if this is the only
-                // one, any rebuild will do (they agree when the rest is good).
-                let other = bad.iter().find(|&&d| d != c.disk);
-                let rebuilt = match other {
-                    Some(&d) => c.rebuilt.get(d.as_usize()).cloned().flatten(),
-                    None => c.rebuilt.iter().flatten().next().cloned(),
-                };
-                let Some(rebuilt) = rebuilt else {
-                    continue 'hypothesis;
-                };
-                if rebuilt[..] != blocks[i][..] {
-                    fix.push((i, rebuilt.to_vec()));
+        // Each vdev's distinct fixes (block index, block), "none" first.
+        let mut options: Vec<Vec<Fix>> = Vec::new();
+        for (g, idxs) in &groups {
+            let mut fixes = vec![Vec::new()];
+            for bad in crate::vdev::subsets(&g.members, g.tolerance)
+                .into_iter()
+                .skip(1)
+            {
+                let fix: Fix = idxs
+                    .iter()
+                    .filter_map(|&i| {
+                        let b = cands[i].as_ref()?.without(&bad)?;
+                        (b[..] != blocks[i][..]).then(|| (i, b.to_vec()))
+                    })
+                    .collect();
+                if !fixes.contains(&fix) {
+                    fixes.push(fix);
                 }
             }
-            if !fix.is_empty() && !trials.contains(&fix) {
-                trials.push(fix);
+            options.push(fixes);
+        }
+        // Every combination of the vdevs' fixes but "none anywhere", up to
+        // a bound: past it, the record is reported bad.
+        let mut trials: Vec<Fix> = Vec::new();
+        let mut pick = vec![0usize; options.len()];
+        'combos: loop {
+            let mut k = 0;
+            loop {
+                if k == pick.len() {
+                    break 'combos;
+                }
+                pick[k] += 1;
+                if pick[k] < options[k].len() {
+                    break;
+                }
+                pick[k] = 0;
+                k += 1;
             }
+            if trials.len() >= MAX_HEAL_TRIALS {
+                eprintln!(
+                    "self-heal: record at {} has too many ways to be rebuilt; giving up",
+                    lba
+                );
+                break;
+            }
+            trials.push(
+                pick.iter()
+                    .zip(&options)
+                    .flat_map(|(&p, o)| o[p].iter().cloned())
+                    .collect(),
+            );
         }
 
         for fix in trials {

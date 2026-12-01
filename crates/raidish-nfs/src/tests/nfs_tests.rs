@@ -752,10 +752,10 @@ async fn two_nodes_share_handles_and_hand_files_over() {
 /// `Peers` between backends in this process, over the in-memory leases.
 struct TestPeers {
     auth: Arc<LocalAuthority>,
-    nodes: std::sync::Mutex<
+    nodes: parking_lot::Mutex<
         std::collections::HashMap<String, Arc<Backend<Pool, raidish_core::role::Writer>>>,
     >,
-    down: std::sync::Mutex<std::collections::HashSet<String>>,
+    down: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 #[async_trait]
@@ -772,10 +772,10 @@ impl Peers for TestPeers {
     }
 
     async fn forward(&self, node: &str, req: &Forward) -> Result<Forwarded, String> {
-        if self.down.lock().unwrap().contains(node) {
+        if self.down.lock().contains(node) {
             return Err(format!("{} is down", node));
         }
-        let b = self.nodes.lock().unwrap().get(node).cloned();
+        let b = self.nodes.lock().get(node).cloned();
         match b {
             Some(b) => Ok(b.serve_forward(req.clone()).await),
             None => Err(format!("no node {}", node)),
@@ -829,11 +829,7 @@ async fn requests_for_a_file_another_node_writes_are_forwarded() {
             Some(peers.clone() as Arc<dyn Peers>),
         )
         .await;
-        peers
-            .nodes
-            .lock()
-            .unwrap()
-            .insert(id.into(), backend.clone());
+        peers.nodes.lock().insert(id.into(), backend.clone());
         nodes.push((c, backend));
     }
     let [(mut a, ba), (mut b, bb)] = <[_; 2]>::try_from(nodes).ok().unwrap();
@@ -864,9 +860,9 @@ async fn requests_for_a_file_another_node_writes_are_forwarded() {
     assert_eq!(a.read(&f, 0, 1 << 20).await.unwrap().0, expect);
 
     // a unreachable while it holds the file: try later.
-    peers.down.lock().unwrap().insert("a".into());
+    peers.down.lock().insert("a".into());
     assert_eq!(b.write(&f, 0, b"x", 0).await.0, status::JUKEBOX);
-    peers.down.lock().unwrap().clear();
+    peers.down.lock().clear();
 
     // Once a lets go, b writes it itself (with its own verifier).
     ba.close_all().await;

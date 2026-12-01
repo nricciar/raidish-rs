@@ -73,11 +73,11 @@ enum Reader {
 
 impl FilesState {
     fn writer(&self) -> Result<Arc<WriterFs<Pool>>, ApiError> {
-        self.writer.read().unwrap().clone().ok_or_else(unavailable)
+        self.writer.read().clone().ok_or_else(unavailable)
     }
 
     fn reader(&self) -> Result<Reader, ApiError> {
-        if let Some(fs) = self.writer.read().unwrap().clone() {
+        if let Some(fs) = self.writer.read().clone() {
             return Ok(Reader::Writer(fs));
         }
         self.read_only

@@ -33,12 +33,13 @@ use crate::fs::{FileSystem, FileSystemError};
 use crate::service_tree::{Served, ServiceError, ServiceTree, spawn_while_alive};
 use crate::types::DatasetName;
 use md5::{Digest, Md5};
+use parking_lot::Mutex;
 use raidish_core::role::Mutable;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Bound;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Bytes per body chunk.
@@ -229,7 +230,7 @@ pub struct Reading<D: PoolDevice + 'static, R: Mutable> {
 
 impl<D: PoolDevice + 'static, R: Mutable> Drop for Reading<D, R> {
     fn drop(&mut self) {
-        let mut r = self.bucket.readers.lock().unwrap();
+        let mut r = self.bucket.readers.lock();
         for b in &self.bodies {
             if let Some(n) = r.get_mut(b) {
                 *n -= 1;
@@ -399,7 +400,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Bucket<D, R> {
         meta: &ObjectMeta,
     ) -> Reading<D, R> {
         let bodies: Vec<u64> = meta.segments.iter().map(|s| s.body).collect();
-        let mut r = self.readers.lock().unwrap();
+        let mut r = self.readers.lock();
         for b in &bodies {
             *r.entry(*b).or_default() += 1;
         }
@@ -412,7 +413,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Bucket<D, R> {
     /// The bodies being read now. With the write lock held, no new reader
     /// can register until it's dropped (audit X1).
     fn readers(&self, _held: &crate::service_tree::OpsWriteHeld<'_>) -> Vec<u64> {
-        self.readers.lock().unwrap().keys().copied().collect()
+        self.readers.lock().keys().copied().collect()
     }
 
     /// Delete some unused bodies; again until there are none.

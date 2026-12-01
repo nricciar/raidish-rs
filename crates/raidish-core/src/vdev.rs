@@ -37,6 +37,26 @@ fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+/// Every subset of `items` with at most `max` elements (the empty one
+/// first, then by size), in `items`' order.
+pub fn subsets<T: Clone>(items: &[T], max: usize) -> Vec<Vec<T>> {
+    let mut out: Vec<Vec<T>> = vec![Vec::new()];
+    let mut last: Vec<(usize, Vec<T>)> = vec![(0, Vec::new())];
+    for _ in 0..max.min(items.len()) {
+        let mut next = Vec::new();
+        for (from, set) in &last {
+            for (i, item) in items.iter().enumerate().skip(*from) {
+                let mut s = set.clone();
+                s.push(item.clone());
+                next.push((i + 1, s));
+            }
+        }
+        out.extend(next.iter().map(|(_, s)| s.clone()));
+        last = next;
+    }
+    out
+}
+
 pub fn lcm(a: u64, b: u64) -> u64 {
     a / gcd(a, b) * b
 }

@@ -8,6 +8,7 @@ description = "RAIDish identity and transport: the cluster PKI, TLS, request aut
 testutil = ["dep:tempfile", "raidish-types/testutil"]
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "io-util", "sync"] }
 serde = { workspace = true }

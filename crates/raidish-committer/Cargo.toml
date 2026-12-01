@@ -8,6 +8,7 @@ description = "The RAIDish committer: committing the pool for the cluster, the h
 testutil = ["raidish-types/testutil", "raidish-core/testutil", "raidish-auth/testutil", "raidish-cluster/testutil", "raidish-vm/testutil"]
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
 raidish-auth = { workspace = true }

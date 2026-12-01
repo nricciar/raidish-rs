@@ -26,8 +26,9 @@ use crate::writer::{CommitError, FsOp, ObjLease, path_string};
 use std::path::{Path, PathBuf};
 
 /// A file being written. Call `finish` to commit it or `abort` to give its
-/// space back; dropped without either, its records are left unreferenced
-/// until the pool is reopened (a writer's never reach the committer).
+/// space back. Dropped without either, its records are given back too
+/// (H-8), unless `finish` had begun handing them over: then whether they're
+/// linked in is unknown, and they're left be.
 pub struct FileWriter<'a, D: PoolDevice, R: Mutable> {
     fs: &'a FileSystem<D, R>,
     path: PathBuf,
@@ -43,6 +44,8 @@ pub struct FileWriter<'a, D: PoolDevice, R: Mutable> {
     size: u64,
     /// Lent metaslabs pinned by what's written (a writer only), one per record.
     pinned: Vec<MetaslabIdx>,
+    /// `finish` is handing the records over (see the type's docs).
+    handed_over: bool,
 }
 
 /// How many times a record write borrows more space before giving up
@@ -87,6 +90,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
             pending: Vec::new(),
             size: 0,
             pinned: Vec::new(),
+            handed_over: false,
         })
     }
 
@@ -293,6 +297,7 @@ impl<'a, D: PoolDevice, R: Mutable> FileWriter<'a, D, R> {
             self.abort().await;
             return Err(e.into());
         }
+        self.handed_over = true;
         let r = match self.fs.mutable() {
             MutView::Writer(fs) => self.finish_writer(fs, tree).await,
             MutView::Committer(fs) => self.finish_local(fs, tree).await,
@@ -443,6 +448,17 @@ impl<'a, D: PoolDevice, R: Mutable> FileWriter<'a, D, R> {
 
 impl<D: PoolDevice, R: Mutable> Drop for FileWriter<'_, D, R> {
     fn drop(&mut self) {
+        // Every write to them finished (a record is kept only once it's
+        // written), so they're reusable at once. On a committer the next
+        // commit records them free again.
+        if !self.handed_over {
+            let records = self.leaves.drain(..).chain(self.indirects.drain(..));
+            crate::object::unallocate_now(
+                &self.fs.metaslabs,
+                self.fs.layout,
+                records.map(|p| (p.extent().start, p.extent().len)),
+            );
+        }
         self.unpin();
     }
 }

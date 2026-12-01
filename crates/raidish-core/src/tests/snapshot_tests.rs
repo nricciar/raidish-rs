@@ -317,3 +317,26 @@ async fn h7_deleting_a_clone_does_not_swallow_origin_read_error() {
     fs.delete_volume(&ds("clone")).await.unwrap();
     fs.destroy_snapshot(&ds("vol"), "s1").await.unwrap();
 }
+
+/// H-3: a committer opening the pool starts its birth floor past every TXG
+/// in the uberblock ring, on its own (not only when the committer service
+/// raises it): a block stamped no newer than a snapshot a previous
+/// committer took can't be committed as a head's own.
+#[tokio::test]
+async fn h3_opening_the_pool_sets_the_birth_floor() {
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    fs.create_block(&ds("vol"), VOL, VOLBLOCK_ALIGN)
+        .await
+        .unwrap();
+    fs.block_write(&ds("vol"), 0, &pattern(4096, 1))
+        .await
+        .unwrap();
+    fs.sync().await.unwrap();
+    let snap = fs.create_snapshot(&ds("vol"), "s").await.unwrap();
+    drop(fs);
+
+    let fs = pool.load().await;
+    assert!(fs.birth_floor() > snap, "{} <= {}", fs.birth_floor(), snap);
+    assert_eq!(fs.birth_floor(), fs.open_txg().await);
+}

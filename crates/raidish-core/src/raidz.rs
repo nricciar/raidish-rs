@@ -1,5 +1,5 @@
 use crate::coords::{MemberIdx, PoolDiskIdx, StripeId, VdevLba};
-use crate::disk::{BLOCK_SIZE, Block, Candidates, DiskError, zeroed_blocks};
+use crate::disk::{BLOCK_SIZE, Block, Candidates, DiskError, Rebuilt, zeroed_blocks};
 use crate::disks::{DiskSet, WriteAcks, fenced_any, ok_mask, read_or_fenced};
 use crate::vdev::{LabelScan, LabelScore, StripeCheck, Vdev};
 use async_trait::async_trait;
@@ -357,28 +357,34 @@ impl Vdev for RaidZ {
             present[i] = true;
         }
 
-        // Several Reed-Solomon decodes per block: off the async thread, so a
+        // Many Reed-Solomon decodes per block: off the async thread, so a
         // self-heal of a whole record can't stall other tasks (disk
         // keepalives, servers) for hundreds of milliseconds.
         let (data, parity) = (self.data, self.parity);
         let rebuilds = crate::rt::spawn_blocking(move || {
-            // (excluded shard position, or `target` for "only itself", rebuild)
-            let mut out: Vec<(usize, Box<Block>)> = Vec::new();
-            for exclude in 0..n {
-                let mut using = present.clone();
-                using[exclude] = false;
-                if using.iter().filter(|&&p| p).count() < data {
+            // Rebuilt without the target and without each set of up to
+            // parity - 1 other shards: with the target, that's every guess
+            // of up to `parity` bad disks (H-4). (shard positions used, block)
+            let others: Vec<usize> = (0..n).filter(|&i| i != target).collect();
+            let mut out: Vec<(Vec<usize>, Box<Block>)> = Vec::new();
+            for exclude in crate::vdev::subsets(&others, parity.saturating_sub(1)) {
+                // Exactly `data` inputs, so the decoder can't mix in a bad one.
+                let sources: Vec<usize> = others
+                    .iter()
+                    .copied()
+                    .filter(|i| present[*i] && !exclude.contains(i))
+                    .take(data)
+                    .collect();
+                if sources.len() < data || out.iter().any(|(s, _)| *s == sources) {
                     continue;
                 }
-                // Exactly `data` inputs, so the decoder can't mix in a bad one.
-                let mut kept = 0;
-                for u in using.iter_mut().filter(|u| **u) {
-                    kept += 1;
-                    *u = kept <= data;
+                let mut using = vec![false; n];
+                for &i in &sources {
+                    using[i] = true;
                 }
                 let mut rebuilt = Box::new([0u8; BLOCK_SIZE]);
                 if decode_shard(data, parity, &shards, &using, target, &mut rebuilt[..]).is_ok() {
-                    out.push((exclude, rebuilt));
+                    out.push((sources, rebuilt));
                 }
             }
             out
@@ -386,22 +392,16 @@ impl Vdev for RaidZ {
         .await
         .map_err(io_err)?;
 
-        let mut out = vec![None; self.disks.len()];
-        for (exclude, rebuilt) in rebuilds {
-            out[self.members[exclude].as_usize()] = Some(rebuilt);
-        }
-        // A bad disk in another vdev of the pool doesn't constrain how this
-        // block is rebuilt.
-        if let Some(any) = out.iter().flatten().next().cloned() {
-            for (d, slot) in self.disks.indexes().zip(out.iter_mut()) {
-                if !self.members.contains(&d) {
-                    *slot = Some(any.clone());
-                }
-            }
-        }
         Ok(Candidates {
-            disk: self.members[target],
-            rebuilt: out,
+            members: self.members.clone(),
+            tolerance: self.parity,
+            rebuilt: rebuilds
+                .into_iter()
+                .map(|(sources, block)| Rebuilt {
+                    sources: sources.into_iter().map(|i| self.members[i]).collect(),
+                    block,
+                })
+                .collect(),
         })
     }
 

@@ -397,7 +397,7 @@ fn skip_cb_sec(r: &mut Reader<'_>) -> XdrResult<()> {
 pub struct Server<D: PoolDevice, R: Mutable> {
     backend: Arc<Backend<D, R>>,
     node: String,
-    state: std::sync::RwLock<Arc<StateTable>>,
+    state: parking_lot::RwLock<Arc<StateTable>>,
     cluster: Option<Arc<dyn V4Cluster>>,
     /// Whether this node owns the state (always, without a cluster).
     owning: AtomicBool,
@@ -427,7 +427,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
         Server {
             backend,
             node: node.to_string(),
-            state: std::sync::RwLock::new(Arc::new(StateTable::new())),
+            state: parking_lot::RwLock::new(Arc::new(StateTable::new())),
             cluster,
             owning: AtomicBool::new(owning),
         }
@@ -435,7 +435,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
 
     /// The state table (it's replaced on an ownership change).
     pub fn st(&self) -> Arc<StateTable> {
-        self.state.read().unwrap().clone()
+        self.state.read().clone()
     }
 
     pub fn is_owner(&self) -> bool {
@@ -445,14 +445,14 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
     /// Take over the state: none is carried over, but `records` (clients
     /// that held state before) may reclaim theirs for `GRACE`.
     pub fn become_owner(&self, records: Vec<Vec<u8>>) {
-        *self.state.write().unwrap() = Arc::new(StateTable::with_grace(records, GRACE));
+        *self.state.write() = Arc::new(StateTable::with_grace(records, GRACE));
         self.owning.store(true, Ordering::SeqCst);
     }
 
     /// Hand the state over (it's dropped here).
     pub fn become_follower(&self) {
         self.owning.store(false, Ordering::SeqCst);
-        *self.state.write().unwrap() = Arc::new(StateTable::new());
+        *self.state.write() = Arc::new(StateTable::new());
     }
 
     async fn record(&self, client: &[u8], present: bool) {

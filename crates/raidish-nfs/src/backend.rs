@@ -241,14 +241,14 @@ pub struct Backend<D: PoolDevice, R: Mutable> {
     node: String,
     /// This node's write verifier: changed whenever unstable writes
     /// acknowledged here may have been lost, so clients resend them.
-    verifier: std::sync::Mutex<[u8; 8]>,
+    verifier: parking_lot::Mutex<[u8; 8]>,
     held: tokio::sync::Mutex<HashMap<FileId, Held>>,
     /// Held for writing while `tidy` closes a file (from leaving `held` to
     /// a failed close's new verifier), for reading by `commit_local`: a
     /// COMMIT never finds the file gone and the verifier not yet changed,
     /// and answers with the old one for writes that were lost (audit N1).
     closing: tokio::sync::RwLock<()>,
-    last_refresh: std::sync::Mutex<Option<Instant>>,
+    last_refresh: parking_lot::Mutex<Option<Instant>>,
     close_after: Duration,
     peers: Option<Arc<dyn Peers>>,
 }
@@ -264,7 +264,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         Backend {
             source,
             leases,
-            verifier: std::sync::Mutex::new(
+            verifier: parking_lot::Mutex::new(
                 crate::fs::new_guid(std::process::id() as u64).to_be_bytes(),
             ),
             node,
@@ -364,7 +364,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
 
     /// This node's current write verifier.
     pub fn verifier(&self) -> [u8; 8] {
-        *self.verifier.lock().unwrap()
+        *self.verifier.lock()
     }
 
     /// Unstable writes acknowledged with the current verifier may be gone
@@ -372,7 +372,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     /// meanwhile): a new verifier makes every client resend what it hasn't
     /// seen committed.
     fn lost_writes(&self, id: FileId, why: &str) {
-        let mut v = self.verifier.lock().unwrap();
+        let mut v = self.verifier.lock();
         let old = u64::from_be_bytes(*v);
         *v = crate::fs::new_guid(old ^ id.get()).to_be_bytes();
         eprintln!("nfs: object {}: {}; new write verifier", id, why);
@@ -388,7 +388,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     pub async fn fs(&self) -> NfsResult<Arc<FileSystem<D, R>>> {
         let fs = (self.source)().ok_or(status::JUKEBOX)?;
         let due = {
-            let mut last = self.last_refresh.lock().unwrap();
+            let mut last = self.last_refresh.lock();
             let due = last.is_none_or(|t| t.elapsed() >= REFRESH_EVERY);
             if due {
                 *last = Some(Instant::now());
@@ -452,7 +452,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     /// periodic refresh).
     async fn catch_up(&self, fs: &FileSystem<D, R>) -> NfsResult<()> {
         fs.refresh_root().await.map_err(err)?;
-        *self.last_refresh.lock().unwrap() = Some(Instant::now());
+        *self.last_refresh.lock() = Some(Instant::now());
         Ok(())
     }
 

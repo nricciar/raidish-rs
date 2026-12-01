@@ -506,7 +506,7 @@ impl Agent {
                 }
             }
         }
-        self.state.write().unwrap().vm_errors = errors;
+        self.state.write().vm_errors = errors;
     }
 
     /// Destroy (no shutdown: there's no time) every VM of ours here using

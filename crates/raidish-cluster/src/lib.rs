@@ -123,7 +123,8 @@ pub struct Cluster {
     voting: std::sync::atomic::AtomicBool,
     /// Votes are granted only in later terms than this: the newest term
     /// any peer reported when this node started without its state. It may
-    /// have voted in any of those before it lost the record.
+    /// have voted in any of those before it lost the record. Stored
+    /// (`Store::save_vote_floor`) before this node votes again.
     vote_floor: std::sync::atomic::AtomicU64,
     /// See [`Cluster::misconfigured`].
     misconfigured: std::sync::atomic::AtomicBool,
@@ -222,6 +223,9 @@ impl Cluster {
         let voting = !marker.exists();
         raft.runtime_config().elect(voting);
 
+        // Stored (I-17): a restart after catching up still refuses the terms
+        // this node may have voted in before it lost its state.
+        let vote_floor = store.vote_floor();
         let cluster = Arc::new(Cluster {
             name: name.to_string(),
             raft,
@@ -230,7 +234,7 @@ impl Cluster {
             http,
             data_dir,
             voting: std::sync::atomic::AtomicBool::new(voting),
-            vote_floor: std::sync::atomic::AtomicU64::new(0),
+            vote_floor: std::sync::atomic::AtomicU64::new(vote_floor),
             misconfigured: std::sync::atomic::AtomicBool::new(false),
         });
         if !voting {
@@ -620,6 +624,11 @@ impl Cluster {
         let (view, max_term) = self.peer_view().await;
         self.vote_floor
             .fetch_max(max_term, std::sync::atomic::Ordering::SeqCst);
+        // Stored before this node votes (a no-op once it is): a failure
+        // here keeps it from voting until it's stored.
+        self.store
+            .save_vote_floor(self.vote_floor.load(std::sync::atomic::Ordering::SeqCst))
+            .await?;
         // Whether a group is new is judged by the same test as the peers
         // (nothing past the initial membership), not by having Raft state:
         // a node that initialized and stopped before it voted has state, but

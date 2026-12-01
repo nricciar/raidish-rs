@@ -265,3 +265,19 @@ async fn unable_to_allocate_rolls_back() {
     assert!(matches!(err, Err(FileSystemError::NoSpace(_))));
     assert_eq!(free_map(&fs).await, before);
 }
+
+/// H-28: a free whose length runs past the end of the address space (a
+/// corrupt region from disk, say) is refused like one crossing its
+/// metaslab, not computed with a wrapping or panicking `start + len`.
+#[tokio::test]
+async fn h28_a_free_that_overflows_is_refused() {
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    let start = fs.layout.metaslab_start(0);
+    let before = total_free(&fs).await;
+    let mut tx = fs.begin_tx().await;
+    fs.free(&mut tx, start, u64::MAX - start + 1).await.unwrap();
+    fs.free(&mut tx, start, u64::MAX).await.unwrap();
+    drop(tx);
+    assert_eq!(total_free(&fs).await, before);
+}

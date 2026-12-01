@@ -240,7 +240,7 @@ pub fn init(opts: &InitOptions) -> Result<InitOutput, String> {
                 replace: false,
                 compromised: false,
             },
-            now + opts.token_ttl_ms,
+            now.saturating_add(opts.token_ttl_ms),
             &opts.admin_name,
         );
         apply(PkiOp::CreateEnrollment {

@@ -482,7 +482,7 @@ struct SinkState {
 #[derive(Clone)]
 pub struct EventSink {
     node: String,
-    state: Arc<std::sync::Mutex<SinkState>>,
+    state: Arc<parking_lot::Mutex<SinkState>>,
     wake: Arc<tokio::sync::Notify>,
 }
 
@@ -490,7 +490,7 @@ impl EventSink {
     pub fn new(node: &str) -> Self {
         EventSink {
             node: node.to_string(),
-            state: Arc::new(std::sync::Mutex::new(SinkState {
+            state: Arc::new(parking_lot::Mutex::new(SinkState {
                 queue: VecDeque::new(),
                 dropped: 0,
                 last: HashMap::new(),
@@ -517,7 +517,7 @@ impl EventSink {
             message: message.into(),
             by,
         };
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock();
         if s.queue.len() >= SINK_CAP {
             s.queue.pop_front();
             s.dropped += 1;
@@ -551,7 +551,7 @@ impl EventSink {
     ) -> bool {
         let message = message.into();
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.lock();
             if s.last.get(&subject) == Some(&message) {
                 return false;
             }
@@ -564,12 +564,12 @@ impl EventSink {
     /// The condition of `subject` is over (reported again next time).
     /// Returns whether it was on.
     pub fn clear(&self, subject: &Subject) -> bool {
-        self.state.lock().unwrap().last.remove(subject).is_some()
+        self.state.lock().last.remove(subject).is_some()
     }
 
     /// Take up to `n` queued events (and a note of any dropped).
     fn take(&self, n: usize) -> Vec<NewEvent> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock();
         let mut out = Vec::new();
         if s.dropped > 0 {
             out.push(NewEvent {
@@ -593,7 +593,7 @@ impl EventSink {
 
     /// Put back events that couldn't be sent (in front: they're older).
     fn put_back(&self, events: Vec<NewEvent>) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock();
         for e in events.into_iter().rev() {
             if s.queue.len() >= SINK_CAP {
                 s.dropped += 1;
@@ -606,7 +606,7 @@ impl EventSink {
     /// Queued, not yet sent.
     #[cfg(any(test, feature = "testutil"))]
     pub fn pending(&self) -> usize {
-        self.state.lock().unwrap().queue.len()
+        self.state.lock().queue.len()
     }
 
     /// Send what's queued, forever, through `send` (to the committer).

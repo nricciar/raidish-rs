@@ -32,10 +32,11 @@ use crate::peer_io::{PeerExport, PeerIo};
 use crate::types::{DatasetName, Epoch};
 use crate::vdev::Pool;
 use crate::volume_io::SwitchableIo;
+use parking_lot::Mutex;
 use raidish_core::role::{Writer, WriterFs};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -104,6 +105,12 @@ impl Export {
     /// Take it down: its clients drain, then the last sync.
     pub async fn close(self) -> Result<(), String> {
         self.handle.close().await.map_err(|e| e.to_string())
+    }
+
+    /// Take it down without the last sync (its dataset abandoned already):
+    /// see `ExportHandle::abort`.
+    pub async fn abort(self) {
+        self.handle.abort().await
     }
 }
 
@@ -245,8 +252,8 @@ impl Default for Volumes {
 }
 
 impl Volumes {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap()
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        self.inner.lock()
     }
 
     /// Poked when the agent loop should look again now, not a tick later:

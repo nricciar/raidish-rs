@@ -6,6 +6,7 @@ description = "RAIDish's node server (`raidish listen`): config, startup and the
 build = "build.rs"
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
 raidish-auth = { workspace = true }

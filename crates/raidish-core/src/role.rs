@@ -130,7 +130,7 @@ pub struct Committer {
     /// A resilver clears a disk only if no mark came while it scanned: one
     /// that did is a write the scan's snapshot doesn't have (audit D4).
     /// Only a committer clears a disk, so only it counts.
-    pub(crate) degraded_marks: std::sync::Mutex<Vec<u64>>,
+    pub(crate) degraded_marks: parking_lot::Mutex<Vec<u64>>,
     /// The lowest TXG new blocks may be stamped with (see
     /// `raise_birth_floor`).
     pub(crate) birth_floor: AtomicU64,
@@ -144,7 +144,7 @@ impl Committer {
         Committer {
             next_object: AtomicU64::new(1),
             uberblock_in_doubt: AtomicBool::new(false),
-            degraded_marks: std::sync::Mutex::new(vec![0; disks]),
+            degraded_marks: parking_lot::Mutex::new(vec![0; disks]),
             birth_floor: AtomicU64::new(0),
             commits: Commits::default(),
         }

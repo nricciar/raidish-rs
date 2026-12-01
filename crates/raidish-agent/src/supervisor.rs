@@ -96,7 +96,7 @@ impl NodeSupervisor {
     }
 
     fn desc(&self) -> Holder {
-        self.conf.shared.desc.lock().unwrap().clone()
+        self.conf.shared.desc.lock().clone()
     }
 
     /// Hold `node/<name>` (taken again once lost): whether it's held.
@@ -139,7 +139,7 @@ impl NodeSupervisor {
             return None;
         }
         let w = self.writer.take()?;
-        *self.conf.files.write().unwrap() = None;
+        *self.conf.files.write() = None;
         self.writer_tx.send_replace(None);
         Some(w)
     }
@@ -148,7 +148,7 @@ impl NodeSupervisor {
     pub(crate) async fn ensure_writer(&mut self) -> Result<&NodeWriter, String> {
         if self.writer.is_none() {
             let w = self.open_writer().await?;
-            *self.conf.files.write().unwrap() = Some(w.fs.clone());
+            *self.conf.files.write() = Some(w.fs.clone());
             self.conf.shared.volumes.set_writer(w.parts.clone());
             self.writer_tx.send_replace(Some(w.parts.clone()));
             self.writer = Some(w);

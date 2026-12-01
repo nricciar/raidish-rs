@@ -11,8 +11,8 @@
 use super::err;
 use crate::backend::NfsStat;
 use crate::disk::FileId;
+use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The lease clients renew (with every `SEQUENCE`), in seconds.
@@ -294,7 +294,7 @@ impl StateTable {
         let t = Self::new();
         if !owners.is_empty() {
             let set: HashSet<Vec<u8>> = owners.into_iter().collect();
-            t.inner.lock().unwrap().grace = Some(Grace {
+            t.inner.lock().grace = Some(Grace {
                 until: Instant::now() + grace,
                 eligible: set.clone(),
                 waiting: set,
@@ -307,7 +307,7 @@ impl StateTable {
     /// out): the clients that never came back, whose records can go. None
     /// while it lasts (or once reported).
     pub fn grace_over(&self) -> Option<Vec<Vec<u8>>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if inner.grace.is_none() || inner.in_grace() {
             return None;
         }
@@ -335,7 +335,7 @@ impl StateTable {
         verifier: [u8; 8],
         update: bool,
     ) -> Result<Exchanged, NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let existing = inner
             .clients
             .iter()
@@ -409,7 +409,7 @@ impl StateTable {
         slots: u32,
         encode: impl FnOnce([u8; 16]) -> Vec<u8>,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>), NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if (clientid >> 32) as u32 != self.instance {
             return Err(err::STALE_CLIENTID);
         }
@@ -460,7 +460,7 @@ impl StateTable {
     }
 
     pub fn destroy_session(&self, sid: &[u8; 16]) -> Result<(), NfsStat> {
-        match self.inner.lock().unwrap().sessions.remove(sid) {
+        match self.inner.lock().sessions.remove(sid) {
             Some(_) => Ok(()),
             None => Err(err::BADSESSION),
         }
@@ -468,7 +468,7 @@ impl StateTable {
 
     /// DESTROY_CLIENTID. Returns the client's owner string (to forget).
     pub fn destroy_clientid(&self, clientid: u64) -> Result<Vec<u8>, NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let Some(c) = inner.clients.get(&clientid) else {
             return Err(err::STALE_CLIENTID);
         };
@@ -481,14 +481,13 @@ impl StateTable {
     }
 
     pub fn session_exists(&self, sid: &[u8; 16]) -> bool {
-        self.inner.lock().unwrap().sessions.contains_key(sid)
+        self.inner.lock().sessions.contains_key(sid)
     }
 
     /// The session's slot count.
     pub fn slots(&self, sid: &[u8; 16]) -> Option<u32> {
         self.inner
             .lock()
-            .unwrap()
             .sessions
             .get(sid)
             .map(|s| s.slots.len() as u32)
@@ -497,7 +496,7 @@ impl StateTable {
     /// SEQUENCE: check slot `slot`'s `seqid` (RFC 8881 §2.10.6.1), renew
     /// the client's lease.
     pub fn sequence(&self, sid: &[u8; 16], slot: u32, seqid: u32) -> Result<Sequenced, NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let Some(s) = inner.sessions.get_mut(sid) else {
             return Err(err::BADSESSION);
         };
@@ -531,7 +530,7 @@ impl StateTable {
 
     /// The request on a slot is done; keep its reply for replays if asked.
     pub fn finish(&self, sid: &[u8; 16], slot: u32, reply: Option<Vec<u8>>) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if let Some(sl) = inner
             .sessions
             .get_mut(sid)
@@ -544,7 +543,7 @@ impl StateTable {
 
     /// RECLAIM_COMPLETE (once per client).
     pub fn reclaim_complete(&self, client: u64) -> Result<(), NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let c = inner.clients.get_mut(&client).ok_or(err::STALE_CLIENTID)?;
         if c.reclaim_complete {
             return Err(err::COMPLETE_ALREADY);
@@ -564,7 +563,7 @@ impl StateTable {
     /// that never confirmed): it used to take that client's record with
     /// it, so a failover's grace period wouldn't let it reclaim.
     pub fn expire(&self) -> Vec<Vec<u8>> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let limit = Duration::from_secs(LEASE_SECS as u64 + 15);
         let gone: Vec<u64> = inner
             .clients
@@ -622,7 +621,7 @@ impl StateTable {
         file: FileId,
         write: bool,
     ) -> Result<(), NfsStat> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         if sid.is_special() {
             // Anonymous I/O: refused if an open denies it.
             let denied = inner.on_file(file).any(|(_, s)| match &s.kind {
@@ -648,7 +647,7 @@ impl StateTable {
         if sid.is_special() {
             return Err(err::BAD_STATEID);
         }
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         self.grant(&inner, client, sid)
     }
 
@@ -668,7 +667,7 @@ impl StateTable {
 
     /// TEST_STATEID for one stateid.
     pub fn test(&self, client: u64, sid: &Stateid) -> NfsStat {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         match self.check(&inner, client, sid, None) {
             Ok(()) => err::OK,
             Err(e) => e,
@@ -677,7 +676,7 @@ impl StateTable {
 
     /// FREE_STATEID: a lock stateid holding nothing.
     pub fn free(&self, client: u64, sid: &Stateid) -> Result<(), NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         self.check(&inner, client, sid, None)?;
         match &inner.states[&sid.other].kind {
             Kind::Lock { held, .. } if held.is_empty() => {
@@ -710,7 +709,7 @@ impl StateTable {
     /// [`open`](Self::open) checks before shares, for an OPEN to ask
     /// before it changes the file system (a create).
     pub fn may_open(&self, client: u64, reclaim: bool) -> Result<(), NfsStat> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         if !inner.clients.get(&client).is_some_and(|c| c.confirmed) {
             return Err(err::STALE_CLIENTID);
         }
@@ -729,7 +728,7 @@ impl StateTable {
         deny: u32,
         reclaim: bool,
     ) -> Result<(Stateid, OpenUndo), NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         if !inner.clients.get(&client).is_some_and(|c| c.confirmed) {
             return Err(err::STALE_CLIENTID);
         }
@@ -797,7 +796,7 @@ impl StateTable {
     /// state it made goes, or the one it upgraded is as it was (unless
     /// it's been changed since, by its owner, who then knows of it).
     pub fn unopen(&self, undo: OpenUndo) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         match undo {
             OpenUndo::New(sid) => {
                 if inner
@@ -831,7 +830,7 @@ impl StateTable {
         access: u32,
         deny: u32,
     ) -> Result<Stateid, NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         let s = inner.states.get_mut(&sid.other).unwrap();
         let Kind::Open {
@@ -854,7 +853,7 @@ impl StateTable {
 
     /// CLOSE (refused while the owner still holds locks on the file).
     pub fn close(&self, client: u64, sid: &Stateid, file: FileId) -> Result<(), NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         if !matches!(inner.states[&sid.other].kind, Kind::Open { .. }) {
             return Err(err::BAD_STATEID);
@@ -902,7 +901,7 @@ impl StateTable {
         file: FileId,
         rw: bool,
     ) -> Result<Stateid, NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         self.check(&inner, client, by, Some(file))?;
         let existing = inner.on_file(file).find_map(|(o, s)| match s.kind {
             Kind::Layout { .. } if s.client == client => Some(*o),
@@ -939,7 +938,7 @@ impl StateTable {
     /// LAYOUTRETURN of a file's layout (layouts are whole-file: any return
     /// drops it).
     pub fn layout_return(&self, client: u64, sid: &Stateid, file: FileId) -> Result<(), NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         if !matches!(inner.states[&sid.other].kind, Kind::Layout { .. }) {
             return Err(err::BAD_STATEID);
@@ -950,7 +949,7 @@ impl StateTable {
 
     /// LAYOUTRETURN of every layout the client has.
     pub fn layout_return_all(&self, client: u64) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         let all: Vec<[u8; 12]> = inner
             .states
             .iter()
@@ -965,7 +964,7 @@ impl StateTable {
     /// Whether `client` has a layout of `file`.
     #[cfg(test)]
     pub fn has_layout(&self, client: u64, file: FileId) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         inner
             .on_file(file)
             .any(|(_, s)| s.client == client && matches!(s.kind, Kind::Layout { .. }))
@@ -1015,7 +1014,7 @@ impl StateTable {
         write: bool,
         reclaim: bool,
     ) -> Result<Result<Stateid, Denied>, NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         inner.grace_check(client, reclaim)?;
         let (other, owner) = match by {
             Locker::New { open, owner } => {
@@ -1081,7 +1080,7 @@ impl StateTable {
         r: Range,
         write: bool,
     ) -> Option<Denied> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock();
         Self::conflict(&inner, file, client, owner, &r, write)
     }
 
@@ -1093,7 +1092,7 @@ impl StateTable {
         file: FileId,
         r: Range,
     ) -> Result<Stateid, NfsStat> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         let s = inner.states.get_mut(&sid.other).unwrap();
         let Kind::Lock { held, .. } = &mut s.kind else {
@@ -1109,7 +1108,7 @@ impl StateTable {
 
     /// Drop all state on a file (it was removed).
     pub fn forget_file(&self, file: FileId) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock();
         for o in inner.files.remove(&file).unwrap_or_default() {
             inner.states.remove(&o);
         }
@@ -1186,25 +1185,13 @@ mod tests {
         let long_ago = Instant::now()
             .checked_sub(Duration::from_secs(LEASE_SECS as u64 + 60))
             .unwrap();
-        t.inner
-            .lock()
-            .unwrap()
-            .clients
-            .get_mut(&y.clientid)
-            .unwrap()
-            .renewed = long_ago;
+        t.inner.lock().clients.get_mut(&y.clientid).unwrap().renewed = long_ago;
         assert!(t.expire().is_empty(), "the confirmed client's record went");
-        assert!(t.inner.lock().unwrap().clients.contains_key(&x.clientid));
-        assert!(!t.inner.lock().unwrap().clients.contains_key(&y.clientid));
+        assert!(t.inner.lock().clients.contains_key(&x.clientid));
+        assert!(!t.inner.lock().clients.contains_key(&y.clientid));
 
         // The confirmed one lapsing does forget it.
-        t.inner
-            .lock()
-            .unwrap()
-            .clients
-            .get_mut(&x.clientid)
-            .unwrap()
-            .renewed = long_ago;
+        t.inner.lock().clients.get_mut(&x.clientid).unwrap().renewed = long_ago;
         assert_eq!(t.expire(), vec![b"c".to_vec()]);
     }
 

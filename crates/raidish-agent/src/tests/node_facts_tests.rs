@@ -112,24 +112,20 @@ fn a_migrations_tls_failure_is_kept_until_one_works() {
         "node-1",
         &Err("operation failed: job 'migration out' failed: no route".into()),
     );
-    assert!(st.migrate_tls.lock().unwrap().is_empty());
+    assert!(st.migrate_tls.lock().is_empty());
     st.note_migration(
         "node-1",
         &Err("internal error: unable to execute QEMU command 'object-add': Unable to access credentials /etc/pki/qemu/ca-cert.pem".into()),
     );
-    assert!(st.migrate_tls.lock().unwrap().contains_key("node-1"));
+    assert!(st.migrate_tls.lock().contains_key("node-1"));
     let tls = "Cannot load x509 certificate";
     st.note_migration("node-2", &Err(tls.into()));
     assert_eq!(
-        st.migrate_tls
-            .lock()
-            .unwrap()
-            .get("node-2")
-            .map(|s| s.0.as_str()),
+        st.migrate_tls.lock().get("node-2").map(|s| s.0.as_str()),
         Some(tls)
     );
     st.note_migration("node-2", &Ok(()));
-    assert!(!st.migrate_tls.lock().unwrap().contains_key("node-2"));
+    assert!(!st.migrate_tls.lock().contains_key("node-2"));
 }
 
 // ---- the TLS probe -------------------------------------------------------

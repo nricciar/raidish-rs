@@ -19,7 +19,7 @@ struct Writer {
     fs: Arc<CommitterFs<Pool>>,
     nbd: Arc<NbdServer<Pool, Committer>>,
     /// The volume's export (None: taken down).
-    held: std::sync::Mutex<Option<crate::export::ExportHandle>>,
+    held: parking_lot::Mutex<Option<crate::export::ExportHandle>>,
     epoch: AtomicU64,
     /// The epoch it took the volume over from cleanly (0: none).
     from: AtomicU64,
@@ -45,13 +45,13 @@ impl PeerVolumes for Writer {
 impl Writer {
     /// Take the export down (its connections drain).
     async fn unexport(&self) -> Result<(), FileSystemError> {
-        let h = self.held.lock().unwrap().take().expect("exported");
+        let h = self.held.lock().take().expect("exported");
         h.close().await
     }
 
     async fn export_again(&self) {
         let h = self.nbd.add_export(&ds("vol")).await.unwrap();
-        *self.held.lock().unwrap() = Some(h);
+        *self.held.lock() = Some(h);
     }
 }
 
@@ -75,7 +75,7 @@ async fn setup_with(conns: Option<Arc<crate::http::Connections>>) -> Setup {
         .await
         .unwrap();
     let nbd = Arc::new(NbdServer::with_bind(fs.clone(), "127.0.0.1", 0));
-    let held = std::sync::Mutex::new(Some(nbd.add_export(&ds("vol")).await.unwrap()));
+    let held = parking_lot::Mutex::new(Some(nbd.add_export(&ds("vol")).await.unwrap()));
     let writer = Arc::new(Writer {
         fs,
         nbd,
@@ -459,4 +459,140 @@ async fn revoking_the_proxy_ends_its_idle_session() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// A volume whose writes starting with `b'A'` wait for `gate` (one the
+/// test holds), to stand for a request still running on the writer.
+struct GatedIo {
+    inner: crate::volume_io::LocalIo<Pool, Committer>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[async_trait]
+impl VolumeIo for GatedIo {
+    async fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FileSystemError> {
+        self.inner.read(offset, buf).await
+    }
+    async fn write(&self, offset: u64, data: &[u8]) -> Result<usize, FileSystemError> {
+        let _g = if data.first() == Some(&b'A') {
+            Some(self.gate.lock().await)
+        } else {
+            None
+        };
+        self.inner.write(offset, data).await
+    }
+    async fn zero(&self, offset: u64, len: usize) -> Result<(), FileSystemError> {
+        self.inner.zero(offset, len).await
+    }
+    async fn flush(&self) -> Result<(), FileSystemError> {
+        self.inner.flush().await
+    }
+    async fn sync(&self) -> Result<(), FileSystemError> {
+        self.inner.sync().await
+    }
+    fn retired(&self) -> bool {
+        false
+    }
+}
+
+struct GatedVolumes {
+    io: Arc<SwitchableIo>,
+    life: crate::export::ExportLife,
+}
+
+#[async_trait]
+impl PeerVolumes for GatedVolumes {
+    fn export(&self, _volume: &DatasetName, _epoch: Epoch) -> Result<PeerExport, String> {
+        Ok(PeerExport {
+            size: 16 * MB,
+            io: self.io.clone(),
+            session: self.life.join().unwrap(),
+            from: Epoch::NONE,
+        })
+    }
+}
+
+/// Open a raw proxy connection to "vol" (answered `OK`).
+async fn raw_conn(
+    fixture: &crate::testing::Pki,
+    port: u16,
+) -> (
+    BufReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
+    tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>,
+) {
+    let connector = TlsConnector::from(Arc::new(fixture.tls.client_config().unwrap()));
+    let tls = dial(&connector, "127.0.0.1", port).await.unwrap();
+    let (rd, mut wr) = tokio::io::split(tls);
+    wr.write_all(format!("{} vol 7\n", PREAMBLE).as_bytes())
+        .await
+        .unwrap();
+    wr.flush().await.unwrap();
+    let mut rd = BufReader::new(rd);
+    let answer = read_line(&mut rd).await.unwrap();
+    assert!(answer.starts_with("OK "), "{:?}", answer);
+    (rd, wr)
+}
+
+async fn raw_write<W: AsyncWriteExt + Unpin>(wr: &mut W, handle: u64, offset: u64, data: &[u8]) {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+    msg.extend_from_slice(&0u16.to_be_bytes());
+    msg.extend_from_slice(&NBD_CMD_WRITE.to_be_bytes());
+    msg.extend_from_slice(&handle.to_be_bytes());
+    msg.extend_from_slice(&offset.to_be_bytes());
+    msg.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    msg.extend_from_slice(data);
+    wr.write_all(&msg).await.unwrap();
+    wr.flush().await.unwrap();
+}
+
+/// H-15: a write still running on a connection the proxy gave up on can't
+/// land after writes made on its next one: the next connection isn't
+/// answered until the old one's requests have run.
+#[tokio::test]
+async fn a_new_connection_waits_out_the_old_ones_requests() {
+    let pool = TestPool::new().await;
+    let fs = Arc::new(pool.format().await);
+    fs.create_block(&ds("vol"), 16 * MB, DEFAULT_VOLBLOCKSIZE)
+        .await
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let held = gate.clone().lock_owned().await;
+    let gated = GatedIo {
+        inner: crate::volume_io::LocalIo::new(fs.clone(), &ds("vol")),
+        gate,
+    };
+    let vols = Arc::new(GatedVolumes {
+        io: Arc::new(SwitchableIo::new(Arc::new(gated))),
+        life: crate::export::ExportLife::new(),
+    });
+    let fixture = crate::testing::Pki::new(vec![]);
+    let acceptor = TlsAcceptor::from(Arc::new(fixture.tls.server_config(true, &[]).unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let w: Arc<dyn PeerVolumes> = vols.clone();
+    tokio::spawn(async move { serve(listener, acceptor, w, None).await });
+
+    // The old connection: its write of A is running, held at the gate.
+    let (_r1, mut w1) = raw_conn(&fixture, port).await;
+    raw_write(&mut w1, 1, 0, &[b'A'; 4096]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The proxy gave up on it and writes B on a new connection; A's write
+    // gets to finish meanwhile.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+    });
+    let (mut r2, mut w2) = raw_conn(&fixture, port).await;
+    raw_write(&mut w2, 1, 0, &[b'B'; 4096]).await;
+    let mut hdr = [0u8; 16];
+    r2.read_exact(&mut hdr).await.unwrap();
+    assert_eq!(u32::from_be_bytes(hdr[4..8].try_into().unwrap()), 0);
+    release.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut got = vec![0u8; 4096];
+    fs.block_read(&ds("vol"), 0, &mut got).await.unwrap();
+    assert!(got.iter().all(|&b| b == b'B'), "the old write landed last");
 }

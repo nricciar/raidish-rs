@@ -10,6 +10,7 @@ use crate::dataset::{Dataset, DatasetFormat};
 use crate::disk::PoolDevice;
 use crate::fs::{FileSystem, FileSystemError};
 use crate::service_tree::spawn_while_alive;
+use parking_lot::Mutex;
 use pb::compare::{CompareResult, CompareTarget, TargetUnion};
 use pb::range_request::{SortOrder, SortTarget};
 use pb::request_op::Request;
@@ -18,7 +19,7 @@ use raidish_core::role::Mutable;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -517,7 +518,7 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
     /// Make every applied write durable (an intent log flush) and confirm
     /// this node's lease is still provably fresh (H-11).
     async fn settle(&self) -> Result<()> {
-        let target = *self.applied.lock().unwrap();
+        let target = *self.applied.lock();
         if self.durable.borrow().writes >= target.writes {
             self.fs.check_lease_fresh(&self.name)?;
             return Ok(());
@@ -541,7 +542,7 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
     /// fresh. Called with the dataset's operations read-locked (no write is
     /// applied meanwhile).
     async fn read_barrier(&self) -> Result<()> {
-        let applied = *self.applied.lock().unwrap();
+        let applied = *self.applied.lock();
         if self.durable.borrow().writes < applied.writes {
             self.settle().await?;
         } else {
@@ -561,7 +562,7 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
         T: Send,
     {
         let ds = self.ds().await?;
-        let out = {
+        let (out, changed) = {
             let _w = ds.ops.write().await;
             let t = Txn::begin(&self.fs, &ds.obj).await?;
             let meta = read_meta(&t).await?;
@@ -577,11 +578,11 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
             let out = f(&mut w).await?;
             let (changed, rev, added, removed) = w.finish().await?;
             if changed {
-                let mut a = self.applied.lock().unwrap();
+                let mut a = self.applied.lock();
                 a.writes += 1;
                 a.rev = rev;
             }
-            let mut l = self.leases.lock().unwrap();
+            let mut l = self.leases.lock();
             let now = Instant::now();
             for (id, ttl) in added {
                 l.insert(id, (ttl, now + secs(ttl)));
@@ -589,11 +590,16 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
             for id in removed {
                 l.remove(&id);
             }
-            out
+            (out, changed)
         };
-        // Durable before it's answered (and so is anything it read).
-        self.settle().await?;
-        Ok(out)
+        // Durable before it's answered (and so is anything it read). Applied
+        // but not confirmed durable, its outcome is unknown, not failed
+        // (`outcome_unknown`): it stays applied, as a replay would have it.
+        match self.settle().await {
+            Ok(()) => Ok(out),
+            Err(EtcdError::Fs(e)) if changed => Err(crate::service_tree::outcome_unknown(e).into()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Run a read at the durable state.
@@ -607,6 +613,10 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
         >,
     {
         let ds = self.ds().await?;
+        // Flushed before the operations lock too, so writers aren't held off
+        // for a whole intent-log flush (H-11 / I-30); under the lock it's then
+        // a no-op, unless a write was applied in between.
+        self.read_barrier().await?;
         let _r = ds.ops.read().await;
         self.read_barrier().await?;
         let t = Txn::begin(&self.fs, &ds.obj).await?;
@@ -813,12 +823,13 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
         // Renewing one that's just been granted must see it: wait for the
         // grant (any applied write) to be durable, as reads do.
         let ds = self.ds().await?;
+        self.read_barrier().await?;
         let _r = ds.ops.read().await;
         self.read_barrier().await?;
         self.fs.check_lease_fresh(&self.name)?;
         let rev = self.durable.borrow().rev;
         let ttl = {
-            let mut l = self.leases.lock().unwrap();
+            let mut l = self.leases.lock();
             match l.get_mut(&id) {
                 Some((ttl, deadline)) => {
                     *deadline = Instant::now() + secs(*ttl);
@@ -854,7 +865,7 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
                 })
             })
             .await?;
-        let entry = self.leases.lock().unwrap().get(&r.id).copied();
+        let entry = self.leases.lock().get(&r.id).copied();
         let (ttl, granted) = match (exists, entry) {
             (true, Some((granted, deadline))) => {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -895,7 +906,6 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
         let expired: Vec<i64> = self
             .leases
             .lock()
-            .unwrap()
             .iter()
             .filter(|(_, (_, d))| *d <= now)
             .map(|(id, _)| *id)
@@ -917,7 +927,6 @@ impl<D: PoolDevice + 'static, R: Mutable> EtcdStore<D, R> {
         self.write(move |w| {
             let due = leases
                 .lock()
-                .unwrap()
                 .get(&id)
                 .is_none_or(|(_, d)| *d <= Instant::now());
             Box::pin(async move {
