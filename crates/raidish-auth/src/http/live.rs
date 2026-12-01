@@ -6,13 +6,14 @@
 //! presents as a client: one swap (a renewal, CA-4a) reaches every acceptor
 //! and connector made from the same `TlsConfig`.
 
+use parking_lot::RwLock;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// This process's certificate chain and key, as server and as client.
 #[derive(Debug)]
@@ -42,25 +43,25 @@ impl LiveIdentity {
         key: PrivateKeyDer<'static>,
     ) -> Result<(), String> {
         let ck = certified(chain, key)?;
-        *self.0.write().unwrap() = ck;
+        *self.0.write() = ck;
         Ok(())
     }
 
     /// The leaf being served now.
     pub fn leaf(&self) -> CertificateDer<'static> {
-        self.0.read().unwrap().cert[0].clone()
+        self.0.read().cert[0].clone()
     }
 }
 
 impl ResolvesServerCert for LiveIdentity {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.read().unwrap().clone())
+        Some(self.0.read().clone())
     }
 }
 
 impl rustls::client::ResolvesClientCert for LiveIdentity {
     fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.read().unwrap().clone())
+        Some(self.0.read().clone())
     }
 
     fn has_certs(&self) -> bool {
@@ -114,12 +115,12 @@ impl LiveTrust {
     /// Trust `roots` from the next handshake on.
     pub fn set(&self, roots: Vec<CertificateDer<'static>>) -> Result<(), String> {
         let v = verifier(roots, self.mandatory)?;
-        *self.inner.write().unwrap() = v;
+        *self.inner.write() = v;
         Ok(())
     }
 
     fn current(&self) -> Arc<dyn ClientCertVerifier> {
-        self.inner.read().unwrap().clone()
+        self.inner.read().clone()
     }
 }
 

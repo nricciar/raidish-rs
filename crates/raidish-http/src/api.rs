@@ -239,7 +239,7 @@ async fn agent_status(
     _auth: crate::auth::CanRead,
     State(r): State<DiskRoutes>,
 ) -> Json<crate::agent::AgentStatus> {
-    Json(r.agent.read().unwrap().clone())
+    Json(r.agent.read().clone())
 }
 
 /// The fence's startup barrier, its cluster half (audit R1b): the

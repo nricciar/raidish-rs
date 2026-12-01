@@ -1,8 +1,8 @@
 //! `SwitchableIo`: pausing and switching backends under running requests.
 
 use super::*;
+use parking_lot::Mutex;
 use raidish_core::role::CommitterFs;
-use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -34,10 +34,7 @@ impl Fake {
         })
     }
     fn note(&self, what: &str) {
-        self.log
-            .lock()
-            .unwrap()
-            .push(format!("{} {}", self.name, what));
+        self.log.lock().push(format!("{} {}", self.name, what));
     }
 }
 
@@ -126,10 +123,7 @@ async fn pause_waits_for_requests_in_flight_and_holds_new_ones() {
     pauser.await.unwrap();
     assert_eq!(read.await.unwrap(), b'b');
     io.flush().await.unwrap();
-    assert_eq!(
-        *log.lock().unwrap(),
-        vec!["a write 1", "b read 2", "b flush"]
-    );
+    assert_eq!(*log.lock(), vec!["a write 1", "b read 2", "b flush"]);
 }
 
 #[tokio::test]
@@ -145,7 +139,7 @@ async fn a_pause_dropped_without_a_new_backend_keeps_the_old_one() {
     io.zero(4, 1).await.unwrap();
     io.switch(Fake::new("b", &log)).await;
     io.sync().await.unwrap();
-    assert_eq!(*log.lock().unwrap(), vec!["a read 0", "a zero 4", "b sync"]);
+    assert_eq!(*log.lock(), vec!["a read 0", "a zero 4", "b sync"]);
 }
 
 #[tokio::test]
@@ -156,7 +150,6 @@ async fn one_sync_loop_per_file_system() {
         let ptr = Arc::as_ptr(fs) as *const ();
         SYNC_LOOPS
             .lock()
-            .unwrap()
             .iter()
             .filter(|w| w.as_ptr() as *const () == ptr)
             .count()

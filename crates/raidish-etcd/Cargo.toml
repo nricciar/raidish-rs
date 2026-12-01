@@ -6,6 +6,7 @@ description = "An etcd v3 server (KV, Watch, Lease and the status services) over
 build = "build.rs"
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "io-util"] }

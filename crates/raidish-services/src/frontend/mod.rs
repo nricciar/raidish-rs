@@ -40,10 +40,11 @@ use crate::pki::Role;
 use crate::types::DatasetName;
 use crate::types::Epoch;
 use crate::vdev::Pool;
+use parking_lot::{Mutex, RwLock};
 use raidish_core::role::{Mutable, Writer};
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -333,7 +334,7 @@ impl<R: Mutable> Frontend<R> {
             .filter_map(|r| r.port)
             .collect();
         {
-            let mut g = self.routing.write().unwrap();
+            let mut g = self.routing.write();
             if g.routes == routes && g.nodes == nodes {
                 return self.listen_etcd(&ports);
             }
@@ -345,19 +346,19 @@ impl<R: Mutable> Frontend<R> {
     }
 
     pub fn route(&self, name: &str) -> Option<Route> {
-        self.routing.read().unwrap().routes.get(name).cloned()
+        self.routing.read().routes.get(name).cloned()
     }
 
     pub fn routes(&self) -> BTreeMap<String, Route> {
-        self.routing.read().unwrap().routes.clone()
+        self.routing.read().routes.clone()
     }
 
     pub fn nodes(&self) -> BTreeMap<String, String> {
-        self.routing.read().unwrap().nodes.clone()
+        self.routing.read().nodes.clone()
     }
 
     pub fn local(&self, name: &str) -> Option<Arc<Local<R>>> {
-        self.local.read().unwrap().get(name).cloned()
+        self.local.read().get(name).cloned()
     }
 
     /// Where `name` (a `format` dataset) is served: here (`pick` takes
@@ -385,7 +386,7 @@ impl<R: Mutable> Frontend<R> {
 
     /// Listen on every etcd dataset's port (and no others).
     fn listen_etcd(self: &Arc<Self>, ports: &[u16]) {
-        let mut l = self.etcd_ports.lock().unwrap();
+        let mut l = self.etcd_ports.lock();
         l.retain(|p, task| {
             let keep = ports.contains(p);
             if !keep {
@@ -439,7 +440,6 @@ impl<R: Mutable> Frontend<R> {
         let Some(name) = self
             .routing
             .read()
-            .unwrap()
             .routes
             .iter()
             .find(|(_, r)| r.format == DatasetFormat::Etcd && r.port == Some(port))
@@ -534,12 +534,7 @@ impl<R: Mutable> Frontend<R> {
                 )));
             }
         };
-        if let Some(old) = self
-            .local
-            .write()
-            .unwrap()
-            .insert(name.to_string(), Arc::new(local))
-        {
+        if let Some(old) = self.local.write().insert(name.to_string(), Arc::new(local)) {
             old.stop();
         }
         self.changed.notify_waiters();
@@ -548,7 +543,7 @@ impl<R: Mutable> Frontend<R> {
 
     /// Stop serving `name` here.
     pub fn stop_local(&self, name: &DatasetName) {
-        if let Some(l) = self.local.write().unwrap().remove(name.as_str()) {
+        if let Some(l) = self.local.write().remove(name.as_str()) {
             l.stop();
         }
     }
@@ -595,7 +590,7 @@ impl<R: Mutable> Frontend<R> {
                     // Gone from this node's routes now (the agents' next
                     // round says so everywhere).
                     reenable.props = None;
-                    self.routing.write().unwrap().routes.remove(name.as_str());
+                    self.routing.write().routes.remove(name.as_str());
                     self.changed.notify_waiters();
                     return Ok(true);
                 }
@@ -616,11 +611,11 @@ impl<R: Mutable> Frontend<R> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
         loop {
             let wait = self.changed.notified();
-            if cond(&self.routing.read().unwrap().routes) {
+            if cond(&self.routing.read().routes) {
                 return true;
             }
             if tokio::time::timeout_at(deadline, wait).await.is_err() {
-                return cond(&self.routing.read().unwrap().routes);
+                return cond(&self.routing.read().routes);
             }
         }
     }

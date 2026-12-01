@@ -129,10 +129,10 @@ pub struct VmRuntime {
     pub node: String,
     /// The pool's GUID (hex), once the agent has read it: until then no
     /// domain is this node's.
-    pool: std::sync::RwLock<Option<String>>,
+    pool: parking_lot::RwLock<Option<String>>,
     /// VMs to shut down (destroyed after the timeout) and start again from
     /// their current XML.
-    restart: std::sync::Mutex<std::collections::BTreeSet<crate::types::VmName>>,
+    restart: parking_lot::Mutex<std::collections::BTreeSet<crate::types::VmName>>,
     /// See `VmConfig::migrate_uri`, `migrate_host`, `migrate_timeout_s`.
     pub migrate_uri: Option<String>,
     pub migrate_host: Option<String>,
@@ -218,29 +218,29 @@ impl VmRuntime {
 
     /// The pool's GUID is known: domains can be told apart as this node's.
     pub fn set_pool(&self, guid: u64) {
-        *self.pool.write().unwrap() = Some(format!("{:016x}", guid));
+        *self.pool.write() = Some(format!("{:016x}", guid));
     }
 
     /// Shut VM `name` down and start it again from its current XML.
     pub fn restart(&self, name: &crate::types::VmName) {
-        self.restart.lock().unwrap().insert(name.clone());
+        self.restart.lock().insert(name.clone());
     }
 
     /// Whether VM `name` is to be restarted.
     pub fn restarting(&self, name: &crate::types::VmName) -> bool {
-        self.restart.lock().unwrap().contains(name)
+        self.restart.lock().contains(name)
     }
 
     /// Forget the restarts of VMs `running` no longer says are up (done:
     /// their old domain is gone).
     pub fn restarts_done(&self, running: impl Fn(&str) -> bool) {
-        self.restart.lock().unwrap().retain(|n| running(n));
+        self.restart.lock().retain(|n| running(n));
     }
 
     /// Who this node is to libvirt; None until the pool's GUID is known.
     pub fn ident(&self) -> Option<VmIdent> {
         Some(VmIdent {
-            pool: self.pool.read().unwrap().clone()?,
+            pool: self.pool.read().clone()?,
             node: self.node.clone(),
         })
     }

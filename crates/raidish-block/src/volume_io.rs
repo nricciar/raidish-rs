@@ -12,9 +12,10 @@ use crate::disk::PoolDevice;
 use crate::fs::{FileSystem, FileSystemError};
 use crate::types::DatasetName;
 use async_trait::async_trait;
+use parking_lot::Mutex as SyncMutex;
 use raidish_core::role::Mutable;
 use std::any::Any;
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
@@ -280,7 +281,7 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 
 /// File systems that already have a background sync loop, by address. Weak,
 /// so a dropped file system (and its loop) doesn't pin the entry.
-static SYNC_LOOPS: StdMutex<Vec<Weak<dyn Any + Send + Sync>>> = StdMutex::new(Vec::new());
+static SYNC_LOOPS: SyncMutex<Vec<Weak<dyn Any + Send + Sync>>> = SyncMutex::new(Vec::new());
 
 /// Start the background TXG sync for `fs` unless one is already running.
 /// Shared by every NBD server and NVMe/TCP target on the same file system;
@@ -290,7 +291,7 @@ where
     D: PoolDevice + Send + Sync + 'static,
 {
     {
-        let mut loops = SYNC_LOOPS.lock().unwrap();
+        let mut loops = SYNC_LOOPS.lock();
         loops.retain(|w| w.strong_count() > 0);
         let ptr = Arc::as_ptr(fs) as *const ();
         if loops.iter().any(|w| w.as_ptr() as *const () == ptr) {

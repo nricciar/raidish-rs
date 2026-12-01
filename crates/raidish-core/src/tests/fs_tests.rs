@@ -200,3 +200,28 @@ async fn a_pool_without_an_uberblock_does_not_load() {
         Err(FileSystemError::NotFormatted)
     ));
 }
+
+/// H-8: a file writer dropped without `finish` or `abort` (its caller gone
+/// mid-upload) gives back the records it wrote. They used to stay
+/// allocated, and the next commit recorded them so.
+#[tokio::test]
+async fn a_dropped_file_writer_gives_its_space_back() {
+    let pool = crate::test_util::TestPool::new().await;
+    let fs = pool.format().await;
+    fs.commit_txg().await.unwrap();
+    let before = fs.allocatable_blocks().await;
+    {
+        let mut w = fs
+            .file_writer(std::path::Path::new("/big"), None)
+            .await
+            .unwrap();
+        w.write(&vec![7u8; 1 << 20]).await.unwrap();
+        assert!(
+            fs.allocatable_blocks().await < before,
+            "nothing written yet"
+        );
+    }
+    assert_eq!(fs.allocatable_blocks().await, before);
+    fs.commit_txg().await.unwrap();
+    assert!(fs.find_orphaned_blocks().await.unwrap().is_empty());
+}

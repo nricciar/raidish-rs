@@ -506,9 +506,9 @@ async fn a_followers_lease_survives_losing_the_leader() {
         .await
         .unwrap(),
     );
-    let lost = Arc::new(std::sync::Mutex::new(None::<String>));
+    let lost = Arc::new(parking_lot::Mutex::new(None::<String>));
     let l = lost.clone();
-    held.hold(move |m| *l.lock().unwrap() = Some(m));
+    held.hold(move |m| *l.lock() = Some(m));
 
     // Wait for a renewal, then stop the leader just before the next one.
     let expires = |n: &TestNode| {
@@ -529,7 +529,7 @@ async fn a_followers_lease_survives_losing_the_leader() {
     // Well past a TTL later, it's still held, and the new leader renewed it.
     let rest: Vec<&TestNode> = nodes.iter().filter(|n| n.cluster.name != leader).collect();
     tokio::time::sleep(lease::LEASE_TTL * 3 / 2).await;
-    assert_eq!(*lost.lock().unwrap(), None, "the follower lost its lease");
+    assert_eq!(*lost.lock(), None, "the follower lost its lease");
     assert!(held.fresh(), "the lease went stale");
     assert!(
         leader_of(&rest).is_some_and(|l| l != leader),

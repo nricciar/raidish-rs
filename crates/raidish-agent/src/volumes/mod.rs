@@ -314,7 +314,8 @@ impl Agent {
         };
         // Written here from now on (peers may proxy to it); the device next.
         if let Err(vol) = guard.finish(vol, Took::Running) {
-            wind_down(&*self.attacher, Some(&parts), &v.name, vol, true).await;
+            // Its writer is gone: nothing can be committed (H-16).
+            wind_down(&*self.attacher, Some(&parts), &v.name, vol, false).await;
             return Err(StartError::Busy("this node's writer went away".into()));
         }
         let attached = if needs_attach {
@@ -529,27 +530,33 @@ pub(crate) async fn wind_down(
     v: Owned,
     clean: bool,
 ) {
+    // Lost, it's let go of first (H-16): what's still in flight, the
+    // device's last writes included, then fails at once rather than being
+    // drained and synced into a dataset this node may no longer write.
+    // (Acknowledged writes are in its intent log, replayed by the next
+    // owner.)
+    if !clean && let Some(w) = w {
+        w.fs.abandon_dataset(name);
+    }
     if v.attach.device().is_some()
         && let Err(e) = attacher.detach(name, v.export.transport).await
     {
         eprintln!("agent: detaching '{}': {}", name, e);
     }
+    if !clean {
+        v.export.abort().await;
+        return;
+    }
     let removed = v.export.close().await;
     if let Some(w) = w {
-        if clean {
-            if let Err(e) = removed {
-                eprintln!("agent: unexporting '{}': {}", name, e);
-            }
-            if let Err(e) = w.fs.detach_dataset(name).await {
-                // Its intent log is replayed once the lease is released.
-                eprintln!("agent: last sync of '{}': {}", name, e);
-                w.fs.abandon_dataset(name);
-            }
-        } else {
+        if let Err(e) = removed {
+            eprintln!("agent: unexporting '{}': {}", name, e);
+        }
+        if let Err(e) = w.fs.detach_dataset(name).await {
+            // Its intent log is replayed once the lease is released.
+            eprintln!("agent: last sync of '{}': {}", name, e);
             w.fs.abandon_dataset(name);
         }
     }
-    if clean {
-        v.lease.release().await;
-    }
+    v.lease.release().await;
 }

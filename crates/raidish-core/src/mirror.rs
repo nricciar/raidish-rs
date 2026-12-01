@@ -8,7 +8,7 @@
 //! write since the last one is then durable on a member that took it.
 
 use crate::coords::{PoolDiskIdx, VdevLba};
-use crate::disk::{BLOCK_SIZE, Block, Candidates, DiskError, zeroed_blocks};
+use crate::disk::{BLOCK_SIZE, Block, Candidates, DiskError, Rebuilt, zeroed_blocks};
 use crate::disks::{DiskSet, WriteAcks, fenced_any, ok_mask, read_or_fenced};
 use crate::raidz::RaidZError;
 use crate::vdev::{LabelScan, LabelScore, StripeCheck, Vdev};
@@ -42,13 +42,6 @@ impl Mirror {
         (0..n).map(move |i| self.members[(start + i) % n])
     }
 
-    /// The member normal reads of `lba` are served from.
-    fn primary(&self, lba: VdevLba) -> PoolDiskIdx {
-        self.read_order(lba)
-            .find(|&d| self.disks.is_readable(d))
-            .unwrap_or_else(|| self.read_order(lba).next().unwrap())
-    }
-
     async fn read_run(&self, lba: VdevLba, buf: &mut [Block]) -> Result<(), DiskError> {
         let order: Vec<PoolDiskIdx> = {
             let mut v: Vec<PoolDiskIdx> = self.read_order(lba).collect();
@@ -65,6 +58,23 @@ impl Mirror {
             }
         }
         Err(last)
+    }
+
+    /// Each readable member's copy of block `lba`.
+    async fn copies(&self, lba: VdevLba) -> Vec<(PoolDiskIdx, Box<Block>)> {
+        let reads = self.members.iter().map(|&d| async move {
+            let mut b = Box::new([0u8; BLOCK_SIZE]);
+            self.disks
+                .read_shards(d, lba.mirror_shard(), std::slice::from_mut(&mut *b))
+                .await
+                .ok()
+                .map(|_| (d, b))
+        });
+        futures::future::join_all(reads)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Read every member's copy of `n` blocks at `lba` (fenced ones too).
@@ -121,8 +131,7 @@ impl Vdev for Mirror {
         self.disks.shard_capacity(&self.members).await
     }
 
-    /// Split at read-region boundaries so every block is read from the
-    /// member `primary` names (the self-heal logic relies on that).
+    /// Split at read-region boundaries, so each run prefers one member.
     async fn read_blocks(&self, start: VdevLba, buf: &mut [Block]) -> Result<(), DiskError> {
         let mut lba = start;
         let mut rest = buf;
@@ -161,51 +170,46 @@ impl Vdev for Mirror {
         Ok(())
     }
 
-    /// `rebuilt[d]`: a copy from a member other than the primary and `d`
-    /// (`rebuilt[primary]`: any other copy).
+    /// Every member's copy (the one a read was served from among them:
+    /// which that was isn't known here, and needn't be).
     async fn reconstruct_candidates(&self, lba: VdevLba) -> Result<Candidates, DiskError> {
-        let target = self.primary(lba);
-        let reads = self
-            .members
-            .iter()
-            .filter(|&&d| d != target)
-            .map(|&d| async move {
-                let mut b = [0u8; BLOCK_SIZE];
-                self.disks
-                    .read_shards(d, lba.mirror_shard(), std::slice::from_mut(&mut b))
-                    .await
-                    .ok()
-                    .map(|_| (d, Box::new(b)))
-            });
-        let copies: Vec<(PoolDiskIdx, Box<Block>)> = futures::future::join_all(reads)
+        let rebuilt = self
+            .copies(lba)
             .await
             .into_iter()
-            .flatten()
-            .collect();
-        let rebuilt = self
-            .disks
-            .indexes()
-            .map(|exclude| {
-                copies
-                    .iter()
-                    .find(|(d, _)| *d != exclude)
-                    .map(|(_, b)| b.clone())
+            .map(|(d, block)| Rebuilt {
+                sources: vec![d],
+                block,
             })
             .collect();
         Ok(Candidates {
-            disk: target,
+            members: self.members.clone(),
+            tolerance: self.members.len() - 1,
             rebuilt,
         })
     }
 
+    /// Rewrite every member whose copy isn't `buf` (H-4): which one served
+    /// the bad read isn't known (a failover, or the primary changing since),
+    /// and with more than two members several may be bad. Unreadable ones
+    /// are left to the resilver.
     async fn repair_block(&self, lba: VdevLba, buf: &Block) -> Result<(), DiskError> {
-        self.disks
-            .repair_shards(
-                self.primary(lba),
-                lba.mirror_shard(),
-                std::slice::from_ref(buf),
-            )
-            .await
+        let mut result = Ok(());
+        for (d, copy) in self.copies(lba).await {
+            if copy[..] == buf[..] {
+                continue;
+            }
+            match self
+                .disks
+                .repair_shards(d, lba.mirror_shard(), std::slice::from_ref(buf))
+                .await
+            {
+                Ok(()) => {}
+                Err(e) if e.is_fencing() => return Err(e),
+                Err(e) => result = Err(e),
+            }
+        }
+        result
     }
 
     async fn verify_blocks(

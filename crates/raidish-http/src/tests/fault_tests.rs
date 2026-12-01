@@ -920,15 +920,8 @@ impl ZilWriter {
     }
 
     fn cursor(&self) -> crate::zil::LogCursor {
-        let vol = self
-            .fs
-            .open_datasets
-            .lock()
-            .unwrap()
-            .get("a")
-            .cloned()
-            .unwrap();
-        vol.cursor.lock().unwrap().clone().expect("a log region")
+        let vol = self.fs.open_datasets.lock().get("a").cloned().unwrap();
+        vol.cursor.lock().clone().expect("a log region")
     }
 }
 
@@ -957,7 +950,6 @@ async fn committer_claims_are_exact_and_log_only_resends_are_acked() {
         new_root: root.clone(),
         allocs,
         frees: vec![],
-        free_births: vec![],
         missed: vec![],
         birth_txg: lent.open_txg,
         log,
@@ -991,7 +983,135 @@ async fn committer_claims_are_exact_and_log_only_resends_are_acked() {
     // Its answer lost, the writer resends it: already applied.
     c.commit(&log_only).await.unwrap();
     let vol = c.fs().open_dataset(&dsn("a")).await.unwrap();
-    assert_eq!(*vol.log.lock().unwrap(), Some(log));
+    assert_eq!(*vol.log.lock(), Some(log));
+}
+
+/// H-8: a writer's sync given up on during its flush (its records written,
+/// its commit not yet sent) gives back the space it took. It used to stay
+/// allocated here until the metaslab went back to the committer.
+#[tokio::test]
+async fn h8_a_sync_dropped_during_its_flush_gives_its_space_back() {
+    let s = zil_setup().await;
+    let w = ZilWriter::start(&s).await;
+    let data = pattern(300_000, 4);
+    w.fs.block_write(&dsn("a"), 0, &data).await.unwrap();
+    let free = || async {
+        let mut n = 0;
+        for ms in w.fs.metaslabs.iter() {
+            n += ms.read().await.free_blocks();
+        }
+        n
+    };
+
+    for d in 0..2 {
+        s.fp.disk(d).hold_flushes(true);
+    }
+    let mid = {
+        // Its first flush: "a" has no intent log yet, so it's a commit.
+        let name = dsn("a");
+        let sync = w.fs.flush_for(&name);
+        tokio::pin!(sync);
+        tokio::select! {
+            r = &mut sync => panic!("the sync didn't wait for its flush: {:?}", r),
+            _ = s.fp.disk(0).wait_flushes_held(1) => {}
+        }
+        free().await
+        // The sync is dropped here, during its flush.
+    };
+    let after = free().await;
+    for d in 0..2 {
+        s.fp.disk(d).hold_flushes(false);
+    }
+    assert!(
+        after > mid,
+        "a dropped sync kept its space: {} free while it ran, {} after",
+        mid,
+        after
+    );
+
+    // And the volume commits and reads as written.
+    w.fs.commit_txg().await.unwrap();
+    assert_eq!(read_a(&w.fs, data.len()).await, data);
+}
+
+/// H-5: the committer frees only blocks a writer's commit replaced. A free
+/// that isn't the block at its stated place in the base tree (here another
+/// dataset's) is refused, and so is a real base block whose birth is
+/// misstated to slip past a snapshot's hold; both blocks stay readable.
+#[tokio::test]
+async fn h5_committer_refuses_frees_not_in_the_replaced_tree() {
+    use crate::object::Replaced;
+    use crate::writer::{CommitError, DatasetCommit};
+    let s = zil_setup().await;
+    let c = &s.committer;
+    let cfs = c.fs();
+    cfs.create_block(&dsn("b"), 8 * MB as u64, cfs.default_volblocksize())
+        .await
+        .unwrap();
+    cfs.block_write(&dsn("a"), 0, &pattern(50_000, 1))
+        .await
+        .unwrap();
+    cfs.block_write(&dsn("b"), 0, &pattern(50_000, 2))
+        .await
+        .unwrap();
+    cfs.sync().await.unwrap();
+    cfs.create_snapshot(&dsn("a"), "s1").await.unwrap();
+    let leaf = |name: &'static str| async move {
+        let vol = cfs.open_dataset(&dsn(name)).await.unwrap();
+        cfs.tree_lookup(&vol.obj, &vol.obj.root(), 0, 0)
+            .await
+            .unwrap()
+            .expect("a data block")
+    };
+    let (a0, b0) = (leaf("a").await, leaf("b").await);
+
+    let e1 = lease(&s.auth, "writer/1", "1").await;
+    let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
+    let ds = Holding::new("o1", lease(&s.auth, &dataset_resource("a"), "o1").await);
+    let lent = c.lend(&w1, 64).await.unwrap();
+    let root = cfs.open_dataset(&dsn("a")).await.unwrap().obj.root_ptr();
+    let freeing = |ptr| DatasetCommit {
+        dataset: dsn("a"),
+        writer: w1.clone(),
+        ds: ds.clone(),
+        base_root: root.clone(),
+        new_root: root.clone(),
+        allocs: vec![],
+        frees: vec![Replaced {
+            level: 0,
+            index: 0,
+            ptr,
+        }],
+        missed: vec![],
+        birth_txg: lent.open_txg,
+        log: None,
+        min_birth: None,
+    };
+    let refused = |r: Result<_, CommitError>| {
+        assert!(
+            matches!(&r, Err(CommitError::Refused { msg, .. }) if msg.contains("isn't the one")),
+            "{:?}",
+            r
+        )
+    };
+
+    // Another dataset's block, stated to be a's record 0.
+    refused(c.commit(&freeing(b0.clone())).await);
+    // a's record 0, its birth moved past the snapshot holding it.
+    let mut young = a0.clone();
+    young.birth_txg = crate::types::Txg::from_raw(young.birth_txg.get() + 1_000);
+    refused(c.commit(&freeing(young)).await);
+
+    // Neither was freed: new space handed out can't land on them.
+    cfs.block_write(&dsn("b"), 1 << 20, &pattern(200_000, 3))
+        .await
+        .unwrap();
+    cfs.sync().await.unwrap();
+    let mut buf = vec![0u8; 50_000];
+    cfs.block_read(&dsn("b"), 0, &mut buf).await.unwrap();
+    assert_eq!(buf, pattern(50_000, 2));
+    assert_eq!(leaf("a").await, a0);
+    assert_eq!(leaf("b").await, b0);
 }
 
 /// S4a: a flush that falls back to a commit (here: volume "b" has no log
@@ -1525,7 +1645,7 @@ async fn i12_reclaim_judges_a_lend_by_the_state_it_finds() {
 /// `patch`: a view that lags (a committer on a Raft follower).
 struct StaleView {
     inner: Arc<LocalAuthority>,
-    patch: std::sync::Mutex<Option<Box<dyn Fn(&mut crate::cluster::state::ClusterState) + Send>>>,
+    patch: parking_lot::Mutex<Option<Box<dyn Fn(&mut crate::cluster::state::ClusterState) + Send>>>,
     /// Answers to lose (after applying) from now on.
     lose: std::sync::atomic::AtomicUsize,
 }
@@ -1539,10 +1659,10 @@ impl StaleView {
         })
     }
     fn lag(&self, f: impl Fn(&mut crate::cluster::state::ClusterState) + Send + 'static) {
-        *self.patch.lock().unwrap() = Some(Box::new(f));
+        *self.patch.lock() = Some(Box::new(f));
     }
     fn catch_up(&self) {
-        *self.patch.lock().unwrap() = None;
+        *self.patch.lock() = None;
     }
 }
 
@@ -1562,7 +1682,7 @@ impl Authority for StaleView {
     }
     fn state(&self) -> crate::cluster::state::ClusterState {
         let mut s = self.inner.state();
-        if let Some(f) = self.patch.lock().unwrap().as_ref() {
+        if let Some(f) = self.patch.lock().as_ref() {
             f(&mut s);
         }
         s
@@ -1609,7 +1729,6 @@ async fn commit_allocs(
         new_root: root,
         allocs,
         frees: vec![],
-        free_births: vec![],
         missed: vec![],
         birth_txg: c.fs().open_txg().await,
         log,
@@ -1897,11 +2016,7 @@ async fn i14a_a_late_claim_doesnt_replay_a_newer_holders_log() {
     view.catch_up();
     assert!(r.is_err(), "the late claim was taken");
     let vol = c.fs().open_dataset(&dsn("a")).await.unwrap();
-    assert_eq!(
-        *vol.log.lock().unwrap(),
-        Some(log),
-        "the newer holder's log stays"
-    );
+    assert_eq!(*vol.log.lock(), Some(log), "the newer holder's log stays");
 }
 
 /// I-14b: an admin op that destroys a volume takes its `ds/` lease through
@@ -1961,7 +2076,6 @@ async fn s6a_a_lease_lost_while_waiting_for_the_tx_refuses_the_commit() {
         new_root: root,
         allocs: vec![crate::zil::region_alloc(&region)],
         frees: vec![],
-        free_births: vec![],
         missed: vec![],
         birth_txg: lent.open_txg,
         log: Some(DatasetLog {
@@ -1985,13 +2099,7 @@ async fn s6a_a_lease_lost_while_waiting_for_the_tx_refuses_the_commit() {
     let r = pending.await.unwrap();
     assert!(matches!(r, Err(CommitError::Refused { .. })), "{:?}", r);
     assert_eq!(
-        *c.fs()
-            .open_dataset(&dsn("a"))
-            .await
-            .unwrap()
-            .log
-            .lock()
-            .unwrap(),
+        *c.fs().open_dataset(&dsn("a")).await.unwrap().log.lock(),
         None
     );
 }
@@ -2773,7 +2881,7 @@ async fn i5_a_file_writers_record_is_pinned_before_its_written() {
     let data = pattern(MB, 5);
     f.write(&data).await.unwrap();
     f.finish().await.unwrap();
-    ws.pinned.lock().unwrap().clear();
+    ws.pinned.lock().clear();
 
     let mut f =
         w.fs.file_writer(std::path::Path::new("g"), None)
@@ -2786,10 +2894,10 @@ async fn i5_a_file_writers_record_is_pinned_before_its_written() {
         while s.fp.disk(0).held() == 0 {
             tokio::task::yield_now().await;
         }
-        let pinned: Vec<_> = ws.pinned.lock().unwrap().keys().copied().collect();
+        let pinned: Vec<_> = ws.pinned.lock().keys().copied().collect();
         // Give back everything not pinned, mid-write.
         w.fs.return_metaslabs().await;
-        let lent = ws.lent.lock().unwrap().clone();
+        let lent = ws.lent.lock().clone();
         for d in 0..2 {
             s.fp.disk(d).hold_writes(false);
             s.fp.disk(d).release_all();
@@ -2828,7 +2936,7 @@ async fn i5_a_dropped_file_write_leaves_no_pin() {
     let data = pattern(MB, 5);
     f.write(&data).await.unwrap();
     f.finish().await.unwrap();
-    ws.pinned.lock().unwrap().clear();
+    ws.pinned.lock().clear();
 
     let mut f =
         w.fs.file_writer(std::path::Path::new("g"), None)
@@ -2848,16 +2956,13 @@ async fn i5_a_dropped_file_write_leaves_no_pin() {
                 }
             } => {}
         }
-        assert!(
-            !ws.pinned.lock().unwrap().is_empty(),
-            "pinned while written"
-        );
+        assert!(!ws.pinned.lock().is_empty(), "pinned while written");
     }
     // Dropped: and `f` itself still alive, so `FileWriter::drop` hasn't run.
     assert!(
-        ws.pinned.lock().unwrap().is_empty(),
+        ws.pinned.lock().is_empty(),
         "a dropped write left {:?} pinned",
-        ws.pinned.lock().unwrap()
+        ws.pinned.lock()
     );
     for d in 0..2 {
         s.fp.disk(d).hold_writes(false);

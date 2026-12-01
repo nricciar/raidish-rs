@@ -265,8 +265,12 @@ impl WsConn {
 
         let (tx, rx) = oneshot::channel();
         self.state.pending.insert(id, tx);
+        // Out of `pending` however this ends: dropped before it was sent, or
+        // while waiting for a reply that never comes, it would stay there
+        // until the connection closed (H-8). (The reader takes it out when
+        // the reply comes; removing it again is a no-op.)
+        let _entry = PendingEntry(&self.state.pending, id);
         if self.is_closed() {
-            self.state.pending.remove(&id);
             return Err(DiskError::Disconnected);
         }
 
@@ -294,7 +298,6 @@ impl WsConn {
             match tokio::time::timeout(self.opts.request_timeout, exchange).await {
                 Ok(Ok(reply)) => reply,
                 Ok(Err(e)) => {
-                    self.state.pending.remove(&id);
                     if !matches!(e, DiskError::Disconnected) {
                         self.state.shut();
                     }
@@ -303,7 +306,6 @@ impl WsConn {
                 Err(_) => {
                     // A server that stops answering is treated as gone: fail
                     // everything in flight and let the owner reconnect.
-                    self.state.pending.remove(&id);
                     self.state.shut();
                     return Err(DiskError::Timeout);
                 }
@@ -320,6 +322,15 @@ impl WsConn {
     }
 }
 
+/// A request's entry in `pending`, removed when dropped.
+struct PendingEntry<'a>(&'a Pending, u64);
+
+impl Drop for PendingEntry<'_> {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
+}
+
 /// A disk served by a remote `listen` node. Owns at most one live
 /// connection; when it dies, requests fail fast with `Disconnected` (RAID
 /// parity covers the gap) while a background task reconnects with
@@ -331,7 +342,7 @@ pub struct RemoteDisk {
     /// This disk's index in its pool and that pool client's fence.
     fence: std::sync::OnceLock<(crate::coords::PoolDiskIdx, Arc<crate::fence::ClientFence>)>,
     opts: DiskOptions,
-    conn: std::sync::RwLock<Option<Arc<WsConn>>>,
+    conn: parking_lot::RwLock<Option<Arc<WsConn>>>,
     reconnecting: AtomicBool,
     /// Bumped every time a connection is (re-)established after a failure.
     generation: watch::Sender<u64>,
@@ -354,7 +365,7 @@ impl RemoteDisk {
             disk_id,
             fence: std::sync::OnceLock::new(),
             opts,
-            conn: std::sync::RwLock::new(None),
+            conn: parking_lot::RwLock::new(None),
             reconnecting: AtomicBool::new(false),
             generation: watch::channel(0).0,
         });
@@ -371,10 +382,18 @@ impl RemoteDisk {
     fn current(&self) -> Option<Arc<WsConn>> {
         self.conn
             .read()
-            .unwrap()
             .as_ref()
             .filter(|c| !c.is_closed())
             .cloned()
+    }
+
+    /// Requests on the live connection waiting for a reply.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn in_flight(&self) -> usize {
+        self.conn
+            .read()
+            .as_ref()
+            .map_or(0, |c| c.state.pending.len())
     }
 
     /// Make `conn` the live connection and start reconnecting as soon as it
@@ -386,7 +405,7 @@ impl RemoteDisk {
     fn install(self: &Arc<Self>, conn: Arc<WsConn>) {
         let mut closed = conn.closed_signal();
         let this = Arc::downgrade(&conn);
-        *self.conn.write().unwrap() = Some(conn);
+        *self.conn.write() = Some(conn);
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let _ = closed.wait_for(|c| *c).await;
@@ -394,7 +413,6 @@ impl RemoteDisk {
             let installed = disk
                 .conn
                 .read()
-                .unwrap()
                 .as_ref()
                 .is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), this.as_ptr()));
             if installed {

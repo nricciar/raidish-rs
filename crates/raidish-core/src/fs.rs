@@ -89,7 +89,7 @@ impl RepairHold {
     ) -> Option<RepairHold> {
         // Under the lent list's lock: giving a metaslab back checks the
         // pins and takes it off the list under that lock too.
-        let lent = w.lent.lock().unwrap();
+        let lent = w.lent.lock();
         let want: Vec<_> = want.into_iter().collect();
         let pins: Vec<_> = want.iter().copied().filter(|i| lent.contains(i)).collect();
         if all && pins.len() != want.len() {
@@ -565,7 +565,7 @@ pub(crate) async fn label_versions_of<D: PoolDevice, T: for<'a> Deserialize<'a>>
         blocks.push(buf.to_vec());
     }
     if let Ok(c) = dev.reconstruct_candidates(lba).await {
-        for b in c.rebuilt.into_iter().flatten() {
+        for b in c.blocks() {
             let b = b.to_vec();
             if !blocks.contains(&b) {
                 blocks.push(b);
@@ -628,7 +628,7 @@ pub struct Commits {
     /// Per open dataset, the newest commit (by number) that left it with
     /// nothing dirty from before that commit began: its writes up to then
     /// are durable, whatever happened to other datasets in that commit.
-    clean_at: std::sync::Mutex<HashMap<DatasetName, u64>>,
+    clean_at: parking_lot::Mutex<HashMap<DatasetName, u64>>,
 }
 
 impl Commits {
@@ -654,16 +654,12 @@ impl Commits {
 
     /// Whether a commit numbered `need` or later left `name` clean.
     pub(crate) fn clean_since(&self, name: &str, need: u64) -> bool {
-        self.clean_at
-            .lock()
-            .unwrap()
-            .get(name)
-            .is_some_and(|&id| id >= need)
+        self.clean_at.lock().get(name).is_some_and(|&id| id >= need)
     }
 
     /// Note that commit `id` left each of `names` clean (durably).
     pub(crate) fn note_clean(&self, id: u64, names: &[DatasetName]) {
-        let mut c = self.clean_at.lock().unwrap();
+        let mut c = self.clean_at.lock();
         for n in names {
             let e = c.entry(n.clone()).or_insert(0);
             *e = (*e).max(id);
@@ -692,15 +688,15 @@ pub struct FileSystem<D: PoolDevice, R: Role> {
     /// directory; fixed once formatted).
     pub(crate) root_dir: Arc<AtomicU64>,
     /// Open copy-on-write volumes and their dirty records.
-    pub open_datasets: Arc<std::sync::Mutex<HashMap<DatasetName, Arc<Dataset>>>>,
+    pub open_datasets: Arc<parking_lot::Mutex<HashMap<DatasetName, Arc<Dataset>>>>,
     /// Files open for writing at any offset (see `crate::open_file`).
-    pub(crate) files: Arc<std::sync::Mutex<HashMap<FileId, Arc<crate::open_file::OpenFile>>>>,
+    pub(crate) files: Arc<parking_lot::Mutex<HashMap<FileId, Arc<crate::open_file::OpenFile>>>>,
     commit_lock: Arc<Mutex<()>>,
     /// See `Uberblock::degraded`; persisted with every commit. The pool's
     /// `DiskSet::degraded`, shared.
-    pub degraded: Arc<std::sync::Mutex<Vec<Option<Txg>>>>,
+    pub degraded: Arc<parking_lot::Mutex<Vec<Option<Txg>>>>,
     /// Per-disk missed-write counts already folded into `degraded`.
-    pub(crate) miss_seen: Arc<std::sync::Mutex<Vec<u64>>>,
+    pub(crate) miss_seen: Arc<parking_lot::Mutex<Vec<u64>>>,
     /// Record alignment in blocks (the pool's, or 1 for a plain device).
     pub(crate) align: u64,
     pub header: HeaderLayout,
@@ -717,7 +713,7 @@ pub struct FileSystem<D: PoolDevice, R: Role> {
     /// registered before flushes would have to fall back to a commit.
     pub fold_wanted: Arc<FoldWanted>,
     /// Snapshots read so far, by object number (see `crate::snapshot`).
-    pub(crate) snap_trees: Arc<std::sync::Mutex<HashMap<FileId, Arc<ObjTree>>>>,
+    pub(crate) snap_trees: Arc<parking_lot::Mutex<HashMap<FileId, Arc<ObjTree>>>>,
 }
 
 impl<D: PoolDevice, R: Role> FileSystem<D, R> {
@@ -749,18 +745,18 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             )),
             datasets_obj: Arc::new(AtomicU64::new(datasets_obj)),
             root_dir: Arc::new(AtomicU64::new(0)),
-            open_datasets: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            files: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            open_datasets: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            files: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             commit_lock: Arc::new(Mutex::new(())),
             degraded,
-            miss_seen: Arc::new(std::sync::Mutex::new(vec![0; disks])),
+            miss_seen: Arc::new(parking_lot::Mutex::new(vec![0; disks])),
             align,
             header: HeaderLayout::new(align),
             scan_hold: Arc::new(AtomicUsize::new(0)),
             scan_lock: Arc::new(Mutex::new(())),
             log_io: Arc::new(Mutex::new(())),
             fold_wanted: Arc::new(FoldWanted::default()),
-            snap_trees: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            snap_trees: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
 
@@ -949,6 +945,12 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 ring.iter().map(|u| u.next_object).max().unwrap_or(1).max(1),
                 Ordering::SeqCst,
             );
+            // New blocks are born after everything in the ring, so after any
+            // snapshot a previous committer took, whoever opens the pool
+            // (H-3; see `raise_birth_floor`).
+            c.role
+                .birth_floor
+                .fetch_max(newest.txg.next().get(), Ordering::SeqCst);
         }
 
         // Conservative: a disk degraded in any newer TXG stays degraded.
@@ -963,8 +965,8 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             }
         }
         degraded.resize(fs.disk_count(), None);
-        *fs.degraded.lock().unwrap() = degraded;
-        *fs.miss_seen.lock().unwrap() = fs.miss_counts();
+        *fs.degraded.lock() = degraded;
+        *fs.miss_seen.lock() = fs.miss_counts();
         fs.adopt_disks().await;
         let (metaslabs, missing) = fs.load_metaslabs(uber.txg, !rewound).await?;
         // A committer's rewind rebuilds them (`settle_rewind`).
@@ -1102,18 +1104,18 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
     /// Mark `disk` as needing everything from TXG `since` (persisted at the
     /// next commit).
     pub fn mark_degraded(&self, disk: PoolDiskIdx, since: Txg) {
-        let mut degraded = self.degraded.lock().unwrap();
+        let mut degraded = self.degraded.lock();
         let d = disk.as_usize();
         degraded[d] = Some(degraded[d].map_or(since, |t| t.min(since)));
         if let View::Committer(fs) = self.by_role() {
-            fs.role.degraded_marks.lock().unwrap()[d] += 1;
+            fs.role.degraded_marks.lock()[d] += 1;
         }
     }
 
     /// Per disk: have writes failed since the last commit folded them into
     /// `degraded`?
     pub fn unaccounted_misses(&self) -> Vec<bool> {
-        let seen = self.miss_seen.lock().unwrap();
+        let seen = self.miss_seen.lock();
         self.miss_counts()
             .iter()
             .zip(seen.iter())
@@ -1122,7 +1124,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
     }
 
     pub fn degraded_disks(&self) -> Vec<Option<Txg>> {
-        self.degraded.lock().unwrap().clone()
+        self.degraded.lock().clone()
     }
 
     /// The label this pool expects on member `disk`.
@@ -1306,9 +1308,9 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
     /// now happened during TXG `txg` or late in `txg - 1` (the previous
     /// commit's uberblock write), so the disk needs everything from `txg - 1`.
     fn account_misses(&self, txg: Txg) -> Vec<Option<Txg>> {
-        let mut degraded = self.degraded.lock().unwrap();
+        let mut degraded = self.degraded.lock();
         let disks = self.dev.pool().disks();
-        let mut seen = self.miss_seen.lock().unwrap();
+        let mut seen = self.miss_seen.lock();
         for disk in disks.indexes() {
             let (count, d) = (disks.miss_count(disk), disk.as_usize());
             if count != seen[d] {
@@ -1318,7 +1320,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                     eprintln!("disk {} missed writes; degraded since TXG {}", d, since);
                 }
                 degraded[d] = Some(degraded[d].map_or(since, |t| t.min(since)));
-                self.role.degraded_marks.lock().unwrap()[d] += 1;
+                self.role.degraded_marks.lock()[d] += 1;
             }
         }
         degraded.clone()
@@ -1338,8 +1340,8 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         mark: u64,
         misses: u64,
     ) -> bool {
-        let mut degraded = self.degraded.lock().unwrap();
-        if self.role.degraded_marks.lock().unwrap()[disk.as_usize()] != mark {
+        let mut degraded = self.degraded.lock();
+        if self.role.degraded_marks.lock()[disk.as_usize()] != mark {
             return false;
         }
         degraded[disk.as_usize()] = None;
@@ -1349,8 +1351,8 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
 
     /// How many times `disk` has been marked (see `clear_degraded`).
     pub(crate) fn degraded_mark(&self, disk: PoolDiskIdx) -> u64 {
-        let _degraded = self.degraded.lock().unwrap();
-        self.role.degraded_marks.lock().unwrap()[disk.as_usize()]
+        let _degraded = self.degraded.lock();
+        self.role.degraded_marks.lock()[disk.as_usize()]
     }
 
     /// The committer's commit (see `commit_locked`): sync what's dirty,
@@ -1441,7 +1443,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         let mut fs = Self::new(dev, superblock.clone(), zero_uber.clone(), role);
         // Disks that failed during format must not count as missed writes
         // from before the pool existed; they are marked degraded below.
-        *fs.miss_seen.lock().unwrap() = fs.miss_counts();
+        *fs.miss_seen.lock() = fs.miss_counts();
         for slot in 0..header.uberblock_blocks() {
             fs.write_block_checked_txg(header.uberblock_start + slot, &zero_uber)
                 .await?;
@@ -1454,7 +1456,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         for d in fs.disk_indexes() {
             if fs.write_disk_label(d).await.is_err() {
                 eprintln!("format: disk {} label write failed; marking it degraded", d);
-                fs.degraded.lock().unwrap()[d.as_usize()] = Some(Txg::ZERO);
+                fs.degraded.lock()[d.as_usize()] = Some(Txg::ZERO);
             }
         }
 

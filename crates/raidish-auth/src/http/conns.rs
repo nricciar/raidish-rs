@@ -7,11 +7,12 @@
 //! the connection finished, so the stream's task has to hold the `Peer`
 //! and watch [`Peer::closed`] itself.
 
+use parking_lot::Mutex;
 use raidish_types::pki::{KeyId, Serial};
 use rustls::pki_types::CertificateDer;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Per serial: each registration's id, its issuer's key id, and its
@@ -38,7 +39,7 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let mut open = self.open.lock().unwrap();
+        let mut open = self.open.lock();
         if let Some(m) = open.get_mut(&self.serial) {
             m.remove(&self.id);
             if m.is_empty() {
@@ -79,7 +80,6 @@ impl Connections {
         let (tx, rx) = watch::channel(false);
         self.open
             .lock()
-            .unwrap()
             .entry(serial.clone())
             .or_default()
             .insert(id, (aki, tx));
@@ -94,7 +94,7 @@ impl Connections {
 
     /// End every connection and stream of `serial`. How many there were.
     pub fn close(&self, serial: &Serial) -> usize {
-        let open = self.open.lock().unwrap();
+        let open = self.open.lock();
         let Some(m) = open.get(serial) else {
             return 0;
         };
@@ -107,7 +107,7 @@ impl Connections {
     /// End every connection and stream whose certificate the issuer with
     /// key id `ski` signed. How many there were.
     pub fn close_issued_by(&self, ski: &KeyId) -> usize {
-        let open = self.open.lock().unwrap();
+        let open = self.open.lock();
         let mut n = 0;
         for (aki, tx) in open.values().flat_map(|m| m.values()) {
             if aki.as_ref() == Some(ski) {
@@ -120,6 +120,6 @@ impl Connections {
 
     /// How many are open for `serial`.
     pub fn count(&self, serial: &Serial) -> usize {
-        self.open.lock().unwrap().get(serial).map_or(0, |m| m.len())
+        self.open.lock().get(serial).map_or(0, |m| m.len())
     }
 }

@@ -29,13 +29,13 @@ pub struct ClusterPeers {
     http: reqwest::Client,
     leases: LeaseClient,
     /// The `nfs4` lease (owner, epoch), while this node holds it.
-    nfs4: std::sync::Mutex<Option<(String, Epoch)>>,
+    nfs4: parking_lot::Mutex<Option<(String, Epoch)>>,
     /// Every node's NFS address (see `with_locations`), by node id.
     locations: Vec<(crate::types::NodeId, String)>,
     /// The NFS port (the same on every node).
     port: u16,
     /// Those of them resolved to IP addresses so far.
-    resolved: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    resolved: parking_lot::Mutex<std::collections::HashMap<String, String>>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -91,7 +91,7 @@ impl ClusterPeers {
         if name.parse::<std::net::IpAddr>().is_ok() {
             return name.to_string();
         }
-        let mut resolved = self.resolved.lock().unwrap();
+        let mut resolved = self.resolved.lock();
         if let Some(ip) = resolved.get(name) {
             return ip.clone();
         }
@@ -199,7 +199,7 @@ impl V4Cluster for ClusterPeers {
     }
 
     async fn record(&self, client: &[u8], present: bool) -> Result<(), String> {
-        let Some((owner, epoch)) = self.nfs4.lock().unwrap().clone() else {
+        let Some((owner, epoch)) = self.nfs4.lock().clone() else {
             return Err("not the NFSv4 state owner".into());
         };
         let op = LeaseOp::NfsClient {
@@ -235,7 +235,7 @@ pub async fn own_v4_state(
                 continue;
             }
         };
-        *peers.nfs4.lock().unwrap() = Some((held.owner.clone(), held.epoch));
+        *peers.nfs4.lock() = Some((held.owner.clone(), held.epoch));
         let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = lost.clone();
         held.hold(move |msg| {
@@ -253,7 +253,7 @@ pub async fn own_v4_state(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         server.become_follower();
-        *peers.nfs4.lock().unwrap() = None;
+        *peers.nfs4.lock() = None;
     }
 }
 

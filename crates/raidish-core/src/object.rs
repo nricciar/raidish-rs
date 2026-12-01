@@ -33,11 +33,12 @@ use crate::role::{Mutable, Role};
 use crate::types::Txg;
 use crate::zil::KeyedOp;
 use futures::stream::{FuturesUnordered, StreamExt};
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// The largest a growable object (a file) gets: what an `off_t` holds.
 pub const MAX_GROWABLE_SIZE: u64 = i64::MAX as u64;
@@ -78,11 +79,27 @@ pub(crate) struct Unsettled<'a> {
     reserved: Vec<(u64, u64)>,
     metaslabs: Arc<Vec<Arc<tokio::sync::RwLock<crate::metaslab::MetaslabState>>>>,
     layout: crate::metaslab::MetaslabLayout,
-    writer: bool,
+    writer: Option<Arc<crate::writer::WriterState>>,
+    /// Every write to it has finished (see `written`).
+    written: bool,
     armed: bool,
 }
 
 impl<'a> Unsettled<'a> {
+    /// Guard everything in `ptrs`, every write to which has finished (a
+    /// built tree, flushed or not), and anything `hold` adds, which is
+    /// never written: dropped armed, it's all reusable at once, as if
+    /// unallocated, since no late write can land on it (H-8). As unsettled,
+    /// a writer would keep it unused until the metaslab went back.
+    pub(crate) fn written<D: PoolDevice, R: Role>(
+        fs: &FileSystem<D, R>,
+        ptrs: &'a mut Vec<BlockPtr>,
+    ) -> Self {
+        let mut g = Self::from(fs, 0, ptrs);
+        g.written = true;
+        g
+    }
+
     /// Guard what's pushed to `ptrs` from now on (not what's already in
     /// it): `build_tree`'s allocations.
     pub(crate) fn added<D: PoolDevice, R: Role>(
@@ -112,7 +129,8 @@ impl<'a> Unsettled<'a> {
             reserved: Vec::new(),
             metaslabs: fs.metaslabs.clone(),
             layout: fs.layout,
-            writer: fs.role.writer().is_some(),
+            writer: fs.role.writer().cloned(),
+            written: false,
             armed: true,
         }
     }
@@ -120,6 +138,11 @@ impl<'a> Unsettled<'a> {
     /// Nothing more to give back: the caller has it all.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// Also give back `len` blocks at `start` (allocated, not a pointer).
+    pub(crate) fn hold(&mut self, start: u64, len: u64) {
+        self.reserved.push((start, len));
     }
 
     /// The run at `start` is written (its pointers pushed) or released.
@@ -141,14 +164,59 @@ impl Drop for Unsettled<'_> {
             let e = p.extent();
             (e.start, e.len)
         });
-        for (start, len) in ptrs.chain(self.reserved.drain(..)) {
+        let extents: Vec<(u64, u64)> = ptrs.chain(self.reserved.drain(..)).collect();
+        if self.written {
+            unallocate_now(&self.metaslabs, self.layout, self.writer.clone(), extents);
+            return;
+        }
+        for (start, len) in extents {
             drop(crate::tx::Unwritten::new(
                 start,
                 len,
                 self.metaslabs.clone(),
                 self.layout,
-                self.writer,
+                self.writer.is_some(),
             ));
+        }
+    }
+}
+
+/// Unallocate `extents` from a synchronous context (a drop): at once where
+/// the metaslab is free, else as soon as it is. Only for space no write
+/// may still land on (see `Unsettled::written`).
+///
+/// On a writer (`writer`), only into metaslabs still lent to it, asked under
+/// the metaslab's lock: a deferred unallocate that runs after the metaslab
+/// was given back (its free map cleared, `drop_lent`) would hand the writer
+/// space it no longer has, and its next write there would be fenced out.
+/// The give-back takes the metaslab off the lent list before it takes that
+/// lock, so either this sees it gone or the clear comes after.
+pub(crate) fn unallocate_now(
+    metaslabs: &Arc<Vec<Arc<tokio::sync::RwLock<crate::metaslab::MetaslabState>>>>,
+    layout: crate::metaslab::MetaslabLayout,
+    writer: Option<Arc<crate::writer::WriterState>>,
+    extents: impl IntoIterator<Item = (u64, u64)>,
+) {
+    for (start, len) in extents {
+        let Some(idx) = layout.metaslab_for_block(start) else {
+            continue;
+        };
+        let ms = metaslabs[idx.index()].clone();
+        let writer = writer.clone();
+        let give = move |m: &mut crate::metaslab::MetaslabState| {
+            if writer.as_ref().is_none_or(|w| w.lent.lock().contains(&idx)) {
+                m.unallocate(start, len);
+            }
+        };
+        if let Ok(mut m) = ms.try_write() {
+            give(&mut m);
+        } else if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move { give(&mut *ms.write().await) });
+        } else {
+            eprintln!(
+                "unallocating {{{}:{}}}: dropped outside a runtime",
+                start, len
+            );
         }
     }
 }
@@ -341,6 +409,18 @@ pub struct TreeRoot {
     pub levels: u8,
 }
 
+/// A block a new tree no longer references, and where it sat in the tree
+/// the new one was built on: node `index` at `level` (0 = data records). A
+/// writer hands these to the committer, which looks each up at that place
+/// in the base tree before freeing it (H-5), so a writer can only free
+/// blocks its own object referenced.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    pub level: u8,
+    pub index: u64,
+    pub ptr: BlockPtr,
+}
+
 impl TreeRoot {
     /// Nodes at `level` (0 = data records) the tree can address.
     fn span(&self, level: u8) -> u64 {
@@ -407,32 +487,32 @@ impl ObjTree {
 
     /// The committed tree.
     pub fn root(&self) -> TreeRoot {
-        self.root.lock().unwrap().clone()
+        self.root.lock().clone()
     }
 
     /// The root pointer of the committed tree.
     pub fn root_ptr(&self) -> Option<BlockPtr> {
-        self.root.lock().unwrap().ptr.clone()
+        self.root.lock().ptr.clone()
     }
 
     pub fn levels(&self) -> u8 {
-        self.root.lock().unwrap().levels
+        self.root.lock().levels
     }
 
     /// Switch readers to a newly committed tree. A tree never loses levels.
     pub(crate) fn set_root(&self, root: TreeRoot) {
-        let mut r = self.root.lock().unwrap();
+        let mut r = self.root.lock();
         debug_assert!(root.levels >= r.levels, "tree lost levels");
         *r = root;
     }
 
     /// Switch readers to a new root pointer at the current height.
     pub(crate) fn set_root_ptr(&self, ptr: Option<BlockPtr>) {
-        self.root.lock().unwrap().ptr = ptr;
+        self.root.lock().ptr = ptr;
     }
 
     pub fn dirty_bytes(&self) -> usize {
-        let d = self.dirty.lock().unwrap();
+        let d = self.dirty.lock();
         d.records
             .values()
             .filter(|r| matches!(r, Dirty::Data(_)))
@@ -441,19 +521,19 @@ impl ObjTree {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.dirty.lock().unwrap().records.is_empty()
+        !self.dirty.lock().records.is_empty()
     }
 
     /// Replace record `idx` whole (`Data` is zero-padded to `blksz`).
     /// Dirty record `idx`, if there is one (what `restore_record` puts
     /// back, see `crate::tx`).
     pub(crate) fn dirty_record(&self, idx: u64) -> Option<Dirty> {
-        self.dirty.lock().unwrap().records.get(&idx).cloned()
+        self.dirty.lock().records.get(&idx).cloned()
     }
 
     /// Set dirty record `idx` back to `prior` (None: not dirty).
     pub(crate) fn restore_record(&self, idx: u64, prior: Option<Dirty>) {
-        let mut d = self.dirty.lock().unwrap();
+        let mut d = self.dirty.lock();
         match prior {
             Some(r) => {
                 d.records.insert(idx, r);
@@ -473,7 +553,7 @@ impl ObjTree {
             }
             Dirty::Hole => Dirty::Hole,
         };
-        let mut d = self.dirty.lock().unwrap();
+        let mut d = self.dirty.lock();
         d.records.insert(idx, rec);
         d.mark_whole(idx);
     }
@@ -500,7 +580,7 @@ impl ObjTree {
                 Dirty::Hole => (idx, Dirty::Hole),
             })
             .collect();
-        let mut d = self.dirty.lock().unwrap();
+        let mut d = self.dirty.lock();
         for (idx, rec) in recs {
             d.records.insert(idx, rec);
         }
@@ -516,13 +596,13 @@ impl ObjTree {
     /// committed. Never dirty there.
     pub(crate) fn follow_root(&self, root: TreeRoot) {
         debug_assert!(!self.is_dirty(), "following a root with dirty records");
-        *self.root.lock().unwrap() = root;
+        *self.root.lock() = root;
     }
 
     /// Take the dirty records for a sync. They stay readable (as
     /// `syncing`) until `end_sync`.
     pub(crate) fn begin_sync(&self) -> Option<Arc<BTreeMap<u64, Dirty>>> {
-        let mut d = self.dirty.lock().unwrap();
+        let mut d = self.dirty.lock();
         if d.records.is_empty() {
             return None;
         }
@@ -539,7 +619,7 @@ impl ObjTree {
     /// records past its end, and a later extend would read them back
     /// instead of zeros (audit S6c-2).
     pub(crate) fn begin_sync_sized(&self) -> (Option<Arc<BTreeMap<u64, Dirty>>>, u64) {
-        let mut d = self.dirty.lock().unwrap();
+        let mut d = self.dirty.lock();
         let size = self.size();
         if d.records.is_empty() {
             return (None, size);
@@ -557,7 +637,7 @@ impl ObjTree {
         taken: &BTreeMap<u64, Dirty>,
         synced: Option<&BTreeMap<u64, Dirty>>,
     ) {
-        let mut d = self.dirty.lock().unwrap();
+        let mut d = self.dirty.lock();
         d.syncing = None;
         // Anything not synced goes back; newer writes win over it.
         for (k, v) in taken.iter() {
@@ -586,12 +666,12 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         ptr: &BlockPtr,
     ) -> Result<Arc<Indirect>, FileSystemError> {
         let key = (ptr.lba, ptr.birth_txg);
-        if let Some(ind) = obj.cache.lock().unwrap().get(&key) {
+        if let Some(ind) = obj.cache.lock().get(&key) {
             return Ok(ind.clone());
         }
         let ind: Indirect = bincode::deserialize(&self.read_record(ptr).await?)?;
         let ind = Arc::new(ind);
-        let mut cache = obj.cache.lock().unwrap();
+        let mut cache = obj.cache.lock();
         if cache.len() >= INDIRECT_CACHE_ENTRIES {
             cache.clear();
         }
@@ -614,13 +694,23 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         if level > root.levels || index >= root.span(level) {
             return Ok(None);
         }
+        // `root` may come from a writer's commit (its `base`, checked
+        // against the committed tree only later): any height, and pointing
+        // at any block. Neither may panic here.
         for l in (level + 1..=root.levels).rev() {
             let ind = self.load_indirect(obj, &ptr).await?;
-            let span = INDIRECT_FANOUT.pow((l - 1 - level) as u32);
+            let span = span(l - 1 - level);
             let slot = ((index / span) % INDIRECT_FANOUT) as usize;
-            match &ind[slot] {
-                Some(child) => ptr = child.clone(),
-                None => return Ok(None),
+            match ind.get(slot) {
+                Some(Some(child)) => ptr = child.clone(),
+                Some(None) => return Ok(None),
+                None => {
+                    return Err(FileSystemError::InvalidArgument(format!(
+                        "block {} isn't an indirect block ({} entries)",
+                        ptr.lba,
+                        ind.len()
+                    )));
+                }
             }
         }
         Ok(Some(ptr))
@@ -648,13 +738,13 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             return Ok(None);
         };
         let key = (ptr.lba, ptr.birth_txg);
-        if let Some(data) = obj.records.lock().unwrap().get(key) {
+        if let Some(data) = obj.records.lock().get(key) {
             return Ok(Some(data));
         }
         let mut data = self.read_record(&ptr).await?;
         data.resize(obj.blksz, 0);
         let data = Arc::new(data);
-        obj.records.lock().unwrap().insert(key, data.clone());
+        obj.records.lock().insert(key, data.clone());
         Ok(Some(data))
     }
 
@@ -693,7 +783,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             let n = (bs - at).min(len - done);
             let out = &mut buf[done..done + n];
 
-            let pending = obj.dirty.lock().unwrap().get(idx).cloned();
+            let pending = obj.dirty.lock().get(idx).cloned();
             match pending {
                 Some(Dirty::Data(d)) => out.copy_from_slice(&d[at..at + n]),
                 Some(Dirty::Hole) => out.fill(0),
@@ -724,14 +814,14 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         let mut out = HashMap::new();
         let mut need: Vec<(u64, BlockPtr)> = Vec::new();
         for idx in range {
-            if obj.dirty.lock().unwrap().get(idx).is_some() {
+            if obj.dirty.lock().get(idx).is_some() {
                 continue;
             }
             match self.tree_lookup(obj, &root, 0, idx).await? {
                 None => {
                     out.insert(idx, None);
                 }
-                Some(ptr) => match obj.records.lock().unwrap().get((ptr.lba, ptr.birth_txg)) {
+                Some(ptr) => match obj.records.lock().get((ptr.lba, ptr.birth_txg)) {
                     Some(d) => {
                         out.insert(idx, Some(d));
                     }
@@ -741,7 +831,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         }
         let ptrs: Vec<BlockPtr> = need.iter().map(|(_, p)| p.clone()).collect();
         let datas = self.read_records(&ptrs).await?;
-        let mut cache = obj.records.lock().unwrap();
+        let mut cache = obj.records.lock();
         for ((idx, ptr), mut data) in need.into_iter().zip(datas) {
             data.resize(obj.blksz, 0);
             let data = Arc::new(data);
@@ -815,14 +905,14 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                     Some(src) => Dirty::Data(src.to_vec()),
                     None => Dirty::Hole,
                 };
-                let mut d = obj.dirty.lock().unwrap();
+                let mut d = obj.dirty.lock();
                 d.records.insert(idx, rec);
                 d.mark_whole(idx);
                 grow(pos + n as u64);
             } else {
                 loop {
                     {
-                        let mut d = obj.dirty.lock().unwrap();
+                        let mut d = obj.dirty.lock();
                         if let Some(Dirty::Data(buf)) = d.records.get_mut(&idx) {
                             apply(buf);
                             d.mark_range(idx, at, at + n);
@@ -852,7 +942,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                         Some(committed) => committed.as_ref().clone(),
                         None => vec![0u8; bs],
                     };
-                    let mut d = obj.dirty.lock().unwrap();
+                    let mut d = obj.dirty.lock();
                     // Raced with another writer: retry on top of theirs. Theirs
                     // may be dirty still, or already committed (a sync took it
                     // and finished meanwhile: the tree changed under the read).
@@ -909,7 +999,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             let (committed, mut d) = loop {
                 let root = obj.root();
                 let committed = self.tree_leaves_from(obj, &root, first_gone).await?;
-                let d = obj.dirty.lock().unwrap();
+                let d = obj.dirty.lock();
                 if obj.root() == root {
                     break (committed, d);
                 }
@@ -926,7 +1016,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             // With the holes, under the same lock (see `begin_sync_sized`).
             obj.size.store(new_size, Ordering::SeqCst);
         } else {
-            let _d = obj.dirty.lock().unwrap();
+            let _d = obj.dirty.lock();
             obj.size.store(new_size, Ordering::SeqCst);
         }
         Ok(())
@@ -1049,7 +1139,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         obj: &ObjTree,
         idx: u64,
     ) -> Result<Option<Arc<Vec<u8>>>, FileSystemError> {
-        let pending = obj.dirty.lock().unwrap().get(idx).cloned();
+        let pending = obj.dirty.lock().get(idx).cloned();
         match pending {
             Some(Dirty::Data(d)) => Ok(Some(Arc::new(d))),
             Some(Dirty::Hole) => Ok(None),
@@ -1121,7 +1211,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             .map(|(i, _)| i)
             .filter(|&i| i <= last)
             .collect();
-        let dirty = obj.dirty.lock().unwrap().from(start);
+        let dirty = obj.dirty.lock().from(start);
         for (i, is_data) in dirty {
             if is_data && i <= last {
                 held.insert(i);
@@ -1221,7 +1311,6 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
                 allocated.push(new.clone());
                 obj.cache
                     .lock()
-                    .unwrap()
                     .insert((new.lba, new.birth_txg), Arc::new(ind));
                 root.ptr = Some(new);
             }
@@ -1235,7 +1324,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
         obj: &ObjTree,
         records: &BTreeMap<u64, Dirty>,
         g: &mut Unsettled<'_>,
-        replaced: &mut Vec<BlockPtr>,
+        replaced: &mut Vec<Replaced>,
     ) -> Result<TreeRoot, FileSystemError> {
         let mut span = crate::trace::Span::new("build_tree");
         span.note("records", records.len());
@@ -1419,7 +1508,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
         old_root: &TreeRoot,
         mut changes: BTreeMap<u64, Option<BlockPtr>>,
         allocated: &mut Vec<BlockPtr>,
-        replaced: &mut Vec<BlockPtr>,
+        replaced: &mut Vec<Replaced>,
     ) -> Result<TreeRoot, FileSystemError> {
         for level in 1..=old_root.levels {
             let mut parents: BTreeMap<u64, Vec<(u64, Option<BlockPtr>)>> = BTreeMap::new();
@@ -1440,7 +1529,11 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
                 for (child, ptr) in children {
                     let slot = (child % INDIRECT_FANOUT) as usize;
                     if let Some(old_child) = std::mem::replace(&mut ind[slot], ptr) {
-                        replaced.push(old_child);
+                        replaced.push(Replaced {
+                            level: level - 1,
+                            index: child,
+                            ptr: old_child,
+                        });
                     }
                 }
                 let new = if ind.iter().all(Option::is_none) {
@@ -1450,7 +1543,6 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
                     allocated.push(ptr.clone());
                     obj.cache
                         .lock()
-                        .unwrap()
                         .insert((ptr.lba, ptr.birth_txg), Arc::new(ind));
                     Some(ptr)
                 };
@@ -1463,7 +1555,11 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
         if let Some(old) = &old_root.ptr
             && new_ptr.as_ref() != Some(old)
         {
-            replaced.push(old.clone());
+            replaced.push(Replaced {
+                level: old_root.levels,
+                index: 0,
+                ptr: old.clone(),
+            });
         }
         Ok(TreeRoot {
             ptr: new_ptr,
@@ -1482,6 +1578,23 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
         records: &BTreeMap<u64, Dirty>,
         allocated: &mut Vec<BlockPtr>,
         replaced: &mut Vec<BlockPtr>,
+    ) -> Result<TreeRoot, FileSystemError> {
+        let mut placed = Vec::new();
+        let r = self
+            .build_tree_placed(obj, records, allocated, &mut placed)
+            .await;
+        replaced.extend(placed.into_iter().map(|r| r.ptr));
+        r
+    }
+
+    /// `build_tree`, saying where in the old tree each replaced block was
+    /// (what a writer sends the committer, see `Replaced`).
+    pub(crate) async fn build_tree_placed(
+        &self,
+        obj: &ObjTree,
+        records: &BTreeMap<u64, Dirty>,
+        allocated: &mut Vec<BlockPtr>,
+        replaced: &mut Vec<Replaced>,
     ) -> Result<TreeRoot, FileSystemError> {
         // Dropped before returning, what it allocated is given back (I-1).
         let mut g = Unsettled::added(self, allocated);

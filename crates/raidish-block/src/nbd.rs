@@ -436,20 +436,40 @@ async fn transmission_phase(
 ) -> std::io::Result<()> {
     println!("nbd: {} attached to '{}'", addr, export.name);
     let (reader, writer) = stream.into_split();
-    let r = serve_requests(reader, writer, &export.name, export.io.clone(), session).await;
+    let r = serve_requests(
+        reader,
+        writer,
+        &export.name,
+        export.io.clone(),
+        session,
+        None,
+    )
+    .await;
     println!("nbd: {} detached from '{}'", addr, export.name);
     r
 }
 
+/// A connection's place in a fence (`crate::peer_io`, H-15). Once `stop`
+/// says so, the connection reads no more requests, and lets those it
+/// started finish; each holds a clone of `busy` while it runs on the volume
+/// (not while its reply goes out, which a dead peer can stall), so the
+/// fence knows none is left running when every clone is gone.
+pub(crate) struct Fenced {
+    pub(crate) stop: tokio::sync::watch::Receiver<bool>,
+    pub(crate) busy: tokio::sync::mpsc::Sender<()>,
+}
+
 /// The NBD transmission phase on any stream: requests for volume `name`
-/// served from `io` until the client disconnects or the export closes.
-/// Also what peer I/O (`crate::peer_io`) speaks between nodes.
+/// served from `io` until the client disconnects, the export closes, or
+/// `fence` (if any) stops it. Also what peer I/O (`crate::peer_io`) speaks
+/// between nodes.
 pub(crate) async fn serve_requests<R, W>(
     mut reader: R,
     writer: W,
     name: &str,
     io: Arc<SwitchableIo>,
     session: ExportSession,
+    fence: Option<Fenced>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send,
@@ -459,6 +479,10 @@ where
     let name = Arc::new(name.to_string());
     let mut tasks = JoinSet::new();
     let mut closed = Some(session.close_signal());
+    let (mut fenced, busy) = match fence {
+        Some(f) => (Some(f.stop), Some(f.busy)),
+        None => (None, None),
+    };
     let budget = crate::net::InFlight::new(MAX_IN_FLIGHT, MAX_IN_FLIGHT_BYTES);
 
     loop {
@@ -471,6 +495,9 @@ where
                 }
                 println!("nbd: export '{}' removed; closing client", name);
                 return Ok(());
+            }
+            _ = export_closed(&mut fenced) => {
+                return stopped_by_fence(&mut tasks, busy, &name).await;
             }
         };
 
@@ -503,14 +530,23 @@ where
             NBD_CMD_READ | NBD_CMD_WRITE => length as usize,
             _ => 0,
         };
-        let admitted = budget.admit(payload).await;
-        let (io, writer) = (io.clone(), writer.clone());
+        // Waiting for room can be waiting on replies a dead peer stalls:
+        // the fence is watched here too.
+        let admitted = tokio::select! {
+            a = budget.admit(payload) => a,
+            _ = export_closed(&mut fenced) => {
+                return stopped_by_fence(&mut tasks, busy, &name).await;
+            }
+        };
+        let (io, writer, task_busy) = (io.clone(), writer.clone(), busy.clone());
         match cmd {
             NBD_CMD_READ => {
                 tasks.spawn(async move {
                     let _admitted = admitted;
                     let mut buf = vec![0u8; length as usize];
-                    match io.read(offset, &mut buf).await {
+                    let r = io.read(offset, &mut buf).await;
+                    drop(task_busy);
+                    match r {
                         Ok(n) => {
                             buf[n..].fill(0);
                             reply(&writer, handle, 0, &buf).await
@@ -524,10 +560,19 @@ where
             }
             NBD_CMD_WRITE => {
                 let mut buf = vec![0u8; length as usize];
-                reader.read_exact(&mut buf).await?;
+                tokio::select! {
+                    r = reader.read_exact(&mut buf) => { r?; }
+                    // Not waited out: a stalled peer may never send the rest.
+                    _ = export_closed(&mut fenced) => {
+                        drop(task_busy);
+                        return stopped_by_fence(&mut tasks, busy, &name).await;
+                    }
+                }
                 tasks.spawn(async move {
                     let _admitted = admitted;
-                    let error = match io.write(offset, &buf).await {
+                    let r = io.write(offset, &buf).await;
+                    drop(task_busy);
+                    let error = match r {
                         Ok(n) if n == buf.len() => 0,
                         Ok(_) => EIO,
                         Err(e) => {
@@ -541,7 +586,9 @@ where
             NBD_CMD_TRIM | NBD_CMD_WRITE_ZEROES => {
                 tasks.spawn(async move {
                     let _admitted = admitted;
-                    let error = match io.zero(offset, length as usize).await {
+                    let r = io.zero(offset, length as usize).await;
+                    drop(task_busy);
+                    let error = match r {
                         Ok(_) => 0,
                         Err(e) => {
                             eprintln!("nbd: zero {}+{}: {}", offset, length, e);
@@ -554,7 +601,9 @@ where
             NBD_CMD_FLUSH => {
                 tasks.spawn(async move {
                     let _admitted = admitted;
-                    let error = match io.flush().await {
+                    let r = io.flush().await;
+                    drop(task_busy);
+                    let error = match r {
                         Ok(()) => 0,
                         Err(e) => {
                             eprintln!("nbd: flush: {}", e);
@@ -579,6 +628,24 @@ where
             }
         }
     }
+}
+
+/// A fence stopped the connection (see `Fenced`): the requests it started
+/// finish (their replies may not get out), then it hangs up. The
+/// connection's own `busy` goes first: the fence waits only for requests
+/// still running on the volume, not for replies a dead peer may never take.
+async fn stopped_by_fence(
+    tasks: &mut JoinSet<std::io::Result<()>>,
+    busy: Option<tokio::sync::mpsc::Sender<()>>,
+    name: &str,
+) -> std::io::Result<()> {
+    drop(busy);
+    while tasks.join_next().await.is_some() {}
+    println!(
+        "nbd: '{}': a newer connection from the same peer replaced this one",
+        name
+    );
+    Ok(())
 }
 
 #[cfg(test)]

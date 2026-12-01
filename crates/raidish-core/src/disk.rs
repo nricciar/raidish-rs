@@ -239,14 +239,39 @@ impl<T: PoolDevice + ?Sized> PoolDevice for std::sync::Arc<T> {
     }
 }
 
-/// Rebuilds of one block. `rebuilt[d]` (by pool disk) is the block
-/// reconstructed without its own disk (`disk`) and without disk `d`; None
-/// if not possible. `rebuilt[disk]` is a rebuild without just its own disk
-/// (with single parity or a 2-way mirror, the only kind there is).
+/// Other versions of one block, for when it fails a checksum: rebuilt from
+/// parity, or another mirror member's copy. Each says which disks it came
+/// from, so it stands under any guess of bad disks that leaves those out
+/// (H-4). `members` are the disks of the block's vdev, `tolerance` how many
+/// of them can be bad at once with the block still recoverable (parity, or
+/// copies less one).
 #[derive(Debug, Clone)]
 pub struct Candidates {
-    pub disk: PoolDiskIdx,
-    pub rebuilt: Vec<Option<Box<Block>>>,
+    pub members: Vec<PoolDiskIdx>,
+    pub tolerance: usize,
+    pub rebuilt: Vec<Rebuilt>,
+}
+
+/// One version of a block, and the disks it was made from.
+#[derive(Debug, Clone)]
+pub struct Rebuilt {
+    pub sources: Vec<PoolDiskIdx>,
+    pub block: Box<Block>,
+}
+
+impl Candidates {
+    /// The block as made without any of `bad`, if it can be.
+    pub fn without(&self, bad: &[PoolDiskIdx]) -> Option<&Block> {
+        self.rebuilt
+            .iter()
+            .find(|r| !r.sources.iter().any(|s| bad.contains(s)))
+            .map(|r| &*r.block)
+    }
+
+    /// Every version, as blocks.
+    pub fn blocks(self) -> impl Iterator<Item = Box<Block>> {
+        self.rebuilt.into_iter().map(|r| r.block)
+    }
 }
 
 /// Map a websocket reply status to a result.
@@ -393,6 +418,15 @@ impl Disk {
             #[cfg(all(any(test, feature = "testutil"), not(target_arch = "wasm32")))]
             DiskBackend::Fault(f) => f.is_online(),
             DiskBackend::WebSocket(r) => r.is_online(),
+        }
+    }
+
+    /// Requests sent and waiting for a reply (remote disks; 0 otherwise).
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn in_flight(&self) -> usize {
+        match &self.backend {
+            DiskBackend::WebSocket(r) => r.in_flight(),
+            _ => 0,
         }
     }
 

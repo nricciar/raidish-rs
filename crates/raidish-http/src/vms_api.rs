@@ -107,7 +107,7 @@ async fn local_view(
     let mut view = LocalView {
         node: cluster.name.clone(),
         enabled: st.runtime.is_some(),
-        errors: agent.read().unwrap().vm_errors.clone(),
+        errors: agent.read().vm_errors.clone(),
         ..Default::default()
     };
     if let Some(rt) = &st.runtime {
@@ -1011,7 +1011,6 @@ async fn incoming(
     }
     let proxied: Vec<crate::types::DatasetName> = agent
         .read()
-        .unwrap()
         .volumes
         .iter()
         .filter(|v| v.proxied && v.transport == crate::inode::Transport::Nbd)

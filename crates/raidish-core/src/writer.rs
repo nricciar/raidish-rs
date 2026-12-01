@@ -76,7 +76,7 @@ struct LogNowhereOnDrop<'a>(Option<&'a crate::dataset::Dataset>);
 impl Drop for LogNowhereOnDrop<'_> {
     fn drop(&mut self) {
         if let Some(vol) = self.0 {
-            *vol.cursor.lock().unwrap() = None;
+            *vol.cursor.lock() = None;
         }
     }
 }
@@ -92,13 +92,12 @@ pub struct DatasetCommit {
     /// The root the tree was built on, and the new one.
     pub base_root: Option<BlockPtr>,
     pub new_root: Option<BlockPtr>,
-    /// Extents (start, len) the new tree allocated / replaced.
+    /// Extents (start, len) the new tree allocated.
     pub allocs: Vec<Extent>,
-    pub frees: Vec<Extent>,
-    /// The birth TXG of each of `frees` (a snapshot keeps blocks born at
-    /// or before it; missing: all kept).
-    #[serde(default)]
-    pub free_births: Vec<Txg>,
+    /// The blocks of the base tree it replaced, and where they were in it
+    /// (checked there before they're freed, H-5). A snapshot keeps those
+    /// born at or before it.
+    pub frees: Vec<crate::object::Replaced>,
     /// Pool disks the writer missed writes on since its last commit.
     pub missed: Vec<usize>,
     /// The TXG the new blocks were stamped with.
@@ -194,9 +193,10 @@ pub enum FsOp {
         base: TreeRoot,
         tree: TreeRoot,
         size: u64,
-        /// Extents (start, len) the new tree allocated / replaced.
+        /// Extents (start, len) the new tree allocated.
         allocs: Vec<Extent>,
-        frees: Vec<Extent>,
+        /// The blocks of `base` it replaced, and where (see `DatasetCommit`).
+        frees: Vec<crate::object::Replaced>,
         /// The lowest TXG any new block was stamped with.
         #[serde(default)]
         min_birth: Option<Txg>,
@@ -351,21 +351,21 @@ pub type LeaseCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 pub struct WriterState {
     pub sink: Arc<dyn CommitSink>,
     /// Dataset name → its lease.
-    pub datasets: std::sync::Mutex<HashMap<DatasetName, Attached>>,
+    pub datasets: parking_lot::Mutex<HashMap<DatasetName, Attached>>,
     /// Metaslabs lent to this writer.
-    pub lent: std::sync::Mutex<Vec<MetaslabIdx>>,
+    pub lent: parking_lot::Mutex<Vec<MetaslabIdx>>,
     /// Lent metaslabs holding records of a file still being written (not
     /// committed yet), with how many writes pin each: they can't be given
     /// back until then, or the committer could lend that space again.
-    pub pinned: std::sync::Mutex<HashMap<MetaslabIdx, usize>>,
+    pub pinned: parking_lot::Mutex<HashMap<MetaslabIdx, usize>>,
 }
 
 impl WriterState {
     pub(crate) fn pin(&self, idx: MetaslabIdx) {
-        *self.pinned.lock().unwrap().entry(idx).or_default() += 1;
+        *self.pinned.lock().entry(idx).or_default() += 1;
     }
     pub(crate) fn unpin(&self, idx: MetaslabIdx) {
-        let mut p = self.pinned.lock().unwrap();
+        let mut p = self.pinned.lock();
         if let Some(n) = p.get_mut(&idx) {
             *n -= 1;
             if *n == 0 {
@@ -378,7 +378,7 @@ impl WriterState {
     /// the list: either the pin lands first and it stays, or it's already
     /// gone and nothing is pinned.
     pub(crate) fn pin_if_lent(&self, idx: MetaslabIdx) -> bool {
-        let lent = self.lent.lock().unwrap();
+        let lent = self.lent.lock();
         if !lent.contains(&idx) {
             return false;
         }
@@ -386,12 +386,12 @@ impl WriterState {
         true
     }
     fn is_pinned(&self, idx: MetaslabIdx) -> bool {
-        self.pinned.lock().unwrap().contains_key(&idx)
+        self.pinned.lock().contains_key(&idx)
     }
 
     /// May a flush of volume `name` be acknowledged (see `Attached::fresh`)?
     pub(crate) fn lease_fresh(&self, name: &DatasetName) -> bool {
-        self.datasets.lock().unwrap().get(name).is_some_and(|a| {
+        self.datasets.lock().get(name).is_some_and(|a| {
             !a.lost.as_ref().is_some_and(|l| *l.borrow()) && a.fresh.as_ref().is_none_or(|f| f())
         })
     }
@@ -483,7 +483,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         self.reload_root_index().await?;
         self.close_dataset(name);
         self.load_dataset(name).await?;
-        w.datasets.lock().unwrap().insert(
+        w.datasets.lock().insert(
             name.clone(),
             Attached {
                 ds,
@@ -497,7 +497,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
 
     /// Stop running `name`: sync what's dirty, then forget it.
     pub async fn detach_dataset(&self, name: &DatasetName) -> Result<(), FileSystemError> {
-        if let Some(a) = self.writer_state().datasets.lock().unwrap().get_mut(name) {
+        if let Some(a) = self.writer_state().datasets.lock().get_mut(name) {
             a.detaching = true;
         }
         // Commit until nothing is left (a flush during a commit may have
@@ -508,7 +508,6 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
                 || self
                     .open_datasets
                     .lock()
-                    .unwrap()
                     .get(name)
                     .is_none_or(|v| !v.is_dirty())
             {
@@ -525,7 +524,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             // called off) or drop it knowingly (`abandon_dataset`: its log
             // is replayed once the lease goes). Closing it here lost the
             // unsynced writes and its log state (audit A5).
-            if let Some(a) = self.writer_state().datasets.lock().unwrap().get_mut(name) {
+            if let Some(a) = self.writer_state().datasets.lock().get_mut(name) {
                 a.detaching = false;
             }
             return r;
@@ -537,13 +536,13 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
     /// Commit `name` unchanged but without its intent log (a detach).
     async fn retire_log(&self, name: &DatasetName) -> Result<(), FileSystemError> {
         let w = self.writer_state();
-        let Some(vol) = self.open_datasets.lock().unwrap().get(name).cloned() else {
+        let Some(vol) = self.open_datasets.lock().get(name).cloned() else {
             return Ok(());
         };
-        if vol.log.lock().unwrap().is_none() {
+        if vol.log.lock().is_none() {
             return Ok(());
         }
-        let Some(ds) = w.datasets.lock().unwrap().get(name).map(|a| a.ds.clone()) else {
+        let Some(ds) = w.datasets.lock().get(name).map(|a| a.ds.clone()) else {
             return Ok(());
         };
         // No flush may log into it meanwhile.
@@ -568,7 +567,6 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             new_root: root.ptr.clone(),
             allocs: Vec::new(),
             frees: Vec::new(),
-            free_births: Vec::new(),
             missed: misses.disks.clone(),
             birth_txg: self.open_txg().await,
             log: None,
@@ -586,7 +584,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             new_log: None,
             new_region: None,
         };
-        *vol.in_doubt.lock().unwrap() = Some(sent.clone());
+        *vol.in_doubt.lock() = Some(sent.clone());
         let mut waiting = LogNowhereOnDrop(Some(&vol));
         let outcome = self.send_commit(name, sent.commit.clone()).await;
         waiting.0 = None;
@@ -608,7 +606,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         self.resolve_in_doubt(vol).await?;
         let counts = self.miss_counts();
         let missed: Vec<usize> = {
-            let seen = self.miss_seen.lock().unwrap();
+            let seen = self.miss_seen.lock();
             (0..counts.len())
                 .filter(|&d| counts[d] != seen[d])
                 .collect()
@@ -619,7 +617,6 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         let ds = w
             .datasets
             .lock()
-            .unwrap()
             .get(&vol.name)
             .map(|a| a.ds.clone())
             .ok_or_else(|| {
@@ -635,17 +632,16 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             new_root: root,
             allocs: Vec::new(),
             frees: Vec::new(),
-            free_births: Vec::new(),
             missed: missed.clone(),
             birth_txg: self.open_txg().await,
             // The log as registered: unchanged.
-            log: vol.log.lock().unwrap().clone(),
+            log: vol.log.lock().clone(),
             min_birth: None,
         };
         let c = w.sink.commit(commit).await?;
         self.note_open_txg(c.txg.next()).await;
         // Reported (only now: had it failed, the next try reports them).
-        let mut seen = self.miss_seen.lock().unwrap();
+        let mut seen = self.miss_seen.lock();
         for d in missed {
             seen[d] = seen[d].max(counts[d]);
         }
@@ -656,11 +652,11 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
     /// written). Its intent log is left for the committer to replay.
     pub fn abandon_dataset(&self, name: &DatasetName) {
         let w = self.writer_state();
-        if let Some(vol) = self.open_datasets.lock().unwrap().get(name).cloned() {
+        if let Some(vol) = self.open_datasets.lock().get(name).cloned() {
             self.set_dataset_log(w, &vol, None);
             self.set_cursor(&vol, None);
         }
-        w.datasets.lock().unwrap().remove(name);
+        w.datasets.lock().remove(name);
         self.close_dataset(name);
     }
 
@@ -670,7 +666,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         let w = self.writer_state();
         let _tx = self.begin_tx().await;
         let lent: Vec<MetaslabIdx> = {
-            let mut l = w.lent.lock().unwrap();
+            let mut l = w.lent.lock();
             let (pinned, free): (Vec<MetaslabIdx>, Vec<MetaslabIdx>) =
                 l.iter().partition(|&&i| w.is_pinned(i));
             *l = pinned;
@@ -726,7 +722,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
                 .fence()
                 .set_lent(lent.idx, lent.epoch);
             self.note_open_txg(lent.open_txg).await;
-            w.lent.lock().unwrap().push(lent.idx);
+            w.lent.lock().push(lent.idx);
         }
     }
 
@@ -734,7 +730,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
     pub(crate) async fn return_full(&self) {
         let w = self.writer_state();
         let threshold = RETURN_BELOW_RECORDS * self.max_record_blocks();
-        let lent: Vec<MetaslabIdx> = w.lent.lock().unwrap().clone();
+        let lent: Vec<MetaslabIdx> = w.lent.lock().clone();
         for idx in lent {
             if w.is_pinned(idx) {
                 continue;
@@ -744,7 +740,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
                 // Pins are taken under the lent list's lock (see
                 // `RepairHold::pin_lent`): check and leave under it too.
                 {
-                    let mut l = w.lent.lock().unwrap();
+                    let mut l = w.lent.lock();
                     if w.is_pinned(idx) {
                         continue;
                     }
@@ -764,7 +760,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
     /// time (audit D4). Twice is harmless: a mark keeps the oldest TXG.
     fn new_misses(&self) -> NewMisses {
         let counts = self.miss_counts();
-        let seen = self.miss_seen.lock().unwrap();
+        let seen = self.miss_seen.lock();
         let disks = (0..counts.len())
             .filter(|&d| counts[d] != seen[d])
             .collect();
@@ -773,7 +769,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
 
     /// An accepted commit carried `m`.
     fn misses_reported(&self, m: &NewMisses) {
-        let mut seen = self.miss_seen.lock().unwrap();
+        let mut seen = self.miss_seen.lock();
         for &d in &m.disks {
             seen[d] = seen[d].max(m.counts[d]);
         }
@@ -827,7 +823,6 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         let (ds, detaching) = w
             .datasets
             .lock()
-            .unwrap()
             .get(&vol.name)
             .map(|a| (a.ds.clone(), a.detaching))
             .ok_or_else(|| {
@@ -851,7 +846,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         // log stays as registered, whole, and `fold_from` stays for the
         // next full sync.
         let from = match fold {
-            true => vol.fold_from.lock().unwrap().take(),
+            true => vol.fold_from.lock().take(),
             false => None,
         };
         let new_region = match detaching || !fold {
@@ -873,38 +868,31 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
                 writer: writer.clone(),
                 ds: ds.clone(),
             }),
-            false => vol.log.lock().unwrap().clone(),
+            false => vol.log.lock().clone(),
         };
-        let release_log = async |r: &Option<crate::inode::LogRegion>| {
-            if let Some(r) = r {
-                self.unallocate(r.start, r.len).await;
-            }
-        };
-
         let birth_txg = self.open_txg().await;
         let base_root = vol.obj.root_ptr();
         let mut allocated: Vec<BlockPtr> = Vec::new();
-        let mut replaced: Vec<BlockPtr> = Vec::new();
-        let new_root = match self
-            .build_tree(&vol.obj, records, &mut allocated, &mut replaced)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                self.release_ptrs(&allocated).await;
-                release_log(&new_region).await;
-                return Err(e);
-            }
-        };
+        let mut replaced: Vec<crate::object::Replaced> = Vec::new();
+        // Until the commit is recorded as in doubt (which then accounts for
+        // it), what this sync allocated is given back if it fails, or if
+        // it's given up on partway, as in the flush below (H-8). (Given up
+        // on inside `build_tree`, its own guard gives back what it was
+        // still writing, as unsettled, first.)
+        let mut held = crate::object::Unsettled::written(self, &mut allocated);
+        if let Some(r) = &new_region {
+            held.hold(r.start, r.len);
+        }
+        let new_root = self
+            .build_tree_placed(&vol.obj, records, held.ptrs, &mut replaced)
+            .await?;
         span.mark("build_tree");
         // The records must be on disk before the committer points at them.
         let flushed = self.dev.flush().await;
         span.mark("dev_flush");
-        if let Err(e) = flushed {
-            self.release_ptrs(&allocated).await;
-            release_log(&new_region).await;
-            return Err(e.into());
-        }
+        flushed?;
+        held.disarm();
+        drop(held);
         let ext = |p: &BlockPtr| p.extent();
         let misses = self.new_misses();
         let mut allocs: Vec<Extent> = allocated.iter().map(ext).collect();
@@ -916,8 +904,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             base_root,
             new_root: new_root.ptr.clone(),
             allocs,
-            frees: replaced.iter().map(ext).collect(),
-            free_births: replaced.iter().map(|p| p.birth_txg).collect(),
+            frees: replaced,
             missed: misses.disks.clone(),
             birth_txg,
             log: new_log.clone(),
@@ -934,7 +921,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             new_log,
             new_region,
         };
-        *vol.in_doubt.lock().unwrap() = Some(sent.clone());
+        *vol.in_doubt.lock() = Some(sent.clone());
         let mut waiting = LogNowhereOnDrop(Some(vol));
         let outcome = self.send_commit(&vol.name, sent.commit.clone()).await;
         waiting.0 = None;
@@ -951,12 +938,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         commit: DatasetCommit,
     ) -> Result<Committed, CommitError> {
         let w = self.writer_state();
-        let lost = w
-            .datasets
-            .lock()
-            .unwrap()
-            .get(name)
-            .and_then(|a| a.lost.clone());
+        let lost = w.datasets.lock().get(name).and_then(|a| a.lost.clone());
         match lost {
             None => w.sink.commit(commit).await,
             Some(lost) => tokio::select! {
@@ -989,7 +971,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         } = sent;
         match outcome {
             Ok(c) => {
-                *vol.in_doubt.lock().unwrap() = None;
+                *vol.in_doubt.lock() = None;
                 self.misses_reported(&misses);
                 vol.obj.set_root(new_root);
                 // A new region moves flushes there; no log at all (a
@@ -1005,7 +987,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             Err(CommitError::Refused { kind, msg: m }) => {
                 // Definitely not applied: the space is ours to reuse (and the
                 // old region is still the registered one).
-                *vol.in_doubt.lock().unwrap() = None;
+                *vol.in_doubt.lock() = None;
                 self.release_ptrs(&allocated).await;
                 if let Some(r) = &new_region {
                     self.unallocate(r.start, r.len).await;
@@ -1018,7 +1000,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             Err(CommitError::Restamp(open)) => {
                 // Not applied either: rebuild (the records stay dirty)
                 // stamped with the committer's TXG.
-                *vol.in_doubt.lock().unwrap() = None;
+                *vol.in_doubt.lock() = None;
                 self.release_ptrs(&allocated).await;
                 if let Some(r) = &new_region {
                     self.unallocate(r.start, r.len).await;
@@ -1047,7 +1029,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         &self,
         vol: &crate::dataset::Dataset,
     ) -> Result<(), FileSystemError> {
-        let Some(sent) = vol.in_doubt.lock().unwrap().clone() else {
+        let Some(sent) = vol.in_doubt.lock().clone() else {
             return Ok(());
         };
         let outcome = self.send_commit(&vol.name, sent.commit.clone()).await;
@@ -1243,6 +1225,59 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         Ok(())
     }
 
+    /// Check a writer's `frees` (H-5): each must be the block at its place in
+    /// `base`, the tree the commit replaces, or one of the commit's own
+    /// `allocs` (a node added and replaced within one build, as when a tree
+    /// grows), and none may be listed twice. Otherwise a writer could free
+    /// another object's blocks, or a snapshot's (by misstating a birth).
+    ///
+    /// Run before the tx is taken, since it may read indirect blocks: a tree
+    /// is immutable under its root pointer, and the caller checks under the
+    /// tx that `base` is still the committed tree before acting on this.
+    async fn check_frees(
+        &self,
+        obj: &crate::object::ObjTree,
+        base: &crate::object::TreeRoot,
+        frees: &[crate::object::Replaced],
+        allocs: &[Extent],
+    ) -> Result<(), CommitError> {
+        let refuse = |m: String| CommitError::refused(ErrorKind::Invalid, m);
+        let allocs: std::collections::HashSet<(u64, u64)> =
+            allocs.iter().map(|e| (e.start, e.len)).collect();
+        let mut seen = std::collections::HashSet::with_capacity(frees.len());
+        for f in frees {
+            let Extent { start, len } = f.ptr.extent();
+            if !seen.insert(start) {
+                return Err(refuse(format!("block {} freed twice", start)));
+            }
+            if allocs.contains(&(start, len)) {
+                continue;
+            }
+            match self.tree_lookup(obj, base, f.level, f.index).await {
+                Ok(Some(p)) if p == f.ptr => {}
+                Ok(_) => {
+                    return Err(refuse(format!(
+                        "freed block {}+{} isn't the one at level {} index {} of the tree replaced",
+                        start, len, f.level, f.index
+                    )));
+                }
+                // Not a tree at all (a `base` that points at some other
+                // block): refused, not retried.
+                Err(
+                    e @ (FileSystemError::InvalidArgument(_)
+                    | FileSystemError::SerializationError(_)),
+                ) => {
+                    return Err(refuse(format!(
+                        "freed block {}+{}: the tree replaced doesn't read as one: {}",
+                        start, len, e
+                    )));
+                }
+                Err(e) => return Err(CommitError::Retry(format!("checking frees: {}", e))),
+            }
+        }
+        Ok(())
+    }
+
     /// Check that every extent is free space in a metaslab lent to `writer`,
     /// and that no two overlap, then mark them allocated: all of them or
     /// none. The metaslabs involved stay write-locked (in index order) from
@@ -1331,6 +1366,26 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         lent_to_writer: impl Fn(MetaslabIdx) -> bool,
         object_ok: impl Fn(crate::disk::FileId) -> Result<(), CommitError>,
     ) -> Result<FsCommitted, CommitError> {
+        // Checked against the tree it was built on before the tx is taken
+        // (see `check_frees`); the outcome only counts if that's still the
+        // file's tree when it's applied.
+        let frees_ok = match &c.op {
+            FsOp::UpdateFile {
+                base,
+                frees,
+                allocs,
+                ..
+            } => {
+                let obj = crate::object::ObjTree::new(
+                    crate::disk::BLOCK_SIZE,
+                    crate::object::Sizing::Growable,
+                    0,
+                    base.clone(),
+                );
+                self.check_frees(&obj, base, frees, allocs).await
+            }
+            _ => Ok(()),
+        };
         let file_id = {
             let mut tx = self.begin_tx().await;
             let tx = &mut tx;
@@ -1339,7 +1394,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
             // Applied, it stands for the group commit; refused partway,
             // none of it does (audit S5a).
             let r = self
-                .stage_fs_commit(tx, c, &lent_to_writer, &object_ok)
+                .stage_fs_commit(tx, c, frees_ok, &lent_to_writer, &object_ok)
                 .await;
             tx.check(r).await?
         };
@@ -1353,6 +1408,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         &self,
         tx: &mut crate::tx::Tx,
         c: &FsCommit,
+        frees_ok: Result<(), CommitError>,
         lent_to_writer: &impl Fn(MetaslabIdx) -> bool,
         object_ok: &impl Fn(crate::disk::FileId) -> Result<(), CommitError>,
     ) -> Result<crate::disk::FileId, CommitError> {
@@ -1491,19 +1547,22 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                         id
                     )));
                 }
+                // `base` is the file's tree, so the check of `frees` holds.
+                frees_ok?;
                 object_ok(*id)?;
                 self.check_births(*min_birth, c.birth_txg).await?;
                 self.claim_writer_allocs(tx, allocs, &c.writer.resource, lent_to_writer)
                     .await?;
+                // Files have no snapshots today (only volume and btree heads
+                // do), but freed the way a dataset's blocks are all the same.
+                let held = crate::snapshot::held_txg(&dnode);
                 dnode.tree = tree.clone();
                 dnode.size = *size;
                 dnode.attrs.touch();
                 self.write_dnode(tx, *id, Some(dnode))
                     .await
                     .map_err(retry)?;
-                for &Extent { start, len } in frees {
-                    let _ = self.free(tx, start, len).await;
-                }
+                let _ = self.free_unheld(tx, born(frees), held).await;
                 *id
             }
             FsOp::CreateAt {
@@ -1675,6 +1734,26 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         lent_to_writer: impl Fn(MetaslabIdx) -> bool,
     ) -> Result<Txg, CommitError> {
         let mut span = crate::trace::Span::new("committer.apply");
+        // Checked against the tree it was built on before the tx is taken
+        // (see `check_frees`); the outcome only counts if that's still the
+        // dataset's tree when it's applied.
+        let frees_ok = match self.open_dataset(&c.dataset).await {
+            Ok(vol) => {
+                let base = crate::object::TreeRoot {
+                    ptr: c.base_root.clone(),
+                    levels: vol.obj.root().levels,
+                };
+                self.check_frees(&vol.obj, &base, &c.frees, &c.allocs).await
+            }
+            // Unchecked, so not fine: the staging opens it again and
+            // reports a dataset that's gone before it looks at this, but
+            // one opened there after failing here must not pass unchecked.
+            Err(e) => Err(CommitError::Retry(format!(
+                "checking frees: dataset '{}': {}",
+                c.dataset, e
+            ))),
+        };
+        span.mark("check_frees");
         {
             let mut tx = self.begin_tx().await;
             let tx = &mut tx;
@@ -1683,7 +1762,9 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
             // the tx can be long, and a lease checked before it may be gone
             // (another writer's commit for the dataset applied first).
             leases_ok(tx)?;
-            let r = self.stage_dataset_commit(tx, c, &lent_to_writer).await;
+            let r = self
+                .stage_dataset_commit(tx, c, frees_ok, &lent_to_writer)
+                .await;
             tx.check(r).await?;
             span.mark("stage");
         }
@@ -1698,6 +1779,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         &self,
         tx: &mut crate::tx::Tx,
         c: &DatasetCommit,
+        frees_ok: Result<(), CommitError>,
         lent_to_writer: &impl Fn(MetaslabIdx) -> bool,
     ) -> Result<(), CommitError> {
         let refuse = |m: String| CommitError::refused(ErrorKind::Conflict, m);
@@ -1720,7 +1802,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                     .as_ref()
                     .is_some_and(|l| l.regions.iter().any(|r| crate::zil::region_alloc(r) == *a))
             };
-            c.allocs.iter().all(in_log) && c.frees.is_empty() && *vol.log.lock().unwrap() == c.log
+            c.allocs.iter().all(in_log) && c.frees.is_empty() && *vol.log.lock() == c.log
         };
         let applied = current == c.new_root && (c.new_root != c.base_root || log_only_applied());
         if applied {
@@ -1740,10 +1822,12 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                 at(&c.base_root)
             )));
         }
+        // `base_root` is the dataset's tree, so the check of `frees` holds.
+        frees_ok?;
 
         // An intent log left by an earlier holder must be replayed first
         // (attaching claims the volume, see `claim_dataset`).
-        if let Some(l) = vol.log.lock().unwrap().as_ref()
+        if let Some(l) = vol.log.lock().as_ref()
             && l.ds != c.ds
         {
             return Err(refuse(format!(
@@ -1752,7 +1836,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
             )));
         }
         if let Some(l) = &c.log {
-            let current = vol.log.lock().unwrap().clone();
+            let current = vol.log.lock().clone();
             let known = |r: &crate::inode::LogRegion| {
                 current.as_ref().is_some_and(|o| o.regions.contains(r))
                     || c.allocs.contains(&crate::zil::region_alloc(r))
@@ -1769,10 +1853,10 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         // Every allocation must be free space in a metaslab lent to this writer.
         self.claim_writer_allocs(tx, &c.allocs, &c.writer.resource, lent_to_writer)
             .await?;
-        let old_log = std::mem::replace(&mut *vol.log.lock().unwrap(), c.log.clone());
+        let old_log = std::mem::replace(&mut *vol.log.lock(), c.log.clone());
         {
             let (vol, old_log) = (vol.clone(), old_log.clone());
-            tx.on_rollback(move || *vol.log.lock().unwrap() = old_log);
+            tx.on_rollback(move || *vol.log.lock() = old_log);
         }
         self.update_dataset_dnode(tx, &vol, c.new_root.clone())
             .await
@@ -1788,21 +1872,22 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
             let vol = vol.clone();
             tx.on_rollback(move || vol.obj.set_root_ptr(current));
         }
-        // What a snapshot still has stays (see `crate::snapshot`).
+        // What a snapshot still has stays (see `crate::snapshot`); births
+        // are the checked pointers' own.
         let held = self.held_txg_of(vol.id).await.unwrap_or(Txg::MAX);
-        let births = c
-            .free_births
-            .iter()
-            .copied()
-            .chain(std::iter::repeat(Txg::ZERO));
-        let frees: Vec<crate::types::Born> = c
-            .frees
-            .iter()
-            .zip(births)
-            .map(|(&extent, birth)| crate::types::Born { extent, birth })
-            .collect();
-        let _ = self.free_unheld(tx, frees, held).await;
+        let _ = self.free_unheld(tx, born(&c.frees), held).await;
         self.mark_missed(&c.missed, c.birth_txg.prev());
         Ok(())
     }
+}
+
+/// A commit's checked frees, with their births (see `free_unheld`).
+fn born(frees: &[crate::object::Replaced]) -> Vec<crate::types::Born> {
+    frees
+        .iter()
+        .map(|f| crate::types::Born {
+            extent: f.ptr.extent(),
+            birth: f.ptr.birth_txg,
+        })
+        .collect()
 }

@@ -31,16 +31,16 @@ pub struct OpenFile {
     /// grows it): the dnode still needs rewriting.
     resized: AtomicBool,
     /// The `obj/<id>` lease writes are made under, if any.
-    lease: std::sync::Mutex<Option<ObjLease>>,
+    lease: parking_lot::Mutex<Option<ObjLease>>,
     /// Set when its writes were dropped because the file was replaced or
     /// deleted meanwhile; reported by `file_sync` (not by the commit,
     /// which is fine).
-    conflict: std::sync::Mutex<Option<String>>,
+    conflict: parking_lot::Mutex<Option<String>>,
     /// On a writer: an update sent whose outcome is unknown. Resent before
     /// anything new is built: built on the old tree, a new update would be
     /// refused for good ("changed") if that one was applied, and the file's
     /// writes dropped with it (audit S6c-2, as `Dataset::in_doubt`).
-    in_doubt: std::sync::Mutex<Option<FileInDoubt>>,
+    in_doubt: parking_lot::Mutex<Option<FileInDoubt>>,
 }
 
 /// An `UpdateFile` sent, its answer not acted on.
@@ -55,7 +55,7 @@ impl OpenFile {
     /// Its unsynced writes were dropped (the file was replaced or deleted
     /// elsewhere), and it was closed.
     pub fn dropped(&self) -> bool {
-        self.conflict.lock().unwrap().is_some()
+        self.conflict.lock().is_some()
     }
 
     pub fn size(&self) -> u64 {
@@ -119,9 +119,9 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         id: FileId,
         lease: Option<ObjLease>,
     ) -> Result<Arc<OpenFile>, FileSystemError> {
-        if let Some(f) = self.files.lock().unwrap().get(&id).cloned() {
+        if let Some(f) = self.files.lock().get(&id).cloned() {
             if lease.is_some() {
-                *f.lease.lock().unwrap() = lease;
+                *f.lease.lock() = lease;
             }
             return Ok(f);
         }
@@ -129,7 +129,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         if !dnode.is_file() {
             return Err(FileSystemError::NotAFile);
         }
-        let mut files = self.files.lock().unwrap();
+        let mut files = self.files.lock();
         let f = files
             .entry(id)
             .or_insert_with(|| {
@@ -142,14 +142,14 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                         dnode.tree,
                     ),
                     resized: AtomicBool::new(false),
-                    lease: std::sync::Mutex::new(None),
-                    conflict: std::sync::Mutex::new(None),
-                    in_doubt: std::sync::Mutex::new(None),
+                    lease: parking_lot::Mutex::new(None),
+                    conflict: parking_lot::Mutex::new(None),
+                    in_doubt: parking_lot::Mutex::new(None),
                 })
             })
             .clone();
         if lease.is_some() {
-            *f.lease.lock().unwrap() = lease;
+            *f.lease.lock() = lease;
         }
         Ok(f)
     }
@@ -177,18 +177,17 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
 
     /// The file `id`, if it's open here.
     pub fn opened(&self, id: FileId) -> Option<Arc<OpenFile>> {
-        self.files.lock().unwrap().get(&id).cloned()
+        self.files.lock().get(&id).cloned()
     }
 
     /// Forget an open file without syncing it (it was deleted).
     pub(crate) fn discard_file(&self, id: FileId) {
-        self.files.lock().unwrap().remove(&id);
+        self.files.lock().remove(&id);
     }
 
     pub(crate) fn files_dirty_bytes(&self) -> usize {
         self.files
             .lock()
-            .unwrap()
             .values()
             .map(|f| f.obj.dirty_bytes())
             .sum()
@@ -209,21 +208,16 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         self.lease_space(need).await?;
         let base = f.obj.root();
         let (mut allocated, mut replaced) = (Vec::new(), Vec::new());
-        let tree = match self
-            .build_tree(&f.obj, records, &mut allocated, &mut replaced)
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                self.release_ptrs(&allocated).await;
-                return Err(e);
-            }
-        };
+        // Given back on failure, or if given up on before the update is
+        // recorded as in doubt (as in the flush below, H-8).
+        let mut held = crate::object::Unsettled::written(self, &mut allocated);
+        let tree = self
+            .build_tree_placed(&f.obj, records, held.ptrs, &mut replaced)
+            .await?;
         // The records must be on disk before the committer points at them.
-        if let Err(e) = self.dev.flush().await {
-            self.release_ptrs(&allocated).await;
-            return Err(e.into());
-        }
+        self.dev.flush().await?;
+        held.disarm();
+        drop(held);
         let ext = |p: &BlockPtr| p.extent();
         let op = FsOp::UpdateFile {
             id: f.id,
@@ -231,7 +225,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             tree: tree.clone(),
             size,
             allocs: allocated.iter().map(ext).collect(),
-            frees: replaced.iter().map(ext).collect(),
+            frees: replaced,
             min_birth: allocated.iter().map(|p| p.birth_txg).min(),
         };
         let sent = FileInDoubt {
@@ -239,7 +233,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             tree,
             allocated,
         };
-        *f.in_doubt.lock().unwrap() = Some(sent.clone());
+        *f.in_doubt.lock() = Some(sent.clone());
         self.send_file_update(f, sent).await
     }
 
@@ -249,23 +243,23 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         f: &OpenFile,
         sent: FileInDoubt,
     ) -> Result<(), FileSystemError> {
-        let lease = f.lease.lock().unwrap().clone();
+        let lease = f.lease.lock().clone();
         let r = self.writer_commit_fs(sent.op, lease).await;
         match r {
             Ok(_) => {
-                *f.in_doubt.lock().unwrap() = None;
+                *f.in_doubt.lock() = None;
                 f.obj.set_root(sent.tree);
                 Ok(())
             }
             Err(e @ CommitError::Refused { .. }) => {
                 // Definitely not applied: the space is ours to reuse.
-                *f.in_doubt.lock().unwrap() = None;
+                *f.in_doubt.lock() = None;
                 self.release_ptrs(&sent.allocated).await;
                 Err(e.into())
             }
             Err(CommitError::Restamp(open)) => {
                 // Not applied: rebuilt next round (the records stay dirty).
-                *f.in_doubt.lock().unwrap() = None;
+                *f.in_doubt.lock() = None;
                 self.release_ptrs(&sent.allocated).await;
                 self.note_open_txg(open).await;
                 Err(FileSystemError::Restamp(open))
@@ -283,7 +277,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
     /// tree as it was, with the records, kept dirty, on top). Err: still
     /// unknown.
     async fn resolve_file_in_doubt(&self, f: &OpenFile) -> Result<(), FileSystemError> {
-        let Some(sent) = f.in_doubt.lock().unwrap().clone() else {
+        let Some(sent) = f.in_doubt.lock().clone() else {
             return Ok(());
         };
         match self.send_file_update(f, sent).await {
@@ -321,13 +315,13 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
     pub async fn file_sync(&self, f: &OpenFile) -> Result<(), FileSystemError> {
         if f.needs_sync() {
             self.sync().await?;
-            if f.needs_sync() && f.conflict.lock().unwrap().is_none() {
+            if f.needs_sync() && f.conflict.lock().is_none() {
                 // Its sync failed (the error was reported to the commit), or
                 // more was written since: one more round.
                 self.sync().await?;
             }
         }
-        if let Some(m) = f.conflict.lock().unwrap().clone() {
+        if let Some(m) = f.conflict.lock().clone() {
             return Err(FileSystemError::Conflict(m));
         }
         // Not the pool's open file any more (closed meanwhile): no commit
@@ -348,7 +342,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
     /// meanwhile, by someone else (structural triage I-6).
     pub async fn close_file(&self, f: &OpenFile) -> Result<(), FileSystemError> {
         let r = self.file_sync(f).await;
-        let mut files = self.files.lock().unwrap();
+        let mut files = self.files.lock();
         if files.get(&f.id).is_some_and(|o| std::ptr::eq(&**o, f)) {
             files.remove(&f.id);
         }
@@ -377,7 +371,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
     /// unless it was replaced or deleted elsewhere (`Conflict`): then they
     /// are dropped, the file closed, and only its own `file_sync` fails.
     pub(crate) async fn sync_files(&self, tx: &mut crate::tx::Tx) -> Result<(), FileSystemError> {
-        let open: Vec<Arc<OpenFile>> = self.files.lock().unwrap().values().cloned().collect();
+        let open: Vec<Arc<OpenFile>> = self.files.lock().values().cloned().collect();
         let mut first_err = None;
         for f in open {
             if !f.needs_sync() {
@@ -408,8 +402,8 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
                     if let Some(t) = &taken {
                         f.obj.end_sync(t, Some(t));
                     }
-                    f.obj.dirty.lock().unwrap().records.clear();
-                    *f.conflict.lock().unwrap() = Some(m);
+                    f.obj.dirty.lock().records.clear();
+                    *f.conflict.lock() = Some(m);
                     self.discard_file(f.id);
                 }
                 Err(e) => {
@@ -457,12 +451,12 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
     pub async fn file_discard(&self, f: &Arc<OpenFile>) {
         let _tx = self.begin_tx().await;
         {
-            let mut d = f.obj.dirty.lock().unwrap();
+            let mut d = f.obj.dirty.lock();
             d.records.clear();
             d.unlogged.clear();
         }
         f.resized.store(false, Ordering::SeqCst);
-        let mut files = self.files.lock().unwrap();
+        let mut files = self.files.lock();
         if files.get(&f.id).is_some_and(|o| Arc::ptr_eq(o, f)) {
             files.remove(&f.id);
         }

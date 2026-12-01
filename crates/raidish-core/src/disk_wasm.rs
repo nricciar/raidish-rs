@@ -10,10 +10,11 @@ use super::*;
 use crate::websocket::{WS_RESPONSE_HEADER_LEN, WsOp, decode_response, encode_request};
 use futures::channel::{mpsc, oneshot};
 use futures::{FutureExt, StreamExt};
+use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Weak};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
@@ -23,11 +24,11 @@ use web_sys::{BinaryType, MessageEvent, WebSocket};
 static ACCESS_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn set_access_token(token: Option<String>) {
-    *ACCESS_TOKEN.lock().unwrap() = token;
+    *ACCESS_TOKEN.lock() = token;
 }
 
 fn with_token(url: &str) -> String {
-    match ACCESS_TOKEN.lock().unwrap().as_deref() {
+    match ACCESS_TOKEN.lock().as_deref() {
         Some(t) => format!(
             "{}{}access_token={}",
             url,
@@ -108,11 +109,7 @@ impl RemoteDisk {
     }
 
     pub(super) fn is_online(&self) -> bool {
-        self.queue
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|q| !q.is_closed())
+        self.queue.lock().as_ref().is_some_and(|q| !q.is_closed())
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<u64> {
@@ -165,7 +162,7 @@ impl RemoteDisk {
         count: u32,
         data: Option<&[u8]>,
     ) -> Result<Vec<u8>, DiskError> {
-        let Some(queue) = self.queue.lock().unwrap().clone() else {
+        let Some(queue) = self.queue.lock().clone() else {
             self.ensure_reconnect();
             return Err(DiskError::Disconnected);
         };
@@ -243,7 +240,7 @@ async fn connect(disk: &Arc<RemoteDisk>) -> Result<(), String> {
     ));
     match opened_rx.await {
         Ok(Ok(())) => {
-            *disk.queue.lock().unwrap() = Some(jobs_tx);
+            *disk.queue.lock() = Some(jobs_tx);
             Ok(())
         }
         Ok(Err(e)) => Err(e),
@@ -364,7 +361,7 @@ async fn run_socket(
     drop(pending);
     detach(&ws);
     if let Some(disk) = disk.upgrade() {
-        *disk.queue.lock().unwrap() = None;
+        *disk.queue.lock() = None;
         log(&format!(
             "disk {} ({}): connection lost: {}",
             disk.disk_id, disk.url, why

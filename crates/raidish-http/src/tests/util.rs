@@ -25,7 +25,7 @@ pub struct TestDiskServer {
     /// The server's lease epoch floor (see `api::EpochFloor`). Ready: a
     /// test that wants the startup barrier swaps in one that isn't.
     pub floor: std::sync::Arc<crate::api::EpochFloor>,
-    tasks: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    tasks: std::sync::Arc<parking_lot::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl TestDiskServer {
@@ -73,7 +73,7 @@ impl TestDiskServer {
 
     /// Close the listener and every connection.
     pub fn stop(&self) {
-        for t in self.tasks.lock().unwrap().drain(..) {
+        for t in self.tasks.lock().drain(..) {
             t.abort();
         }
     }
@@ -158,10 +158,10 @@ impl TestDiskServer {
                     }
                     writer.abort();
                 });
-                tasks.lock().unwrap().push(conn.abort_handle());
+                tasks.lock().push(conn.abort_handle());
             }
         });
-        self.tasks.lock().unwrap().push(accept.abort_handle());
+        self.tasks.lock().push(accept.abort_handle());
     }
 }
 

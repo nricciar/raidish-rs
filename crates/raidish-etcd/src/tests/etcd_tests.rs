@@ -1008,3 +1008,108 @@ async fn h11_stale_lease_refuses_reads_noop_writes_and_keepalives() {
         .unwrap_err();
     assert_eq!(err.0.kind(), raidish_core::types::ErrorKind::Unavailable);
 }
+
+/// I-30 / H-11 step 2: a write applied to the tree that then can't be made
+/// durable has an unknown outcome, not a failed one. It's reported
+/// `Unavailable` (retry; it may have happened), never as the pool error's own
+/// kind (here a failed flush, `Internal`), and it stays applied in memory, as
+/// an intent-log replay would have it. On a bare `ServiceTree`: no background
+/// loop commits (and fails) first.
+#[tokio::test]
+async fn i30_write_whose_flush_fails_reports_unknown_outcome_and_stays_applied() {
+    use raidish_core::service_tree::{ServiceError, ServiceTree};
+
+    #[derive(Debug)]
+    struct SvcErr(raidish_core::fs::FileSystemError);
+    impl From<raidish_core::fs::FileSystemError> for SvcErr {
+        fn from(e: raidish_core::fs::FileSystemError) -> Self {
+            SvcErr(e)
+        }
+    }
+    impl ServiceError for SvcErr {
+        fn stopped() -> Self {
+            SvcErr(raidish_core::fs::FileSystemError::Unavailable(
+                "stopped".into(),
+            ))
+        }
+    }
+
+    let pool = TestPool::new().await;
+    let (fs, switch) = pool.format_faulty().await;
+    let fs = Arc::new(fs);
+    fs.create_service(&ds("b"), DatasetFormat::S3, Default::default())
+        .await
+        .unwrap();
+    let tree = ServiceTree::open(fs.clone(), &ds("b"), DatasetFormat::S3)
+        .await
+        .unwrap();
+
+    // Every flush fails: the commit that would make the write durable fails
+    // before it writes an uberblock.
+    switch.fail_flushes(true);
+    let err = tree
+        .write::<(), SvcErr, _>(|t| {
+            Box::pin(async move {
+                t.put(b"k", b"v").await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap_err();
+    assert!(!fs.uberblock_in_doubt());
+    assert_eq!(
+        err.0.kind(),
+        raidish_core::types::ErrorKind::Unavailable,
+        "an applied write that isn't durable must report an unknown outcome: {:?}",
+        err
+    );
+
+    // It stayed applied: once the pool flushes again, it reads back.
+    switch.fail_flushes(false);
+    let v = tree
+        .read::<Option<Vec<u8>>, SvcErr, _>(|t| Box::pin(async move { Ok(t.get(b"k").await?) }))
+        .await
+        .unwrap();
+    assert_eq!(v.as_deref(), Some(&b"v"[..]));
+}
+
+/// H-11 step 2 / I-30: a read flushes what's applied before it takes the
+/// dataset's operations lock, so a read waiting on a slow intent-log flush
+/// (or commit) doesn't hold every writer off for the whole flush.
+#[tokio::test]
+async fn i30_read_waiting_on_a_flush_does_not_hold_the_ops_lock() {
+    use raidish_core::coords::PoolLba;
+    let pool = TestPool::new().await;
+    let (fs, switch) = pool.format_faulty().await;
+    let fs = Arc::new(fs);
+    fs.create_service(&ds("e"), DatasetFormat::Etcd, Default::default())
+        .await
+        .unwrap();
+    let s = EtcdStore::open(fs.clone(), &ds("e"), 7, 1).await.unwrap();
+    s.put(put("a", "1")).await.unwrap();
+
+    // The next commit stalls on its first write, holding the commit lock.
+    switch.stall_writes(Some(PoolLba::new(0)..PoolLba::new(u64::MAX)));
+    let write = {
+        let s = s.clone();
+        tokio::spawn(async move { s.put(put("b", "2")).await })
+    };
+    switch.wait_stalled(1).await;
+    // A read must make "b" durable first: it waits behind that commit.
+    let read = {
+        let s = s.clone();
+        tokio::spawn(async move { s.range(get("b")).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!read.is_finished());
+    let ds_e = fs.open_dataset(&ds("e")).await.unwrap();
+    assert!(
+        ds_e.ops.try_write().is_ok(),
+        "a read waiting on a flush must not hold the operations lock"
+    );
+
+    switch.stall_writes(None);
+    write.await.unwrap().unwrap();
+    let r = read.await.unwrap().unwrap();
+    assert_eq!(value(&r).as_deref(), Some("2"));
+}

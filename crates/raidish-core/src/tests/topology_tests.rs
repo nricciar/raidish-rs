@@ -489,3 +489,98 @@ async fn a_single_disk_pool_is_a_whole_filesystem() {
     assert!(!report.is_clean(), "{}", report);
     assert_eq!(report.repaired(), 0, "{}", report);
 }
+
+/// H-4: silent corruption on as many disks of each group as it tolerates
+/// (every block of file data on them flipped, nothing failing outright) is
+/// healed on read: RaidZ3's three bad shards, an N-way mirror's N-1 bad
+/// copies. And on a mirror a block read from a bad copy has every bad copy
+/// rewritten, not just the one it was read from (or the one it was meant
+/// to be): each block's bad copies are all fixed, or none is (one served
+/// from a good copy isn't healed).
+#[tokio::test]
+async fn silent_corruption_up_to_the_tolerance_heals_on_every_layout() {
+    let mut all = layouts();
+    all.extend([
+        raidz(3, 0..6),
+        mirror(0..4),
+        stripe(vec![mirror(0..3), mirror(3..6)]),
+        stripe(vec![raidz(2, 0..5), mirror(5..8)]),
+    ]);
+    for t in all {
+        let what = t.summary();
+        let groups = groups(&t);
+        let mirrors: Vec<Vec<usize>> = match &t {
+            Topology::Mirror { disks } => vec![disks.clone()],
+            Topology::Stripe { children } => children
+                .iter()
+                .filter_map(|c| match c {
+                    Topology::Mirror { disks } => Some(disks.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let pool = TestPool::with_topology(t).await;
+        drop({
+            let fs = pool.format().await;
+            write_set(&fs, "f", 7).await;
+            fs
+        });
+
+        // File data as it lies on disk: whole blocks of it.
+        let mut chunks = std::collections::HashSet::new();
+        for (i, len) in SIZES.iter().enumerate() {
+            let data = pattern(*len, 7 + i as u8);
+            for c in data.chunks(BLOCK_SIZE) {
+                let mut b = c.to_vec();
+                b.resize(BLOCK_SIZE, 0);
+                if b.iter().any(|&x| x != 0) {
+                    chunks.insert(b);
+                }
+            }
+        }
+        let victims: Vec<usize> = groups
+            .iter()
+            .flat_map(|(disks, ft)| disks[..*ft].to_vec())
+            .collect();
+        let mut flipped = 0;
+        let mut offsets: Vec<(usize, u64)> = Vec::new();
+        for &d in &victims {
+            for b in 0..4000u64 {
+                let off = (b + crate::disks::DISK_LABEL_BLOCKS) * BLOCK_SIZE as u64;
+                if chunks.contains(&pool.read_raw(d, off)) {
+                    pool.corrupt(d, off);
+                    offsets.push((d, off));
+                    flipped += 1;
+                }
+            }
+        }
+        assert!(flipped > 0, "{}", what);
+
+        let fs = pool.load().await;
+        check_set(&fs, "f", 7, &format!("{} with {:?} corrupt", what, victims)).await;
+        drop(fs);
+
+        // A mirror's copies sit at the same offset on each member.
+        for disks in &mirrors {
+            let ft = disks.len() - 1;
+            let (bad, good) = (&disks[..ft], disks[ft]);
+            let mut healed = 0;
+            for &(d, off) in offsets.iter().filter(|(d, _)| *d == bad[0]) {
+                let want = pool.read_raw(good, off);
+                let fixed: Vec<bool> = bad.iter().map(|&b| pool.read_raw(b, off) == want).collect();
+                assert!(
+                    fixed.iter().all(|&f| f) || !fixed.iter().any(|&f| f),
+                    "{}: block at {} of disk {} healed on only some of {:?}: {:?}",
+                    what,
+                    off,
+                    d,
+                    bad,
+                    fixed
+                );
+                healed += fixed[0] as usize;
+            }
+            assert!(healed > 0, "{}: nothing healed on {:?}", what, bad);
+        }
+    }
+}

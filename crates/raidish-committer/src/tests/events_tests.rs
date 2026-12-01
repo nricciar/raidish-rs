@@ -312,7 +312,7 @@ fn sink_reports_repeats_once_and_keeps_what_it_cant_send() {
 async fn sink_retries_until_sent() {
     let sink = EventSink::new("n1");
     sink.info(EventKind::NodeUp, Subject::Pool, "hello");
-    let got = Arc::new(std::sync::Mutex::new(Vec::<NewEvent>::new()));
+    let got = Arc::new(parking_lot::Mutex::new(Vec::<NewEvent>::new()));
     let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (g, t) = (got.clone(), tries.clone());
     let task = tokio::spawn(sink.clone().run(move |batch| {
@@ -321,18 +321,18 @@ async fn sink_retries_until_sent() {
             if t.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 return Err("no committer".to_string());
             }
-            g.lock().unwrap().extend(batch);
+            g.lock().extend(batch);
             Ok(())
         }
     }));
     for _ in 0..100 {
-        if !got.lock().unwrap().is_empty() {
+        if !got.lock().is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     task.abort();
-    let got = got.lock().unwrap();
+    let got = got.lock();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].message, "hello");
     assert_eq!(got[0].node, "n1");

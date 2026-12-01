@@ -156,3 +156,39 @@ async fn missing_disks_degrade_then_fault() {
         .unwrap();
     assert_eq!(fs.pool_report().await.failures_left, 0);
 }
+
+/// H-34: a record is stale on at most the vdev's tolerance of disks (a
+/// write is acknowledged only once the rest took it), so with every disk
+/// online a log replays however many await a resilver; only unavailable
+/// disks eat into the margin.
+#[tokio::test]
+async fn h34_degraded_disks_cost_at_most_the_tolerance() {
+    use crate::coords::PoolDiskIdx;
+    use crate::types::Txg;
+    let pool = TestPool::new().await;
+    drop(pool.format().await);
+    let mark = |fs: &crate::role::CommitterFs<crate::vdev::Pool>, ds: &[usize]| {
+        for &d in ds {
+            fs.mark_degraded(PoolDiskIdx::new(d).unwrap(), Txg::from_raw(1));
+        }
+    };
+
+    // raidz2, all five online: none, two, or all of them stale.
+    let fs = pool.load().await;
+    assert_eq!(margin_for_recent_writes(&fs.pool_report().await), 2);
+    mark(&fs, &[0, 1]);
+    assert_eq!(margin_for_recent_writes(&fs.pool_report().await), 0);
+    mark(&fs, &[2, 3, 4]);
+    assert_eq!(margin_for_recent_writes(&fs.pool_report().await), 0);
+    drop(fs);
+
+    // One disk unavailable: one more stale one is survivable, two aren't.
+    let fs = FileSystem::load(pool.dev_without(&[0]).await)
+        .await
+        .unwrap();
+    assert_eq!(margin_for_recent_writes(&fs.pool_report().await), 1);
+    mark(&fs, &[1]);
+    assert_eq!(margin_for_recent_writes(&fs.pool_report().await), 0);
+    mark(&fs, &[2]);
+    assert_eq!(margin_for_recent_writes(&fs.pool_report().await), -1);
+}

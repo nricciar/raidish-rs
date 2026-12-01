@@ -35,7 +35,7 @@ pub struct DiskSet {
     synced_misses: Vec<AtomicU64>,
     /// The pool's record of which disks lack writes from which TXG on:
     /// `FileSystem::degraded` is this, shared, so vdevs read it live.
-    pub(crate) degraded: Arc<std::sync::Mutex<Vec<Option<crate::types::Txg>>>>,
+    pub(crate) degraded: Arc<parking_lot::Mutex<Vec<Option<crate::types::Txg>>>>,
     /// Per disk: repair writes (`repair_shards`) made, ever.
     repairs: Vec<AtomicU64>,
     /// Per disk: how many of `repairs` a finished flush of that disk has
@@ -148,7 +148,7 @@ impl DiskSet {
             fence: Default::default(),
             misses: (0..disks.len()).map(|_| AtomicU64::new(0)).collect(),
             synced_misses: (0..disks.len()).map(|_| AtomicU64::new(0)).collect(),
-            degraded: Arc::new(std::sync::Mutex::new(vec![None; disks.len()])),
+            degraded: Arc::new(parking_lot::Mutex::new(vec![None; disks.len()])),
             repairs: (0..disks.len()).map(|_| AtomicU64::new(0)).collect(),
             repairs_flushed: (0..disks.len()).map(|_| AtomicU64::new(0)).collect(),
             repairs_lost: Default::default(),
@@ -180,7 +180,6 @@ impl DiskSet {
             || self
                 .degraded
                 .lock()
-                .unwrap()
                 .get(disk.as_usize())
                 .is_some_and(|d| d.is_some())
     }
@@ -428,7 +427,7 @@ impl Caddy {
 pub struct WriteAcks {
     need: u32,
     /// Distinct "members that acked" masks (usually just one: all of them).
-    pending: std::sync::Mutex<std::collections::HashSet<DiskMask>>,
+    pending: parking_lot::Mutex<std::collections::HashSet<DiskMask>>,
     flushing: tokio::sync::Mutex<()>,
 }
 
@@ -443,7 +442,7 @@ impl WriteAcks {
 
     /// Record a write the disks `acked` took.
     pub fn record(&self, acked: DiskMask) {
-        let mut p = self.pending.lock().unwrap();
+        let mut p = self.pending.lock();
         if !p.contains(&acked) {
             p.insert(acked);
         }
@@ -462,7 +461,7 @@ impl WriteAcks {
         // back: nothing says they're durable.
         let mut taken = Restore {
             acks: self,
-            taken: Some(std::mem::take(&mut *self.pending.lock().unwrap())),
+            taken: Some(std::mem::take(&mut *self.pending.lock())),
         };
         let r = flush().await.and_then(|flushed| {
             match taken
@@ -496,7 +495,7 @@ struct Restore<'a> {
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
         if let Some(t) = self.taken.take() {
-            self.acks.pending.lock().unwrap().extend(t);
+            self.acks.pending.lock().extend(t);
         }
     }
 }

@@ -713,7 +713,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1298,7 +1298,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.1",
  "tokio",
  "tower-service",
  "tracing",
@@ -1728,6 +1728,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "parking_lot"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
+dependencies = [
+ "lock_api",
+ "parking_lot_core",
+]
+
+[[package]]
 name = "parking_lot_core"
 version = "0.9.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2064,7 +2074,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.1",
  "thiserror 2.0.17",
  "tokio",
  "tracing",
@@ -2102,9 +2112,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.1",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2168,6 +2178,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "parking_lot",
  "raidish-auth",
  "raidish-block",
  "raidish-cluster",
@@ -2197,6 +2208,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "parking_lot",
  "raidish-types",
  "rcgen",
  "reqwest",
@@ -2225,6 +2237,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "futures",
+ "parking_lot",
  "raidish-auth",
  "raidish-core",
  "raidish-types",
@@ -2243,6 +2256,7 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
+ "parking_lot",
  "raidish-auth",
  "raidish-cluster",
  "raidish-types",
@@ -2268,6 +2282,7 @@ dependencies = [
  "futures",
  "hex",
  "openraft",
+ "parking_lot",
  "raidish-auth",
  "raidish-types",
  "reqwest",
@@ -2286,6 +2301,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.8",
  "futures",
+ "parking_lot",
  "raidish-auth",
  "raidish-cluster",
  "raidish-core",
@@ -2314,6 +2330,7 @@ dependencies = [
  "gloo-timers",
  "js-sys",
  "libc",
+ "parking_lot",
  "raidish-types",
  "reed-solomon-simd",
  "rustls",
@@ -2357,6 +2374,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "futures",
+ "parking_lot",
  "prost",
  "protoc-bin-vendored",
  "raidish-core",
@@ -2379,6 +2397,7 @@ dependencies = [
  "futures",
  "futures-util",
  "openraft",
+ "parking_lot",
  "raidish-agent",
  "raidish-auth",
  "raidish-block",
@@ -2408,6 +2427,7 @@ dependencies = [
  "async-trait",
  "axum 0.8.8",
  "bincode",
+ "parking_lot",
  "raidish-auth",
  "raidish-cluster",
  "raidish-committer",
@@ -2437,6 +2457,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
+ "parking_lot",
  "percent-encoding",
  "raidish-auth",
  "raidish-cluster",
@@ -2474,6 +2495,7 @@ dependencies = [
 name = "raidish-vm"
 version = "0.1.0"
 dependencies = [
+ "parking_lot",
  "quick-xml",
  "raidish-core",
  "raidish-types",
@@ -2811,7 +2833,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3145,7 +3167,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

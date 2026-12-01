@@ -86,16 +86,16 @@ impl Authority for Cluster {
 /// A cluster state machine in memory (tests).
 #[cfg(any(test, feature = "testutil"))]
 #[derive(Default)]
-pub struct LocalAuthority(pub std::sync::Mutex<ClusterState>);
+pub struct LocalAuthority(pub parking_lot::Mutex<ClusterState>);
 
 #[cfg(any(test, feature = "testutil"))]
 #[async_trait]
 impl Authority for LocalAuthority {
     async fn propose(&self, op: LeaseOp) -> Result<Response, String> {
-        Ok(self.0.lock().unwrap().apply(&op.stamp(now_ms())))
+        Ok(self.0.lock().apply(&op.stamp(now_ms())))
     }
     fn state(&self) -> ClusterState {
-        self.0.lock().unwrap().clone()
+        self.0.lock().clone()
     }
 }
 
@@ -296,12 +296,12 @@ pub struct Committer<D: PoolDevice> {
     node: String,
     /// Metaslab → its lend. The committer's own record is authoritative:
     /// this node's view of the cluster may not show a lend it just made yet.
-    lends: std::sync::Mutex<std::collections::HashMap<MetaslabIdx, Lend>>,
+    lends: parking_lot::Mutex<std::collections::HashMap<MetaslabIdx, Lend>>,
     /// Per metaslab, the epoch of the newest grant (lend or return) the
     /// cluster answered this committer with: what its next `Lend` or
     /// `Return` of it names (see `LeaseOp::Lend`). This node's applied
     /// state may lag its own ops; epochs only grow, so the newer one wins.
-    grants: std::sync::Mutex<std::collections::HashMap<MetaslabIdx, Epoch>>,
+    grants: parking_lot::Mutex<std::collections::HashMap<MetaslabIdx, Epoch>>,
     /// Per metaslab (by index), held across each of its transitions (lend,
     /// settle, give back, reclaim): each reads `lends`, asks the cluster,
     /// then writes `grants`, `lends` and the pool's `lent`, and two at once
@@ -319,7 +319,7 @@ pub struct Committer<D: PoolDevice> {
     seen: tokio::sync::Mutex<Option<Option<Observed>>>,
     /// Which pool disks were online at the last `observe` (in memory: a
     /// new committer reports the ones offline once).
-    disks_online: std::sync::Mutex<Option<Vec<bool>>>,
+    disks_online: parking_lot::Mutex<Option<Vec<bool>>>,
 }
 
 /// A dataset's `ds/<name>` lease, taken by the committer for an admin
@@ -458,8 +458,8 @@ impl<D: PoolDevice> Committer<D> {
             auth,
             pool: Holding::new(owner, epoch),
             node,
-            lends: std::sync::Mutex::new(lends),
-            grants: std::sync::Mutex::new(grants),
+            lends: parking_lot::Mutex::new(lends),
+            grants: parking_lot::Mutex::new(grants),
             slots,
             admin_holds: Default::default(),
             events: Default::default(),
@@ -582,7 +582,7 @@ impl<D: PoolDevice> Committer<D> {
             .map(|d| pool.disks().is_online(d))
             .collect();
         let nodes = self.auth.disk_nodes();
-        let mut last = self.disks_online.lock().unwrap();
+        let mut last = self.disks_online.lock();
         let mut out = Vec::new();
         for (idx, &online) in pool.disks().indexes().zip(&now) {
             let d = idx.as_usize();
@@ -653,8 +653,8 @@ impl<D: PoolDevice> Committer<D> {
         };
         match self.auth.propose(op).await {
             Ok(Response::Fenced { epoch }) => {
-                self.grants.lock().unwrap().insert(idx, epoch);
-                self.lends.lock().unwrap().insert(
+                self.grants.lock().insert(idx, epoch);
+                self.lends.lock().insert(
                     idx,
                     Lend::Active {
                         writer: writer.clone(),
@@ -676,7 +676,7 @@ impl<D: PoolDevice> Committer<D> {
                 // It may have gone through: the metaslab stays out of use
                 // here (it may be the writer's on the disk servers), and
                 // `reclaim` finds out and takes it back (audit R4d).
-                self.lends.lock().unwrap().insert(
+                self.lends.lock().insert(
                     idx,
                     Lend::InDoubt {
                         writer: writer.clone(),
@@ -703,7 +703,7 @@ impl<D: PoolDevice> Committer<D> {
     ) -> Result<Option<Epoch>, CommitError> {
         let settled = self.settle_lend_once(slot, idx, writer, after).await?;
         {
-            let mut lends = self.lends.lock().unwrap();
+            let mut lends = self.lends.lock();
             let ours = |l: &Lend| matches!(l, Lend::InDoubt { writer: w, after: a } if w == writer && *a == after);
             if lends.get(&idx).is_some_and(ours) {
                 match settled {
@@ -745,7 +745,7 @@ impl<D: PoolDevice> Committer<D> {
         };
         match self.auth.propose(op).await {
             Ok(Response::Fenced { epoch }) => {
-                self.grants.lock().unwrap().insert(idx, epoch);
+                self.grants.lock().insert(idx, epoch);
                 Ok(Some(epoch))
             }
             Ok(Response::Refused(m)) => {
@@ -786,7 +786,7 @@ impl<D: PoolDevice> Committer<D> {
         idx: MetaslabIdx,
         reclaim: bool,
     ) -> Result<(), CommitError> {
-        let Some(l) = self.lends.lock().unwrap().get(&idx).cloned() else {
+        let Some(l) = self.lends.lock().get(&idx).cloned() else {
             return Ok(());
         };
         let (writer, lend, reclaim) = match l {
@@ -805,7 +805,7 @@ impl<D: PoolDevice> Committer<D> {
                 }
             }
         };
-        self.lends.lock().unwrap().insert(
+        self.lends.lock().insert(
             idx,
             Lend::Returning {
                 writer: writer.clone(),
@@ -821,8 +821,8 @@ impl<D: PoolDevice> Committer<D> {
         };
         match self.auth.propose(op).await {
             Ok(Response::Fenced { epoch }) => {
-                self.grants.lock().unwrap().insert(idx, epoch);
-                self.lends.lock().unwrap().remove(&idx);
+                self.grants.lock().insert(idx, epoch);
+                self.lends.lock().remove(&idx);
                 self.fs.unlend(idx, epoch).await;
                 Ok(())
             }
@@ -830,7 +830,7 @@ impl<D: PoolDevice> Committer<D> {
                 // The cluster says its writer is live (this view lagged, or
                 // this clock runs ahead): still lent, and the writer's.
                 if reclaim {
-                    self.lends.lock().unwrap().insert(
+                    self.lends.lock().insert(
                         idx,
                         Lend::Active {
                             writer,
@@ -854,13 +854,7 @@ impl<D: PoolDevice> Committer<D> {
             .metaslabs
             .get(&idx)
             .map_or(Epoch::NONE, |g| g.epoch());
-        let ours = self
-            .grants
-            .lock()
-            .unwrap()
-            .get(&idx)
-            .copied()
-            .unwrap_or(Epoch::NONE);
+        let ours = self.grants.lock().get(&idx).copied().unwrap_or(Epoch::NONE);
         seen.max(ours)
     }
 
@@ -869,7 +863,7 @@ impl<D: PoolDevice> Committer<D> {
         // A lend in doubt was never told to the writer, and one being
         // returned is going: neither is its.
         matches!(
-            self.lends.lock().unwrap().get(&idx),
+            self.lends.lock().get(&idx),
             Some(Lend::Active { writer: w, .. }) if w == writer
         )
     }
@@ -881,7 +875,7 @@ impl<D: PoolDevice> Committer<D> {
         let Some(slot) = self.slot(idx).await else {
             return Ok(());
         };
-        let lent = self.lends.lock().unwrap().get(&idx).cloned();
+        let lent = self.lends.lock().get(&idx).cloned();
         match lent.as_ref().map(Lend::writer) {
             Some(w) if w == writer => self.take_back(&slot, idx, false).await,
             // Already back (a resend): fine.
@@ -918,18 +912,18 @@ impl<D: PoolDevice> Committer<D> {
         let leases_ok = || check_live(&self.auth.state(), &c.writer);
         leases_ok()?;
         // The `obj/<id>` leases, as of under the tx (a state taken then).
-        let state = std::sync::Mutex::new(None::<ClusterState>);
+        let state = parking_lot::Mutex::new(None::<ClusterState>);
         self.fs
             .apply_fs_commit(
                 c,
                 |_: &crate::tx::Tx| {
                     let s = self.auth.state();
                     check_live(&s, &c.writer)?;
-                    *state.lock().unwrap() = Some(s);
+                    *state.lock() = Some(s);
                     Ok(())
                 },
                 |idx| self.lent_to(idx, &c.writer),
-                |id| match state.lock().unwrap().as_ref() {
+                |id| match state.lock().as_ref() {
                     Some(s) => object_lease_ok(s, c, id),
                     None => object_lease_ok(&self.auth.state(), c, id),
                 },
@@ -948,7 +942,7 @@ impl<D: PoolDevice> Committer<D> {
             .open_dataset(volume)
             .await
             .map_err(|e| CommitError::failed(format!("volume '{}'", volume), &e))?;
-        let log = vol.log.lock().unwrap().clone();
+        let log = vol.log.lock().clone();
         match log {
             // A log of an older grant of the lease: its holder is gone, so
             // replay it. Only that log (`replay_dataset_log` replays only
@@ -1068,7 +1062,7 @@ impl<D: PoolDevice> Committer<D> {
     pub async fn reclaim(&self) {
         self.replay_orphaned_logs().await;
         // In order: the same each time (and for tests to interleave with).
-        let mut lent: Vec<MetaslabIdx> = self.lends.lock().unwrap().keys().copied().collect();
+        let mut lent: Vec<MetaslabIdx> = self.lends.lock().keys().copied().collect();
         lent.sort();
         for idx in lent {
             // Looked at again under the slot: it may have been given back
@@ -1076,7 +1070,7 @@ impl<D: PoolDevice> Committer<D> {
             let Some(slot) = self.slot(idx).await else {
                 continue;
             };
-            let Some(l) = self.lends.lock().unwrap().get(&idx).cloned() else {
+            let Some(l) = self.lends.lock().get(&idx).cloned() else {
                 continue;
             };
             // A lend in doubt goes back at once (its writer wasn't told), and

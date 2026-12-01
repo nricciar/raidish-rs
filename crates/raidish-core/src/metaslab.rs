@@ -665,7 +665,10 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         };
 
         let mut ms = self.metaslabs[ms_idx.index()].write().await;
-        if start + len > ms.start_block + ms.block_count {
+        if start
+            .checked_add(len)
+            .is_none_or(|end| end > ms.start_block + ms.block_count)
+        {
             eprintln!(
                 "WARNING: free {{{}:{}}} crosses metaslab {} boundary",
                 start, len, ms_idx
@@ -1001,7 +1004,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         // one serving every block of both slots (audit D2).
         for (b, v) in versions.iter_mut().enumerate() {
             if let Ok(c) = self.dev.reconstruct_candidates(lba + b as u64).await {
-                for rebuilt in c.rebuilt.into_iter().flatten() {
+                for rebuilt in c.blocks() {
                     if let Ok((txg, len)) = crate::fs::parse_label(&rebuilt[..])
                         && !v.iter().any(|(t, _, _)| *t == txg)
                     {

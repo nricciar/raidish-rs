@@ -1,5 +1,6 @@
 use super::*;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 /// Fails `errors` times (as out of file descriptors would), then hands out
 /// connections numbered from 0, forever.
@@ -33,14 +34,14 @@ async fn failed_accepts_back_off_and_dont_stop_the_loop() {
         "test",
         move |c, _| {
             let s = s.clone();
-            async move { s.lock().unwrap().push((c, tokio::time::Instant::now())) }
+            async move { s.lock().push((c, tokio::time::Instant::now())) }
         },
     ));
-    while served.lock().unwrap().len() < 3 {
+    while served.lock().len() < 3 {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     task.abort();
-    let served = served.lock().unwrap();
+    let served = served.lock();
     assert_eq!(
         served.iter().map(|(c, _)| *c).collect::<Vec<_>>()[..3],
         [0, 1, 2]
@@ -83,7 +84,7 @@ fn log_throttle_holds_repeats_back_and_counts_them() {
 async fn try_each_asks_in_turn_until_one_answers() {
     let asked = Mutex::new(Vec::new());
     let ask = |ep: &'static str| {
-        asked.lock().unwrap().push(ep);
+        asked.lock().push(ep);
         async move {
             match ep {
                 "down" => Answer::Unreachable("refused".to_string()),
@@ -93,7 +94,7 @@ async fn try_each_asks_in_turn_until_one_answers() {
         }
     };
     assert_eq!(try_each(["down", "ok", "no"], ask).await.unwrap(), 2);
-    assert_eq!(*asked.lock().unwrap(), ["down", "ok"]);
+    assert_eq!(*asked.lock(), ["down", "ok"]);
 
     assert!(matches!(
         try_each(["down", "no", "ok"], ask).await,

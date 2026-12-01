@@ -8,6 +8,7 @@ description = "The RAIDish cluster: the nodes' Raft group (openraft) and the lea
 testutil = ["raidish-types/testutil", "raidish-auth/testutil"]
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-auth = { workspace = true }
 openraft = { workspace = true, features = ["serde"] }

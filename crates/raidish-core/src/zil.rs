@@ -196,14 +196,13 @@ impl Planned {
             .obj
             .dirty
             .lock()
-            .unwrap()
             .restore_unlogged(self.idxs, self.ops);
     }
 
     /// `restore`, and log nothing more into this region: its slot may be
     /// unwritten, and a record after a gap is never replayed.
     fn put_back(self, io: &LogIoGuard<'_>) {
-        *self.vol.cursor.lock().unwrap() = None;
+        *self.vol.cursor.lock() = None;
         self.restore(io);
     }
 }
@@ -243,8 +242,8 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
     /// for them. `Ok(None)`: nothing to log; `Err`: no room or no log (the
     /// records stay unlogged; commit instead).
     fn plan_append(&self, vol: &Arc<Dataset>) -> Result<Option<Planned>, ()> {
-        let mut cursor = vol.cursor.lock().unwrap();
-        let mut d = vol.obj.dirty.lock().unwrap();
+        let mut cursor = vol.cursor.lock();
+        let mut d = vol.obj.dirty.lock();
         if d.unlogged.is_empty() && d.ops.is_empty() {
             return Ok(None);
         }
@@ -307,7 +306,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
     /// metaslabs its regions are in from being given back meanwhile.
     pub(crate) fn set_dataset_log(&self, w: &WriterState, vol: &Dataset, log: Option<DatasetLog>) {
         let ms = |r: &LogRegion| self.layout.metaslab_for_block(r.start);
-        let mut cur = vol.log.lock().unwrap();
+        let mut cur = vol.log.lock();
         for r in cur.iter().flat_map(|l| &l.regions) {
             if let Some(i) = ms(r) {
                 w.unpin(i);
@@ -323,7 +322,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
 
     /// Append to `region` from now on (None: nowhere; flushes commit).
     pub(crate) fn set_cursor(&self, vol: &Dataset, region: Option<LogRegion>) {
-        *vol.cursor.lock().unwrap() = region.map(|region| LogCursor {
+        *vol.cursor.lock() = region.map(|region| LogCursor {
             region,
             used: 0,
             seq: 0,
@@ -371,7 +370,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 Err(FileSystemError::FileNotFound) => continue,
                 Err(e) => return Err(e),
             };
-            if let Some(log) = vol.log.lock().unwrap().clone() {
+            if let Some(log) = vol.log.lock().clone() {
                 out.push((name, log));
             }
         }
@@ -460,9 +459,10 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         log: &DatasetLog,
     ) -> Result<usize, FileSystemError> {
         // A record that can't be read looks just like the end of the log: on
-        // a pool with more disks missing or stale (awaiting a resilver) than
-        // parity can rebuild, replaying now would drop acknowledged writes.
-        // Keep the log until it can be read.
+        // a pool where a record may be on too few disks that can serve it
+        // (unavailable ones, plus up to the tolerance of stale ones: see
+        // `margin_for_recent_writes`), replaying now would drop
+        // acknowledged writes. Keep the log until it can be read.
         if crate::inspect::margin_for_recent_writes(&self.pool_report().await) < 0 {
             return Err(FileSystemError::Unavailable(format!(
                 "too many disks missing or awaiting a resilver; keeping volume '{}''s \
@@ -470,10 +470,24 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                 name
             )));
         }
+        // Lock order: a dataset's operations before the commit lock, as
+        // everywhere else that holds both (`recv_frames` commits under its
+        // operations lock): taken the other way round, a receive into this
+        // dataset could deadlock against its replay (H-11 / I-30).
+        let vol = self.open_dataset(name).await?;
+        // Keyed operations go through the tree, one at a time.
+        let _ops = vol.ops.write().await;
         let mut tx = self.begin_tx().await;
         let tx = &mut tx;
-        let vol = self.open_dataset(name).await?;
-        if vol.log.lock().unwrap().as_ref() != Some(log) {
+        // Reopened meanwhile (closed and loaded again): this one's operations
+        // lock guards nothing. Rare; the caller retries the replay.
+        if !Arc::ptr_eq(&vol, &self.open_dataset(name).await?) {
+            return Err(FileSystemError::Unavailable(format!(
+                "volume '{}' was reopened during its replay; retry",
+                name
+            )));
+        }
+        if vol.log.lock().as_ref() != Some(log) {
             return Ok(0);
         }
         let mut entries = Vec::new();
@@ -483,8 +497,6 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         }
         let n = entries.len();
         let bs = vol.obj.blksz;
-        // Keyed operations go through the tree, one at a time.
-        let _ops = vol.ops.write().await;
         // Stage dirty records behind a drop guard: a mid-replay error (or a
         // dropped future) must not leave partial entries in `vol.obj.dirty`
         // for the next unrelated commit to persist (H-2 / I-7).
@@ -495,13 +507,13 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         impl Drop for RestoreRecords<'_> {
             fn drop(&mut self) {
                 if let Some(prior) = self.prior.take() {
-                    self.obj.dirty.lock().unwrap().records = prior;
+                    self.obj.dirty.lock().records = prior;
                 }
             }
         }
         let mut restore = RestoreRecords {
             obj: &vol.obj,
-            prior: Some(vol.obj.dirty.lock().unwrap().records.clone()),
+            prior: Some(vol.obj.dirty.lock().records.clone()),
         };
         for e in entries {
             let (i, at, bytes) = match e {
@@ -521,16 +533,11 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                             bs
                         )));
                     }
-                    vol.obj
-                        .dirty
-                        .lock()
-                        .unwrap()
-                        .records
-                        .insert(i, Dirty::Data(b));
+                    vol.obj.dirty.lock().records.insert(i, Dirty::Data(b));
                     continue;
                 }
                 Entry::Hole(i) => {
-                    vol.obj.dirty.lock().unwrap().records.insert(i, Dirty::Hole);
+                    vol.obj.dirty.lock().records.insert(i, Dirty::Hole);
                     continue;
                 }
                 Entry::Patch(i, at, bytes) => (i, at as usize, bytes),
@@ -544,7 +551,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
             // Over what the record holds so far: an earlier entry, else
             // the committed record, else zeros.
             let applied = {
-                let mut d = vol.obj.dirty.lock().unwrap();
+                let mut d = vol.obj.dirty.lock();
                 match d.records.get_mut(&i) {
                     Some(Dirty::Data(buf)) => {
                         buf[at..at + bytes.len()].copy_from_slice(&bytes);
@@ -565,23 +572,18 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                     None => vec![0u8; bs],
                 };
                 buf[at..at + bytes.len()].copy_from_slice(&bytes);
-                vol.obj
-                    .dirty
-                    .lock()
-                    .unwrap()
-                    .records
-                    .insert(i, Dirty::Data(buf));
+                vol.obj.dirty.lock().records.insert(i, Dirty::Data(buf));
             }
         }
         restore.prior = None;
-        *vol.log.lock().unwrap() = None;
+        *vol.log.lock() = None;
         if !vol.is_dirty() {
             // Nothing to commit for the tree: rewrite the dnode without the log.
             if let Err(e) = self
                 .update_dataset_dnode(tx, &vol, vol.obj.root_ptr())
                 .await
             {
-                *vol.log.lock().unwrap() = Some(log.clone());
+                *vol.log.lock() = Some(log.clone());
                 return Err(e);
             }
         }
@@ -595,7 +597,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         if vol.is_dirty() || after == before {
             // Not durable: keep the log (the next sync of the volume writes
             // its dnode with it again) and replay later.
-            *vol.log.lock().unwrap() = Some(log.clone());
+            *vol.log.lock() = Some(log.clone());
             if !vol.is_dirty() {
                 // No sync will: the open TXG's dnode (rewritten above,
                 // without the log) gets it back now.
@@ -638,13 +640,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         // One flush appends at a time: a record must never follow a gap.
         let io = self.lock_log_io().await;
         span.mark("lock");
-        let vols: Vec<Arc<Dataset>> = self
-            .open_datasets
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let vols: Vec<Arc<Dataset>> = self.open_datasets.lock().values().cloned().collect();
         // From here until each append is accounted for, a caller that gives
         // up (a dropped future: a gRPC client's deadline) mustn't leave
         // records taken but neither logged nor unlogged, nor a reserved
@@ -656,7 +652,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
                 Ok(Some(p)) => planned.0.push(p),
                 Ok(None) => {}
                 Err(()) => {
-                    let why = match vol.cursor.lock().unwrap().as_ref() {
+                    let why = match vol.cursor.lock().as_ref() {
                         None => "no_log",
                         Some(_) => "log_full",
                     };
@@ -740,7 +736,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             // The commit reported the misses, unless nothing was left for it
             // to commit (a commit in progress took the records).
             let vol = only
-                .and_then(|n| self.open_datasets.lock().unwrap().get(n).cloned())
+                .and_then(|n| self.open_datasets.lock().get(n).cloned())
                 .unwrap_or(vol);
             let r = match r {
                 Ok(()) => self.writer_report_misses(&vol).await,
@@ -753,7 +749,6 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             p.vol
                 .cursor
                 .lock()
-                .unwrap()
                 .as_ref()
                 .is_some_and(|c| c.used * 100 >= c.region.len * FOLD_AT_PERCENT)
         }) {

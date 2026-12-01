@@ -21,6 +21,7 @@ raidish-ca = { path = "crates/raidish-ca" }
 raidish-http = { path = "crates/raidish-http" }
 reed-solomon-simd = "3.1.0"
 tokio = "1"
+parking_lot = "0.12"
 futures-util = "0.3"
 futures = "0.3"
 serde = { version = "1.0.216", features = ["derive"] }
@@ -116,3 +117,10 @@ clap = { workspace = true, features = ["derive", "color", "env"] }
 libc = { workspace = true }
 zeroize = { workspace = true }
 
+# H-28: an arithmetic overflow is a bug wherever it happens; in a release
+# build it panics (and the panic unwinds, so tasks and locks recover; see
+# `parking_lot`) instead of wrapping silently into a wrong block address or
+# length.
+[profile.release]
+overflow-checks = true
+panic = "unwind"

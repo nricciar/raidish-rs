@@ -42,7 +42,7 @@ Cluster membership needs no separate configuration:
 
 ### Persistent State (`data_dir`)
 
-Raft state (`version`, `vote.json`, `committed.json`, `log.json`, `state.json`, `snapshot.json`) is stored outside the pool (default `~/.raidish/<name>`, configurable via `cluster.data_dir`) so the control plane stays available even when the pool is degraded or unformatted.
+Raft state (`version`, `vote.json`, `vote_floor.json`, `log.wal`, `state.json`, `snapshot.json`) is stored outside the pool (default `~/.raidish/<name>`, configurable via `cluster.data_dir`) so the control plane stays available even when the pool is degraded or unformatted. `log.wal` is an append-only, checksummed record log holding the Raft log and the committed mark; it is rewritten whole only when the log is purged after a snapshot, and a torn last record is dropped on open. All of it is written on blocking threads, not the async runtime. A pre-WAL `log.json` / `committed.json` is imported on first open.
 
 If a node starts with an empty `data_dir` while peers already have committed state, it writes a `catching-up` marker, refuses votes, and waits until it has replicated up to the leader's read index before voting again.
 

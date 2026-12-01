@@ -185,14 +185,14 @@ async fn a_sync_without_folding_keeps_the_dnodes_log() {
         writer: LeaseRef::new(res("writer/1"), ep(1)),
         ds: Holding::new("o", ep(1)),
     };
-    *vol.log.lock().unwrap() = Some(log.clone());
+    *vol.log.lock() = Some(log.clone());
     let mut tx = fs.begin_tx().await;
     fs.update_dataset_dnode(&mut tx, &vol, vol.obj.root_ptr())
         .await
         .unwrap();
 
     // As a replay leaves it: the log cleared in memory, records dirty.
-    *vol.log.lock().unwrap() = None;
+    *vol.log.lock() = None;
     let holes: std::collections::BTreeMap<u64, crate::object::Dirty> =
         [(0, crate::object::Dirty::Hole)].into_iter().collect();
     fs.sync_dataset(&mut tx, &vol, &holes, false).await.unwrap();

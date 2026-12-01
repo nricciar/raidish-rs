@@ -6,7 +6,6 @@ use crate::vdev::Vdev;
 fn first(n: usize) -> Vec<PoolDiskIdx> {
     PoolDiskIdx::all(n).collect()
 }
-use crate::test_util::DISKS;
 use std::path::PathBuf;
 use tempfile::NamedTempFile;
 use tokio::fs::File;
@@ -339,11 +338,20 @@ async fn full_stripe_writes_have_valid_parity() {
             .await
             .unwrap();
         let at = i as usize * BLOCK_SIZE;
-        let rebuilt: Vec<_> = c.rebuilt.iter().flatten().collect();
-        // Without each other disk, plus without just its own.
-        assert_eq!(rebuilt.len(), DISKS, "block {}", 60 + i);
-        for r in rebuilt {
-            assert_eq!(&r[..], &data[at..at + BLOCK_SIZE], "block {}", 60 + i);
+        // Some rebuild leaves out each other disk (with its own: double
+        // parity covers any two), and none is made from its own.
+        let own = c.members[(60 + i) as usize % 3];
+        for &d in c.members.iter().filter(|&&d| d != own) {
+            assert!(
+                c.without(&[own, d]).is_some(),
+                "block {}: none without {:?}",
+                60 + i,
+                d
+            );
+        }
+        for r in &c.rebuilt {
+            assert!(!r.sources.contains(&own), "block {}", 60 + i);
+            assert_eq!(&r.block[..], &data[at..at + BLOCK_SIZE], "block {}", 60 + i);
         }
     }
 }
@@ -685,7 +693,7 @@ async fn read_modify_write_doesnt_read_a_member_that_missed_writes() {
     );
     // And the stripe's parity agrees (block 1 rebuilt without disk 1).
     let c = raidz.reconstruct_candidates(VdevLba::new(1)).await.unwrap();
-    for r in c.rebuilt.iter().flatten() {
+    for r in c.blocks() {
         assert_eq!(&r[..], &new[BLOCK_SIZE..]);
     }
 }

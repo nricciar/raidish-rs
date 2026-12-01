@@ -625,16 +625,53 @@ fn margin(t: &Topology, disks: &[DiskReport]) -> isize {
     margin_by(t, &|d| disks.get(d).is_some_and(|r| r.unavailable()))
 }
 
-/// Like the pool health's margin, but a disk waiting for a resilver counts
-/// as bad too (it may hold stale data for anything written while it was
-/// away): how many more disk failures a read of recent writes survives.
+/// Like the pool health's margin, but for reading recent writes (an
+/// intent log being replayed), where a disk waiting for a resilver may hold
+/// stale data for anything written while it was away: how many more disk
+/// failures such a read survives.
+///
+/// A write is acknowledged only once all but at most a vdev's tolerance of
+/// its disks took it (a RaidZ stripe needs its data shards, a mirror one
+/// copy), so a record is stale on at most `tolerance` disks, whichever
+/// they are. With every disk online, the checksum-guided rebuild reads it
+/// however many disks await a resilver; only disks that are unavailable
+/// eat into what's left. So per vdev: `tolerance - unavailable -
+/// min(online and degraded, tolerance)`. Counting every degraded disk as
+/// bad (as this once did) wedged a pool whose resilver needed a replay
+/// first: two raidz1 disks awaiting a resilver, both online, and a log in
+/// space only its gone writer could repair (H-34).
 pub(crate) fn margin_for_recent_writes(report: &PoolReport) -> isize {
-    margin_by(&report.topology, &|d| {
+    let unavailable = |d: usize| report.disks.get(d).is_some_and(|r| r.unavailable());
+    let degraded = |d: usize| {
         report
             .disks
             .get(d)
-            .is_some_and(|r| r.unavailable() || r.degraded_since.is_some())
-    })
+            .is_some_and(|r| !r.unavailable() && r.degraded_since.is_some())
+    };
+    margin_stale(&report.topology, &unavailable, &degraded)
+}
+
+fn margin_stale(
+    t: &Topology,
+    unavailable: &dyn Fn(usize) -> bool,
+    degraded: &dyn Fn(usize) -> bool,
+) -> isize {
+    let of = |tolerance: usize, ds: &[usize]| {
+        let tolerance = tolerance as isize;
+        let gone = ds.iter().filter(|&&d| unavailable(d)).count() as isize;
+        let stale = ds.iter().filter(|&&d| degraded(d)).count() as isize;
+        tolerance - gone - stale.min(tolerance)
+    };
+    match t {
+        Topology::Disk(d) => of(0, std::slice::from_ref(d)),
+        Topology::RaidZ { parity, disks: ds } => of(*parity, ds),
+        Topology::Mirror { disks: ds } => of(ds.len().saturating_sub(1), ds),
+        Topology::Stripe { children } => children
+            .iter()
+            .map(|c| margin_stale(c, unavailable, degraded))
+            .min()
+            .unwrap_or(0),
+    }
 }
 
 fn margin_by(t: &Topology, bad_disk: &dyn Fn(usize) -> bool) -> isize {

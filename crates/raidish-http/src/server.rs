@@ -275,7 +275,7 @@ pub async fn listen(
             let peers = std::sync::Arc::new(peers);
             let backend = std::sync::Arc::new(
                 crate::nfs::backend::Backend::new(
-                    std::sync::Arc::new(move || slot.read().unwrap().clone()),
+                    std::sync::Arc::new(move || slot.read().clone()),
                     Some(std::sync::Arc::new(leases)),
                     name.clone(),
                 )

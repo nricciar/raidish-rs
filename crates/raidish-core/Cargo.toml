@@ -10,6 +10,7 @@ description = "The RAIDish storage core: disks, vdevs, the object store, the fil
 testutil = ["dep:tempfile", "raidish-types/testutil"]
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 reed-solomon-simd = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync"] }

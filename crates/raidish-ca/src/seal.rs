@@ -120,7 +120,7 @@ impl CaService {
         };
         let me = self.cluster().members.me;
         let fresh: Vec<String> = {
-            let mut seen = self.node_key_seen.lock().unwrap();
+            let mut seen = self.node_key_seen.lock();
             let fresh: Vec<String> = my_slots(&pki, me)
                 .into_iter()
                 .filter(|id| !seen.contains(id))

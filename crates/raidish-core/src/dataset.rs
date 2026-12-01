@@ -42,9 +42,10 @@ use crate::object::{Dirty, ObjTree, Sizing};
 use crate::role::{Committer, MutView, Mutable, Role, View};
 use crate::types::DatasetName;
 use crate::types::Txg;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The posix dataset every pool is formatted with.
 pub const DEFAULT_FS: &str = "fs";
@@ -225,22 +226,16 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             // drops the attachment). So it's looked up, never loaded, under
             // the attachment's lock: loaded, a client that saw the
             // attachment just before it went could open the volume again.
-            let attached = w.datasets.lock().unwrap();
+            let attached = w.datasets.lock();
             if !attached.contains_key(name) {
                 return Err(FileSystemError::InvalidArgument(format!(
                     "volume '{}' isn't attached",
                     name
                 )));
             }
-            return self
-                .open_datasets
-                .lock()
-                .unwrap()
-                .get(name)
-                .cloned()
-                .ok_or_else(|| {
-                    FileSystemError::InvalidArgument(format!("volume '{}' isn't open", name))
-                });
+            return self.open_datasets.lock().get(name).cloned().ok_or_else(|| {
+                FileSystemError::InvalidArgument(format!("volume '{}' isn't open", name))
+            });
         }
         self.load_dataset(name).await
     }
@@ -250,7 +245,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         &self,
         name: &DatasetName,
     ) -> Result<Arc<Dataset>, FileSystemError> {
-        if let Some(v) = self.open_datasets.lock().unwrap().get(name) {
+        if let Some(v) = self.open_datasets.lock().get(name) {
             return Ok(v.clone());
         }
         let e = self.dataset_entry(name).await?;
@@ -295,7 +290,6 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         Ok(self
             .open_datasets
             .lock()
-            .unwrap()
             .entry(name.clone())
             .or_insert(ds)
             .clone())
@@ -337,18 +331,13 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
     pub(crate) fn datasets_dirty_bytes(&self) -> usize {
         self.open_datasets
             .lock()
-            .unwrap()
             .values()
             .map(|v| v.dirty_bytes())
             .sum()
     }
 
     pub fn has_dirty_datasets(&self) -> bool {
-        self.open_datasets
-            .lock()
-            .unwrap()
-            .values()
-            .any(|v| v.is_dirty())
+        self.open_datasets.lock().values().any(|v| v.is_dirty())
     }
 
     /// Blocks a sync of `records` may allocate, worst case.
@@ -359,7 +348,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
 
     /// Forget an open dataset (on delete); its unsynced writes are discarded.
     pub(crate) fn close_dataset(&self, name: &DatasetName) {
-        self.open_datasets.lock().unwrap().remove(name);
+        self.open_datasets.lock().remove(name);
     }
 
     /// Find the default posix dataset's root in `index`.
@@ -539,10 +528,10 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         let mut tx = self.begin_tx().await;
         let tx = &mut tx;
         let vol = self.open_dataset(name).await?;
-        let before = std::mem::replace(&mut *vol.props.lock().unwrap(), props);
+        let before = std::mem::replace(&mut *vol.props.lock(), props);
         {
             let vol = vol.clone();
-            tx.on_rollback(move || *vol.props.lock().unwrap() = before);
+            tx.on_rollback(move || *vol.props.lock() = before);
         }
         let r = self
             .update_dataset_dnode(tx, &vol, vol.obj.root_ptr())
@@ -575,9 +564,9 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                 vol.name, vol.id
             )));
         };
-        head.props = vol.props.lock().unwrap().clone();
+        head.props = vol.props.lock().clone();
         if !keep_log {
-            head.log = vol.log.lock().unwrap().clone();
+            head.log = vol.log.lock().clone();
         }
         self.write_dnode(tx, vol.id, Some(dnode)).await?;
         Ok(held)
@@ -644,13 +633,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
         tx: &mut crate::tx::Tx,
     ) -> (Vec<DatasetName>, Result<(), FileSystemError>) {
         let mut clean = Vec::new();
-        let vols: Vec<Arc<Dataset>> = self
-            .open_datasets
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
+        let vols: Vec<Arc<Dataset>> = self.open_datasets.lock().values().cloned().collect();
         let mut first_err = None;
         for vol in vols {
             // A writer settles an earlier commit's unknown outcome first:
@@ -667,12 +650,12 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
                 // With the cursor held, no log append is half-planned: each
                 // one is wholly before this cut (covered by this sync) or
                 // after it (see `crate::zil`).
-                let cursor = vol.cursor.lock().unwrap();
+                let cursor = vol.cursor.lock();
                 let Some(taken) = vol.obj.begin_sync() else {
                     clean.push(vol.name.clone());
                     continue;
                 };
-                *vol.fold_from.lock().unwrap() = cursor.as_ref().map(|c| (c.region.clone(), c.seq));
+                *vol.fold_from.lock() = cursor.as_ref().map(|c| (c.region.clone(), c.seq));
                 taken
             };
             // Given up on before `end_sync` (a dropped future), the records

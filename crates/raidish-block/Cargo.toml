@@ -5,6 +5,7 @@ edition = "2024"
 description = "RAIDish block exports: volume I/O, NBD, NVMe/TCP and peer I/O between nodes."
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
 raidish-auth = { workspace = true }

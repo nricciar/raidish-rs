@@ -497,6 +497,12 @@ pub fn peer_role<S>(tls: &tokio_rustls::server::TlsStream<S>) -> Option<crate::p
     crate::pki::inspect_der(der).ok()?.role
 }
 
+/// The name (common name) of a TLS connection's client certificate.
+pub fn peer_name<S>(tls: &tokio_rustls::server::TlsStream<S>) -> Option<String> {
+    let der = tls.get_ref().1.peer_certificates()?.first()?;
+    Some(crate::pki::inspect_der(der).ok()?.name)
+}
+
 #[cfg(test)]
 mod swap_tests {
     use super::*;

@@ -35,7 +35,7 @@ async fn lease(auth: &LocalAuthority, resource: impl std::fmt::Display, owner: &
 }
 
 /// Run (once) just before the next object lease is taken.
-type BeforeTake = Arc<std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>>;
+type BeforeTake = Arc<parking_lot::Mutex<Option<futures::future::BoxFuture<'static, ()>>>>;
 
 /// `ObjectLeases` over the in-memory cluster state.
 struct TestLeases(Arc<LocalAuthority>, BeforeTake);
@@ -67,7 +67,7 @@ impl ObjectLeases for TestLeases {
         resource: crate::types::LeaseResource,
         desc: crate::types::Holder,
     ) -> Result<Box<dyn ObjectGuard>, String> {
-        let before = self.1.lock().unwrap().take();
+        let before = self.1.lock().take();
         if let Some(before) = before {
             before.await;
         }
@@ -144,7 +144,7 @@ async fn node_app(
     };
     let state = FilesState {
         node: id.into(),
-        writer: Arc::new(std::sync::RwLock::new(writer.clone())),
+        writer: Arc::new(parking_lot::RwLock::new(writer.clone())),
         read_only: None,
         leases: Arc::new(TestLeases(s.auth.clone(), s.before_take.clone())),
         upload_limit: 8 << 20,
@@ -278,14 +278,14 @@ async fn a_failed_upload_leaves_a_file_another_wrote() {
     let (a, wa) = node(&s, "a", true).await;
     let wa = wa.unwrap();
     let other = wa.clone();
-    *s.before_take.lock().unwrap() = Some(Box::pin(async move {
+    *s.before_take.lock() = Some(Box::pin(async move {
         let mut f = other.file_writer(Path::new("f"), None).await.unwrap();
         f.write(b"theirs").await.unwrap();
         f.finish().await.unwrap();
     }));
     let huge = pattern(9 * MB, 3);
     assert_eq!(put(&a, "/api/v1/files/f", &huge).await, Status::BAD_REQUEST);
-    assert!(s.before_take.lock().unwrap().is_none());
+    assert!(s.before_take.lock().is_none());
     assert_eq!(
         get(&a, "/api/v1/files/f").await,
         (Status::OK, b"theirs".to_vec())

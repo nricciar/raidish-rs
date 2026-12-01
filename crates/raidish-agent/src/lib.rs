@@ -68,7 +68,7 @@ use tokio::sync::{Notify, watch};
 
 /// This node's writer, once the agent has one.
 pub type WriterSlot =
-    std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<WriterFs<crate::vdev::Pool>>>>>;
+    std::sync::Arc<parking_lot::RwLock<Option<std::sync::Arc<WriterFs<crate::vdev::Pool>>>>>;
 
 /// How often the agent looks at what should run where.
 pub const TICK: Duration = Duration::from_secs(2);
@@ -119,7 +119,7 @@ impl AutomountConfig {
 
 pub use crate::api_types::{AgentStatus, Attach};
 
-pub type AgentState = Arc<std::sync::RwLock<AgentStatus>>;
+pub type AgentState = Arc<parking_lot::RwLock<AgentStatus>>;
 
 /// Why a volume or service dataset didn't start here.
 #[derive(Debug)]
@@ -190,7 +190,7 @@ impl Agent {
     ) -> Self {
         // Leases and writers' commits go to the same nodes.
         let endpoints = committer.client.endpoints().to_vec();
-        state.write().unwrap().node = node.clone();
+        state.write().node = node.clone();
         let events = EventSink::new(&node);
         let leases = LeaseClient::new(endpoints.clone());
         let attacher = Arc::new(attach::Helper::new(&config));
@@ -273,7 +273,7 @@ impl Agent {
     /// What this agent's leases say: who it is, and (if it serves) where
     /// others reach it. Set once [`Agent::run`] starts (see `holder`).
     fn desc(&self) -> Holder {
-        self.shared.desc.lock().unwrap().clone()
+        self.shared.desc.lock().clone()
     }
 
     /// What `desc` is: worked out once everything is configured.
@@ -292,7 +292,7 @@ impl Agent {
 
     /// Keep `node/<name>` and run the placement loop, forever.
     pub async fn run(mut self) {
-        *self.shared.desc.lock().unwrap() = self.holder();
+        *self.shared.desc.lock() = self.holder();
         if let Some(p) = &self.peer {
             let addr = (self.config.peer_bind(), p.port);
             match tokio::net::TcpListener::bind((addr.0.as_str(), addr.1)).await {
@@ -358,7 +358,7 @@ impl Agent {
     }
 
     fn publish(&self) {
-        self.state.write().unwrap().volumes = self.shared.volumes.published();
+        self.state.write().volumes = self.shared.volumes.published();
     }
 
     /// One pass of the placement loop: let go of what this node lost, then

@@ -7,6 +7,7 @@ use crate::api::{
 use crate::seal::NodeKeySource;
 use crate::token::JoinToken;
 use crate::{bootstrap_path, node_sans, now_ms, unseal_once_path, url_host};
+use parking_lot::{Mutex, RwLock};
 use raidish_auth::ca::{LeafSpec, Signer, X509Checker};
 use raidish_auth::envelope::{self, Key};
 use raidish_cluster::Cluster;
@@ -19,7 +20,7 @@ use raidish_types::pki::{
 use raidish_types::types::NodeId;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -122,7 +123,7 @@ const UNSEALS_PER_MINUTE: u32 = 10;
 
 fn per_minute(map: &Mutex<HashMap<IpAddr, (Instant, u32)>>, ip: Option<IpAddr>, max: u32) -> bool {
     let Some(ip) = ip else { return true };
-    let mut m = map.lock().unwrap();
+    let mut m = map.lock();
     let now = Instant::now();
     m.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
     let (_, n) = m.entry(ip).or_insert((now, 0));
@@ -271,7 +272,7 @@ impl CaService {
             events: opts.events,
             warned_unsealed_none: Default::default(),
         });
-        if let Some((_, _, by)) = ca.dek.read().unwrap().as_ref() {
+        if let Some((_, _, by)) = ca.dek.read().as_ref() {
             ca.event(
                 raidish_types::api_types::EventKind::CaUnsealed,
                 ca.me_subject(),
@@ -374,7 +375,6 @@ impl CaService {
         let applied = self.cluster.pki().map(|p| p.seal.epoch);
         self.dek
             .read()
-            .unwrap()
             .as_ref()
             .filter(|(_, e, _)| applied.is_none_or(|a| *e >= a))
             .map(|(_, _, by)| *by)
@@ -400,7 +400,7 @@ impl CaService {
     /// at `pki`'s seal epoch. Opened at an older one (a `Seal` applied
     /// since), it's dropped. `pki` behind it (a stale view): 503.
     pub(crate) fn dek_at(&self, pki: &PkiState) -> Result<Key, CaError> {
-        let mut held = self.dek.write().unwrap();
+        let mut held = self.dek.write();
         match held.as_ref() {
             None => Err(CaError::sealed()),
             Some((k, e, _)) if *e == pki.seal.epoch => Ok(k.clone()),
@@ -424,7 +424,6 @@ impl CaService {
             let stale = self
                 .dek
                 .read()
-                .unwrap()
                 .as_ref()
                 .is_some_and(|(_, e, _)| *e < pki.seal.epoch);
             if stale {
@@ -444,7 +443,7 @@ impl CaService {
     /// it can't re-sign; `?all=true` says it cluster-wide instead).
     pub(crate) async fn status_of(&self, crl_warning: bool) -> PkiStatus {
         let staged = self.staged.lock().await.is_some();
-        let mut warnings = self.warnings.lock().unwrap().clone();
+        let mut warnings = self.warnings.lock().clone();
         let once = unseal_once_path(self.cluster.data_dir());
         if once.exists() {
             warnings.push(format!("{} is still there: delete it", once.display()));
@@ -529,7 +528,7 @@ impl CaService {
     pub(crate) fn keep_dek(&self, dek: Key, epoch: u64, by: &'static str) -> Result<(), CaError> {
         // Under the lock: the view is updated before observers are told,
         // so a `Seal` applied after this check drops what's stored here.
-        let mut held = self.dek.write().unwrap();
+        let mut held = self.dek.write();
         if let Some(applied) = self.cluster.pki().map(|p| p.seal.epoch)
             && applied > epoch
         {
@@ -1102,7 +1101,7 @@ async fn hand_over(ca: std::sync::Weak<CaService>) {
                     path.display()
                 );
                 eprintln!("ca: WARNING: {}", w);
-                ca.warnings.lock().unwrap().push(w);
+                ca.warnings.lock().push(w);
             }
             *staged = None;
             return;

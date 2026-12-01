@@ -193,7 +193,7 @@ const MAX_KEYS: usize = 1024;
 /// per key, counting what it held back meanwhile.
 pub struct LogThrottle {
     every: Duration,
-    last: std::sync::Mutex<std::collections::HashMap<String, (Instant, u64)>>,
+    last: parking_lot::Mutex<std::collections::HashMap<String, (Instant, u64)>>,
 }
 
 impl LogThrottle {
@@ -208,7 +208,7 @@ impl LogThrottle {
     /// was. `None`: hold it back.
     pub fn allow(&self, key: &str) -> Option<u64> {
         let now = Instant::now();
-        let mut m = self.last.lock().unwrap();
+        let mut m = self.last.lock();
         // Forget keys gone quiet, so a stream of distinct ones can't grow
         // the map without bound.
         if m.len() >= MAX_KEYS {

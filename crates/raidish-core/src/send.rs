@@ -612,7 +612,6 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         let dirty = self
             .open_datasets
             .lock()
-            .unwrap()
             .get(name)
             .is_some_and(|v| v.is_dirty());
         if head.tree != snap.tree || dirty {

@@ -5,6 +5,7 @@ edition = "2024"
 description = "RAIDish network services: S3, SQS, SigV4, and the frontend serving them and etcd."
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
 raidish-auth = { workspace = true }

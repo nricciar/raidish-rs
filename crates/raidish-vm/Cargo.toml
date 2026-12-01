@@ -8,6 +8,7 @@ description = "RAIDish VMs: libvirt domain XML, running domains through virsh, t
 testutil = ["raidish-types/testutil", "raidish-core/testutil"]
 
 [dependencies]
+parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }

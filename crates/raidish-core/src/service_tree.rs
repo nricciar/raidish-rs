@@ -94,18 +94,22 @@ impl<D: PoolDevice + 'static, R: Mutable> ServiceTree<D, R> {
         ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>,
     {
         let ds = self.ds::<E>().await?;
-        let out = {
+        let (out, changed) = {
             let _w = ds.ops.write().await;
             let mut t = Txn::begin(&self.fs, &ds.obj).await?;
             let out = f(&mut t).await?;
-            if !t.is_empty() {
+            let changed = !t.is_empty();
+            if changed {
                 t.apply_logged()?;
                 self.settler.applied();
             }
-            out
+            (out, changed)
         };
-        self.settler.settle(&self.fs, &self.name).await?;
-        Ok(out)
+        match self.settler.settle(&self.fs, &self.name).await {
+            Ok(()) => Ok(out),
+            Err(e) if changed => Err(outcome_unknown(e).into()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Run a read (of durable state only).
@@ -129,6 +133,10 @@ impl<D: PoolDevice + 'static, R: Mutable> ServiceTree<D, R> {
         ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>,
     {
         let ds = self.ds::<E>().await?;
+        // Flush before taking the operations lock, so writers aren't held
+        // off for a whole intent-log flush (H-11 / I-30); under the lock it's
+        // then a no-op, unless a write was applied in between.
+        self.settler.settle(&self.fs, &self.name).await?;
         let r = ds.ops.read().await;
         self.settler.settle(&self.fs, &self.name).await?;
         let t = Txn::begin(&self.fs, &ds.obj).await?;
@@ -140,6 +148,20 @@ impl<D: PoolDevice + 'static, R: Mutable> ServiceTree<D, R> {
         self.fs.check_lease_fresh(&self.name)?;
         Ok(out)
     }
+}
+
+/// The error for a write that was applied but couldn't be made durable: its
+/// outcome is unknown, not failed (H-11 / I-30). The intent log puts a record
+/// whose flush failed back to be logged again, and one written under a lease
+/// that couldn't be confirmed is replayed by the next owner, so the write may
+/// well take effect. It stays applied here (rolled back, this node would
+/// disagree with that replay) and reports `Unavailable`, which clients treat
+/// as "retry, it may have happened", never as a definite refusal.
+pub fn outcome_unknown(e: FileSystemError) -> FileSystemError {
+    FileSystemError::Unavailable(format!(
+        "write applied but not confirmed durable (it may yet take effect): {}",
+        e.message()
+    ))
 }
 
 /// Flush `name`'s intent log in a spawned task so a cancelled client request

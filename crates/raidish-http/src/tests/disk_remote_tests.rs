@@ -307,3 +307,29 @@ async fn a_pool_shares_the_served_disks_opens() {
     // The other one is locked by the pool's own open.
     assert!(Disk::open_with(b, locked()).await.is_err());
 }
+
+/// H-8: a request given up on before its reply (the server is silent)
+/// leaves nothing behind in the connection's table of requests waiting
+/// for a reply. It used to stay there until the connection closed.
+#[tokio::test]
+async fn a_request_given_up_on_leaves_nothing_pending() {
+    let pool = TestPool::new().await;
+    let server = TestDiskServer::start(&pool.paths).await;
+    let disk = remote_disk(&server, 1).await;
+
+    server.set_mode(ServerMode::Silent);
+    let mut buf = vec![0u8; BLOCK_SIZE];
+    let read = disk.read_block(
+        RawDiskBlock::new(0),
+        <&mut crate::disk::Block>::try_from(&mut (buf)[..]).unwrap(),
+    );
+    // Given up on well before the request timeout.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), read)
+            .await
+            .is_err()
+    );
+    assert!(disk.is_online(), "the connection went meanwhile");
+    assert_eq!(disk.in_flight(), 0);
+    server.set_mode(ServerMode::Normal);
+}

@@ -164,7 +164,8 @@ impl Resp {
 }
 
 /// Listeners [`free_port`] reserved, until a test server takes them.
-static RESERVED: std::sync::Mutex<Vec<std::net::TcpListener>> = std::sync::Mutex::new(Vec::new());
+static RESERVED: parking_lot::Mutex<Vec<std::net::TcpListener>> =
+    parking_lot::Mutex::new(Vec::new());
 
 /// A port for a test server, bound now and held until [`spawn_on`] takes
 /// it: binding and dropping one (to learn a free port) leaves it for any
@@ -172,7 +173,7 @@ static RESERVED: std::sync::Mutex<Vec<std::net::TcpListener>> = std::sync::Mutex
 pub fn free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    RESERVED.lock().unwrap().push(l);
+    RESERVED.lock().push(l);
     port
 }
 
@@ -186,7 +187,7 @@ pub async fn spawn_on(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let held = {
-        let mut r = RESERVED.lock().unwrap();
+        let mut r = RESERVED.lock();
         r.iter()
             .position(|l| l.local_addr().is_ok_and(|a| a.port() == port))
             .map(|i| r.swap_remove(i))
