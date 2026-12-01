@@ -456,6 +456,7 @@ impl<D: PoolDevice, R: Mutable> Drop for FileWriter<'_, D, R> {
             crate::object::unallocate_now(
                 &self.fs.metaslabs,
                 self.fs.layout,
+                self.fs.role.writer().cloned(),
                 records.map(|p| (p.extent().start, p.extent().len)),
             );
         }

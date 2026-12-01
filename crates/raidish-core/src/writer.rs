@@ -1261,6 +1261,17 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                         start, len, f.level, f.index
                     )));
                 }
+                // Not a tree at all (a `base` that points at some other
+                // block): refused, not retried.
+                Err(
+                    e @ (FileSystemError::InvalidArgument(_)
+                    | FileSystemError::SerializationError(_)),
+                ) => {
+                    return Err(refuse(format!(
+                        "freed block {}+{}: the tree replaced doesn't read as one: {}",
+                        start, len, e
+                    )));
+                }
                 Err(e) => return Err(CommitError::Retry(format!("checking frees: {}", e))),
             }
         }
@@ -1734,8 +1745,13 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                 };
                 self.check_frees(&vol.obj, &base, &c.frees, &c.allocs).await
             }
-            // Reported by the staging, which opens it again.
-            Err(_) => Ok(()),
+            // Unchecked, so not fine: the staging opens it again and
+            // reports a dataset that's gone before it looks at this, but
+            // one opened there after failing here must not pass unchecked.
+            Err(e) => Err(CommitError::Retry(format!(
+                "checking frees: dataset '{}': {}",
+                c.dataset, e
+            ))),
         };
         span.mark("check_frees");
         {

@@ -639,7 +639,7 @@ fn margin(t: &Topology, disks: &[DiskReport]) -> isize {
 /// min(online and degraded, tolerance)`. Counting every degraded disk as
 /// bad (as this once did) wedged a pool whose resilver needed a replay
 /// first: two raidz1 disks awaiting a resilver, both online, and a log in
-/// space only its gone writer could repair (H-29).
+/// space only its gone writer could repair (H-34).
 pub(crate) fn margin_for_recent_writes(report: &PoolReport) -> isize {
     let unavailable = |d: usize| report.disks.get(d).is_some_and(|r| r.unavailable());
     let degraded = |d: usize| {

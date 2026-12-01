@@ -251,7 +251,9 @@ impl Fences {
             .or_default()
             .clone();
         let mut slot = slot.lock().await;
-        if let Some(mut old) = slot.take() {
+        // Left in the slot until it's drained: an admit dropped while it
+        // waits must leave the next one still waiting for it.
+        if let Some(old) = slot.as_mut() {
             old.stop.send_replace(true);
             let started = Instant::now();
             loop {

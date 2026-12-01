@@ -596,3 +596,86 @@ async fn a_new_connection_waits_out_the_old_ones_requests() {
     fs.block_read(&ds("vol"), 0, &mut got).await.unwrap();
     assert!(got.iter().all(|&b| b == b'B'), "the old write landed last");
 }
+
+/// H-15 review: the fence waits for the old connection's requests to run,
+/// not for their replies. A dead peer that takes no replies (its socket
+/// full) mustn't keep its replacement from being answered: neither the
+/// connection's own `busy` nor its wait for in-flight room may outlast
+/// the fence.
+#[tokio::test]
+async fn a_dead_peers_stalled_replies_dont_hold_up_its_next_connection() {
+    let pool = TestPool::new().await;
+    let fs = Arc::new(pool.format().await);
+    fs.create_block(&ds("vol"), 16 * MB, DEFAULT_VOLBLOCKSIZE)
+        .await
+        .unwrap();
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let vols = Arc::new(GatedVolumes {
+        io: Arc::new(SwitchableIo::new(Arc::new(GatedIo {
+            inner: crate::volume_io::LocalIo::new(fs.clone(), &ds("vol")),
+            gate,
+        }))),
+        life: crate::export::ExportLife::new(),
+    });
+    let fixture = crate::testing::Pki::new(vec![]);
+    let acceptor = TlsAcceptor::from(Arc::new(fixture.tls.server_config(true, &[]).unwrap()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let w: Arc<dyn PeerVolumes> = vols.clone();
+    tokio::spawn(async move { serve(listener, acceptor, w, None).await });
+
+    // The old connection asks for far more than its socket buffers hold
+    // and reads none of it: replies stall, and so does room for more.
+    let (_r1, mut w1) = raw_conn(&fixture, port).await;
+    let mut msg = Vec::new();
+    for handle in 0..48u64 {
+        msg.extend_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        msg.extend_from_slice(&0u16.to_be_bytes());
+        msg.extend_from_slice(&NBD_CMD_READ.to_be_bytes());
+        msg.extend_from_slice(&handle.to_be_bytes());
+        msg.extend_from_slice(&0u64.to_be_bytes());
+        msg.extend_from_slice(&(4u32 << 20).to_be_bytes());
+    }
+    w1.write_all(&msg).await.unwrap();
+    w1.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Its next connection is admitted and answered anyway.
+    let hdr = tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut r2, mut w2) = raw_conn(&fixture, port).await;
+        raw_write(&mut w2, 1, 0, &[b'B'; 4096]).await;
+        let mut hdr = [0u8; 16];
+        r2.read_exact(&mut hdr).await.unwrap();
+        hdr
+    })
+    .await
+    .expect("the new connection was held up by the old one's replies");
+    assert_eq!(u32::from_be_bytes(hdr[4..8].try_into().unwrap()), 0);
+}
+
+/// H-15 review: a new connection given up on while it waits for the old
+/// one's requests (its admit dropped) leaves the fence as it was: the next
+/// one waits for them too.
+#[tokio::test]
+async fn an_admit_dropped_while_waiting_leaves_the_fence_up() {
+    let fences = Fences::default();
+    let vol = ds("vol");
+    let old = fences.admit("peer", &vol).await; // its requests still running
+    let wait = Duration::from_millis(300);
+    assert!(
+        tokio::time::timeout(wait, fences.admit("peer", &vol))
+            .await
+            .is_err(),
+        "waits for the old connection's requests"
+    );
+    assert!(
+        tokio::time::timeout(wait, fences.admit("peer", &vol))
+            .await
+            .is_err(),
+        "the dropped admit took the old connection's fence with it"
+    );
+    drop(old);
+    tokio::time::timeout(wait, fences.admit("peer", &vol))
+        .await
+        .expect("admitted once the old requests are done");
+}

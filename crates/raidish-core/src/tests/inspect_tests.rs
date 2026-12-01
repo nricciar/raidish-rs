@@ -157,12 +157,12 @@ async fn missing_disks_degrade_then_fault() {
     assert_eq!(fs.pool_report().await.failures_left, 0);
 }
 
-/// H-29: a record is stale on at most the vdev's tolerance of disks (a
+/// H-34: a record is stale on at most the vdev's tolerance of disks (a
 /// write is acknowledged only once the rest took it), so with every disk
 /// online a log replays however many await a resilver; only unavailable
 /// disks eat into the margin.
 #[tokio::test]
-async fn h29_degraded_disks_cost_at_most_the_tolerance() {
+async fn h34_degraded_disks_cost_at_most_the_tolerance() {
     use crate::coords::PoolDiskIdx;
     use crate::types::Txg;
     let pool = TestPool::new().await;

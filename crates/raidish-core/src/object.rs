@@ -79,7 +79,7 @@ pub(crate) struct Unsettled<'a> {
     reserved: Vec<(u64, u64)>,
     metaslabs: Arc<Vec<Arc<tokio::sync::RwLock<crate::metaslab::MetaslabState>>>>,
     layout: crate::metaslab::MetaslabLayout,
-    writer: bool,
+    writer: Option<Arc<crate::writer::WriterState>>,
     /// Every write to it has finished (see `written`).
     written: bool,
     armed: bool,
@@ -129,7 +129,7 @@ impl<'a> Unsettled<'a> {
             reserved: Vec::new(),
             metaslabs: fs.metaslabs.clone(),
             layout: fs.layout,
-            writer: fs.role.writer().is_some(),
+            writer: fs.role.writer().cloned(),
             written: false,
             armed: true,
         }
@@ -166,7 +166,7 @@ impl Drop for Unsettled<'_> {
         });
         let extents: Vec<(u64, u64)> = ptrs.chain(self.reserved.drain(..)).collect();
         if self.written {
-            unallocate_now(&self.metaslabs, self.layout, extents);
+            unallocate_now(&self.metaslabs, self.layout, self.writer.clone(), extents);
             return;
         }
         for (start, len) in extents {
@@ -175,7 +175,7 @@ impl Drop for Unsettled<'_> {
                 len,
                 self.metaslabs.clone(),
                 self.layout,
-                self.writer,
+                self.writer.is_some(),
             ));
         }
     }
@@ -184,22 +184,34 @@ impl Drop for Unsettled<'_> {
 /// Unallocate `extents` from a synchronous context (a drop): at once where
 /// the metaslab is free, else as soon as it is. Only for space no write
 /// may still land on (see `Unsettled::written`).
+///
+/// On a writer (`writer`), only into metaslabs still lent to it, asked under
+/// the metaslab's lock: a deferred unallocate that runs after the metaslab
+/// was given back (its free map cleared, `drop_lent`) would hand the writer
+/// space it no longer has, and its next write there would be fenced out.
+/// The give-back takes the metaslab off the lent list before it takes that
+/// lock, so either this sees it gone or the clear comes after.
 pub(crate) fn unallocate_now(
     metaslabs: &Arc<Vec<Arc<tokio::sync::RwLock<crate::metaslab::MetaslabState>>>>,
     layout: crate::metaslab::MetaslabLayout,
+    writer: Option<Arc<crate::writer::WriterState>>,
     extents: impl IntoIterator<Item = (u64, u64)>,
 ) {
     for (start, len) in extents {
-        let Some(ms) = layout
-            .metaslab_for_block(start)
-            .map(|i| metaslabs[i.index()].clone())
-        else {
+        let Some(idx) = layout.metaslab_for_block(start) else {
             continue;
         };
+        let ms = metaslabs[idx.index()].clone();
+        let writer = writer.clone();
+        let give = move |m: &mut crate::metaslab::MetaslabState| {
+            if writer.as_ref().is_none_or(|w| w.lent.lock().contains(&idx)) {
+                m.unallocate(start, len);
+            }
+        };
         if let Ok(mut m) = ms.try_write() {
-            m.unallocate(start, len);
+            give(&mut m);
         } else if let Ok(h) = tokio::runtime::Handle::try_current() {
-            h.spawn(async move { ms.write().await.unallocate(start, len) });
+            h.spawn(async move { give(&mut *ms.write().await) });
         } else {
             eprintln!(
                 "unallocating {{{}:{}}}: dropped outside a runtime",
@@ -682,13 +694,23 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         if level > root.levels || index >= root.span(level) {
             return Ok(None);
         }
+        // `root` may come from a writer's commit (its `base`, checked
+        // against the committed tree only later): any height, and pointing
+        // at any block. Neither may panic here.
         for l in (level + 1..=root.levels).rev() {
             let ind = self.load_indirect(obj, &ptr).await?;
-            let span = INDIRECT_FANOUT.pow((l - 1 - level) as u32);
+            let span = span(l - 1 - level);
             let slot = ((index / span) % INDIRECT_FANOUT) as usize;
-            match &ind[slot] {
-                Some(child) => ptr = child.clone(),
-                None => return Ok(None),
+            match ind.get(slot) {
+                Some(Some(child)) => ptr = child.clone(),
+                Some(None) => return Ok(None),
+                None => {
+                    return Err(FileSystemError::InvalidArgument(format!(
+                        "block {} isn't an indirect block ({} entries)",
+                        ptr.lba,
+                        ind.len()
+                    )));
+                }
             }
         }
         Ok(Some(ptr))

@@ -106,15 +106,23 @@ impl LogMem {
     }
 }
 
-/// A record's header: payload length (u32 LE), then the first 8 bytes of
-/// the payload's BLAKE3 hash.
-const REC_HEADER: usize = 12;
+/// A record's header: payload length (u32 LE), the first 4 bytes of the
+/// length's BLAKE3 hash (so a damaged length is told from a torn record),
+/// then the first 8 bytes of the payload's BLAKE3 hash.
+const REC_HEADER: usize = 16;
+
+fn len_sum(len: u32) -> [u8; 4] {
+    blake3::hash(&len.to_le_bytes()).as_bytes()[..4]
+        .try_into()
+        .unwrap()
+}
 
 fn encode_rec(rec: &WalRec) -> std::io::Result<Vec<u8>> {
     let payload = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
     let len = u32::try_from(payload.len()).map_err(std::io::Error::other)?;
     let mut out = Vec::with_capacity(REC_HEADER + payload.len());
     out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&len_sum(len));
     out.extend_from_slice(&blake3::hash(&payload).as_bytes()[..8]);
     out.extend_from_slice(&payload);
     Ok(out)
@@ -123,18 +131,39 @@ fn encode_rec(rec: &WalRec) -> std::io::Result<Vec<u8>> {
 /// The records in `bytes`, and how many bytes they take. A last record cut
 /// short or failing its checksum is a write torn by a crash (every record
 /// is synced before the next is written, so only the last can be): it ends
-/// the log. One followed by more bytes is corruption: refused.
+/// the log, as do zeros where a record would start (a file extended by a
+/// crash, its data never written, or written only in part). One followed by
+/// more bytes is corruption: refused. So is a damaged length, which would otherwise
+/// look like a record running past the end and cut off every one after it.
 fn decode_wal(bytes: &[u8]) -> Result<(Vec<WalRec>, usize), String> {
     let mut recs = Vec::new();
     let mut at = 0;
     while bytes.len() - at >= REC_HEADER {
-        let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-        let end = at + REC_HEADER + len;
-        if end > bytes.len() {
-            break; // cut short: torn
+        let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        if bytes[at + 4..at + 8] != len_sum(len) {
+            // Nothing written past this header (a header across a page
+            // boundary may have landed in part, the rest zeros): torn.
+            if bytes
+                .iter()
+                .rposition(|&b| b != 0)
+                .is_none_or(|last| last < at + REC_HEADER)
+            {
+                break;
+            }
+            return Err(format!(
+                "{}: record at byte {}: its length is damaged",
+                WAL_FILE, at
+            ));
         }
+        let Some(end) = at
+            .checked_add(REC_HEADER)
+            .and_then(|h| h.checked_add(len as usize))
+            .filter(|&end| end <= bytes.len())
+        else {
+            break; // cut short: torn
+        };
         let payload = &bytes[at + REC_HEADER..end];
-        if blake3::hash(payload).as_bytes()[..8] != bytes[at + 4..at + REC_HEADER] {
+        if blake3::hash(payload).as_bytes()[..8] != bytes[at + 8..at + REC_HEADER] {
             if end < bytes.len() {
                 return Err(format!(
                     "{}: record at byte {} fails its checksum and isn't the last",
@@ -469,12 +498,19 @@ impl Store {
         if floor <= self.vote_floor() {
             return Ok(());
         }
-        self.io(move |f| write_json(&f.path(VOTE_FLOOR_FILE), &floor))
-            .await
-            .map_err(|e| format!("{}: {}", VOTE_FLOOR_FILE, e))?;
-        let mut inner = self.inner.lock();
-        inner.vote_floor = inner.vote_floor.max(floor);
-        Ok(())
+        // Compared again, written and adopted under the files' lock: two
+        // calls can't store the lower floor last.
+        let inner = self.inner.clone();
+        self.io(move |f| {
+            if floor <= inner.lock().vote_floor {
+                return Ok(());
+            }
+            write_json(&f.path(VOTE_FLOOR_FILE), &floor)?;
+            inner.lock().vote_floor = floor;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("{}: {}", VOTE_FLOOR_FILE, e))
     }
 
     /// The NFSv4 client records of the applied state.
@@ -532,8 +568,9 @@ impl Store {
         })
         .await
         .map_err(|e| StorageIOError::write_state_machine(&e))?;
-        let inner = self.inner.lock();
-        self.publish(&inner.sm.state);
+        // Not under `inner`: observers run here.
+        let state = self.inner.lock().sm.state.clone();
+        self.publish(&state);
         Ok(())
     }
 
@@ -610,10 +647,16 @@ impl RaftStorage<TypeConfig> for Store {
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), SErr> {
         let vote = *vote;
-        self.io(move |f| write_json(&f.path("vote.json"), &vote))
-            .await
-            .map_err(|e| StorageIOError::write_vote(&e))?;
-        self.inner.lock().vote = Some(vote);
+        // Adopted under the files' lock, as it's written (see `save_sm`):
+        // a caller giving up meanwhile can't leave memory behind the disk.
+        let inner = self.inner.clone();
+        self.io(move |f| {
+            write_json(&f.path("vote.json"), &vote)?;
+            inner.lock().vote = Some(vote);
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageIOError::write_vote(&e))?;
         Ok(())
     }
 
@@ -622,10 +665,14 @@ impl RaftStorage<TypeConfig> for Store {
     }
 
     async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> Result<(), SErr> {
-        self.io(move |f| f.append(&WalRec::Committed(committed)))
-            .await
-            .map_err(|e| StorageIOError::write(&e))?;
-        self.inner.lock().committed = committed;
+        let inner = self.inner.clone();
+        self.io(move |f| {
+            f.append(&WalRec::Committed(committed))?;
+            inner.lock().committed = committed;
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageIOError::write(&e))?;
         Ok(())
     }
 
@@ -654,23 +701,34 @@ impl RaftStorage<TypeConfig> for Store {
         if entries.is_empty() {
             return Ok(());
         }
-        let rec = WalRec::Append(entries.clone());
-        self.io(move |f| f.append(&rec))
-            .await
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        let mut inner = self.inner.lock();
-        for e in entries {
-            inner.log.insert(e.log_id.index, e);
-        }
+        let rec = WalRec::Append(entries);
+        let inner = self.inner.clone();
+        self.io(move |f| {
+            f.append(&rec)?;
+            let WalRec::Append(entries) = rec else {
+                unreachable!()
+            };
+            let mut inner = inner.lock();
+            for e in entries {
+                inner.log.insert(e.log_id.index, e);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageIOError::write_logs(&e))?;
         Ok(())
     }
 
     async fn delete_conflict_logs_since(&mut self, log_id: LogId<NodeId>) -> Result<(), SErr> {
         let from = log_id.index;
-        self.io(move |f| f.append(&WalRec::Truncate(from)))
-            .await
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        self.inner.lock().log.split_off(&from);
+        let inner = self.inner.clone();
+        self.io(move |f| {
+            f.append(&WalRec::Truncate(from))?;
+            inner.lock().log.split_off(&from);
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageIOError::write_logs(&e))?;
         Ok(())
     }
 
@@ -678,26 +736,31 @@ impl RaftStorage<TypeConfig> for Store {
     /// follow snapshots, so this is what keeps it small.
     async fn purge_logs_upto(&mut self, log_id: LogId<NodeId>) -> Result<(), SErr> {
         let keep_from = log_id.index.saturating_add(1);
-        let (kept, committed) = {
-            let inner = self.inner.lock();
-            let kept: Vec<Entry<TypeConfig>> = inner
-                .log
-                .range(keep_from..)
-                .map(|(_, e)| e.clone())
-                .collect();
-            (kept, inner.committed)
-        };
-        let rec = WalRec::Reset {
-            last_purged: Some(log_id),
-            committed,
-            entries: kept,
-        };
-        self.io(move |f| f.rewrite(&rec))
-            .await
-            .map_err(|e| StorageIOError::write_logs(&e))?;
-        let mut inner = self.inner.lock();
-        inner.log = inner.log.split_off(&keep_from);
-        inner.last_purged = Some(log_id);
+        // What's kept is read, written and adopted under the files' lock:
+        // nothing appended or committed meanwhile is left out of the new
+        // file, and a caller giving up can't leave memory behind it.
+        let inner = self.inner.clone();
+        self.io(move |f| {
+            let rec = {
+                let inner = inner.lock();
+                WalRec::Reset {
+                    last_purged: Some(log_id),
+                    committed: inner.committed,
+                    entries: inner
+                        .log
+                        .range(keep_from..)
+                        .map(|(_, e)| e.clone())
+                        .collect(),
+                }
+            };
+            f.rewrite(&rec)?;
+            let mut inner = inner.lock();
+            inner.log = inner.log.split_off(&keep_from);
+            inner.last_purged = Some(log_id);
+            Ok(())
+        })
+        .await
+        .map_err(|e| StorageIOError::write_logs(&e))?;
         Ok(())
     }
 
@@ -776,8 +839,9 @@ impl RaftStorage<TypeConfig> for Store {
         })
         .await
         .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
-        let inner = self.inner.lock();
-        self.publish(&inner.sm.state);
+        // Not under `inner`: observers run here.
+        let state = self.inner.lock().sm.state.clone();
+        self.publish(&state);
         Ok(())
     }
 
@@ -794,6 +858,7 @@ impl RaftStorage<TypeConfig> for Store {
 mod tests {
     use super::*;
     use openraft::CommittedLeaderId;
+    use std::time::Duration;
 
     struct NoFence;
     impl crate::types::FenceObserver for NoFence {
@@ -964,5 +1029,106 @@ mod tests {
         let snap = s.get_current_snapshot().await.unwrap().unwrap();
         assert_eq!(snap.meta.last_log_id, Some(log_id(2, 9)));
         assert_eq!(s.last_applied_state().await.unwrap().0, Some(log_id(2, 9)));
+    }
+
+    /// Store review: a damaged length is corruption, not a torn tail (it
+    /// would cut off every record after it); zeros after a header, whole
+    /// or landed in part, are a tear.
+    #[tokio::test]
+    async fn a_damaged_length_is_refused_but_a_zero_tail_is_torn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(WAL_FILE);
+        {
+            let mut s = open(dir.path());
+            s.append_to_log((1..=3).map(|i| blank(1, i))).await.unwrap();
+        }
+        let good = std::fs::read(&path).unwrap();
+
+        // Zeros where the next record would be, and a header that landed
+        // only in part (its length, then zeros).
+        let next = encode_rec(&WalRec::Append(vec![blank(1, 4)])).unwrap();
+        let mut partial = next[..6].to_vec();
+        partial.resize(100, 0);
+        for tail in [vec![0u8; 100], partial] {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(&tail);
+            std::fs::write(&path, &bytes).unwrap();
+            let mut s = open(dir.path());
+            assert_eq!(indexes(&mut s).await.len(), 3);
+            drop(s);
+            assert_eq!(std::fs::read(&path).unwrap(), good);
+        }
+
+        // The first record's length, damaged: refused, not read as a
+        // record running past the end.
+        let mut bytes = good.clone();
+        bytes[1] ^= 0x40;
+        std::fs::write(&path, &bytes).unwrap();
+        let e = Store::open(dir.path(), Arc::new(NoFence)).err().unwrap();
+        assert!(e.contains("length is damaged"), "{}", e);
+    }
+
+    /// Store review: two vote floors saved at once leave the higher one,
+    /// on disk too, whichever is written last.
+    #[tokio::test]
+    async fn the_higher_of_two_vote_floors_saved_at_once_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path());
+        let (a, b) = tokio::join!(s.save_vote_floor(10), s.save_vote_floor(5));
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(s.vote_floor(), 10);
+        drop(s);
+        assert_eq!(open(dir.path()).vote_floor(), 10);
+    }
+
+    /// Store review: a write the caller gives up on once it has started
+    /// still lands in memory with the disk (the Raft core reads memory).
+    #[tokio::test]
+    async fn a_vote_given_up_on_mid_write_is_still_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open(dir.path());
+        let vote = Vote::new(7, NodeId::from_raw(1));
+        // Polled once (the write starts), then dropped.
+        let _ = tokio::time::timeout(Duration::ZERO, s.save_vote(&vote)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let on_disk = open(dir.path()).inner.lock().vote;
+        assert_eq!(on_disk, Some(vote));
+        assert_eq!(s.read_vote().await.unwrap(), on_disk);
+    }
+
+    /// Store review: observers are told of a new state without the store's
+    /// own lock held, so one may read the store.
+    #[test]
+    fn an_observer_may_read_the_store() {
+        struct Reads(std::sync::OnceLock<Store>);
+        impl crate::types::FenceObserver for Reads {
+            fn observe_grants(
+                &self,
+                _: crate::types::Epoch,
+                _: &mut dyn Iterator<Item = (crate::types::MetaslabIdx, crate::types::Grant)>,
+            ) {
+                if let Some(s) = self.0.get() {
+                    let _ = s.vote_floor();
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reads = Arc::new(Reads(Default::default()));
+        let s = Store::open(dir.path(), reads.clone()).unwrap();
+        let _ = reads.0.set(s.clone());
+        // On a thread of its own: deadlocked, it's left behind and the
+        // test still ends.
+        let (done, applied) = std::sync::mpsc::channel();
+        let mut s2 = s.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(s2.apply_to_state_machine(&[blank(1, 1)]))
+                .unwrap();
+            let _ = done.send(());
+        });
+        applied
+            .recv_timeout(Duration::from_secs(5))
+            .expect("an observer reading the store deadlocked");
     }
 }

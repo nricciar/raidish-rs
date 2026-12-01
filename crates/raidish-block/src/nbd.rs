@@ -497,7 +497,7 @@ where
                 return Ok(());
             }
             _ = export_closed(&mut fenced) => {
-                return stopped_by_fence(&mut tasks, &name).await;
+                return stopped_by_fence(&mut tasks, busy, &name).await;
             }
         };
 
@@ -530,15 +530,22 @@ where
             NBD_CMD_READ | NBD_CMD_WRITE => length as usize,
             _ => 0,
         };
-        let admitted = budget.admit(payload).await;
-        let (io, writer, busy) = (io.clone(), writer.clone(), busy.clone());
+        // Waiting for room can be waiting on replies a dead peer stalls:
+        // the fence is watched here too.
+        let admitted = tokio::select! {
+            a = budget.admit(payload) => a,
+            _ = export_closed(&mut fenced) => {
+                return stopped_by_fence(&mut tasks, busy, &name).await;
+            }
+        };
+        let (io, writer, task_busy) = (io.clone(), writer.clone(), busy.clone());
         match cmd {
             NBD_CMD_READ => {
                 tasks.spawn(async move {
                     let _admitted = admitted;
                     let mut buf = vec![0u8; length as usize];
                     let r = io.read(offset, &mut buf).await;
-                    drop(busy);
+                    drop(task_busy);
                     match r {
                         Ok(n) => {
                             buf[n..].fill(0);
@@ -557,13 +564,14 @@ where
                     r = reader.read_exact(&mut buf) => { r?; }
                     // Not waited out: a stalled peer may never send the rest.
                     _ = export_closed(&mut fenced) => {
-                        return stopped_by_fence(&mut tasks, &name).await;
+                        drop(task_busy);
+                        return stopped_by_fence(&mut tasks, busy, &name).await;
                     }
                 }
                 tasks.spawn(async move {
                     let _admitted = admitted;
                     let r = io.write(offset, &buf).await;
-                    drop(busy);
+                    drop(task_busy);
                     let error = match r {
                         Ok(n) if n == buf.len() => 0,
                         Ok(_) => EIO,
@@ -579,7 +587,7 @@ where
                 tasks.spawn(async move {
                     let _admitted = admitted;
                     let r = io.zero(offset, length as usize).await;
-                    drop(busy);
+                    drop(task_busy);
                     let error = match r {
                         Ok(_) => 0,
                         Err(e) => {
@@ -594,7 +602,7 @@ where
                 tasks.spawn(async move {
                     let _admitted = admitted;
                     let r = io.flush().await;
-                    drop(busy);
+                    drop(task_busy);
                     let error = match r {
                         Ok(()) => 0,
                         Err(e) => {
@@ -623,11 +631,15 @@ where
 }
 
 /// A fence stopped the connection (see `Fenced`): the requests it started
-/// finish (their replies may not get out), then it hangs up.
+/// finish (their replies may not get out), then it hangs up. The
+/// connection's own `busy` goes first: the fence waits only for requests
+/// still running on the volume, not for replies a dead peer may never take.
 async fn stopped_by_fence(
     tasks: &mut JoinSet<std::io::Result<()>>,
+    busy: Option<tokio::sync::mpsc::Sender<()>>,
     name: &str,
 ) -> std::io::Result<()> {
+    drop(busy);
     while tasks.join_next().await.is_some() {}
     println!(
         "nbd: '{}': a newer connection from the same peer replaced this one",

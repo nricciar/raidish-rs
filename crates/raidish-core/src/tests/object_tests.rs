@@ -344,3 +344,109 @@ async fn an_unsettled_list_dropped_partway_gives_back_the_rest() {
         assert_eq!(before - allocated(&fs).await, left, "popped {popped}");
     }
 }
+
+/// H-5 review: a writer's commit names the tree it replaced (`base`), and
+/// its frees are looked up in it before anything checks it's the committed
+/// one. A forged root (any height, pointing at any block) is an error, not
+/// a panic of the committer.
+#[tokio::test]
+async fn a_forged_root_is_an_error_not_a_panic() {
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    let bs = VOLBLOCK_ALIGN as usize;
+
+    // A real indirect block, claimed to sit atop 9 levels: the span of
+    // a slot up there is past u64.
+    let tall = growable(bs);
+    fs.object_modify(&tall, 600 * bs as u64, bs, Some(&pattern(bs, 1)))
+        .await
+        .unwrap();
+    sync_obj(&fs, &tall).await;
+    assert!(tall.root().levels >= 1);
+    let forged = crate::object::TreeRoot {
+        ptr: tall.root().ptr,
+        levels: 9,
+    };
+    let _ = fs.tree_lookup(&tall, &forged, 0, 0).await;
+
+    // A data record that reads as an indirect block of 3 entries.
+    let short = growable(bs);
+    let mut rec = bincode::serialize(&vec![None::<BlockPtr>; 3]).unwrap();
+    rec.resize(bs, 0);
+    fs.object_modify(&short, 0, bs, Some(&rec)).await.unwrap();
+    sync_obj(&fs, &short).await;
+    let record = fs.tree_lookup(&short, &short.root(), 0, 0).await.unwrap();
+    assert!(record.is_some());
+    let forged = crate::object::TreeRoot {
+        ptr: record,
+        levels: 1,
+    };
+    let r = fs.tree_lookup(&short, &forged, 0, 100).await;
+    assert!(r.is_err(), "{:?}", r);
+}
+
+/// H-8 review: on a writer, a deferred unallocate (its metaslab was locked
+/// at the drop) that runs after the metaslab was given back must not put
+/// the space back in its free map: the writer would allocate there and be
+/// fenced out. Into a metaslab still lent, it goes back as before.
+#[tokio::test]
+async fn a_deferred_unallocate_skips_a_metaslab_given_back() {
+    use crate::writer::{
+        CommitError, CommitSink, Committed, DatasetCommit, FsCommit, FsCommitted, LentMetaslab,
+        WriterState,
+    };
+    struct NoSink;
+    #[async_trait::async_trait]
+    impl CommitSink for NoSink {
+        fn writer(&self) -> crate::types::LeaseRef {
+            unreachable!()
+        }
+        async fn lease_metaslab(&self, _: u64) -> Result<LentMetaslab, CommitError> {
+            unreachable!()
+        }
+        async fn return_metaslab(&self, _: crate::types::MetaslabIdx) -> Result<(), CommitError> {
+            unreachable!()
+        }
+        async fn commit(&self, _: DatasetCommit) -> Result<Committed, CommitError> {
+            unreachable!()
+        }
+        async fn commit_fs(&self, _: FsCommit) -> Result<FsCommitted, CommitError> {
+            unreachable!()
+        }
+        async fn claim_dataset(
+            &self,
+            _: &crate::types::DatasetName,
+            _: &crate::types::Holding,
+        ) -> Result<(), CommitError> {
+            unreachable!()
+        }
+    }
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    let idx = crate::types::MetaslabIdx::of_index(0);
+    let start = fs.layout.metaslab_start(0);
+    let w = Arc::new(WriterState {
+        sink: Arc::new(NoSink),
+        datasets: Default::default(),
+        lent: Default::default(),
+        pinned: Default::default(),
+    });
+    let ms = fs.metaslabs[0].clone();
+
+    for lent in [false, true] {
+        *w.lent.lock() = if lent { vec![idx] } else { vec![] };
+        // As a writer holds a metaslab it doesn't have: nothing free.
+        ms.write().await.free_extents.clear();
+        {
+            let _busy = ms.write().await; // the drop can't take it: deferred
+            unallocate_now(&fs.metaslabs, fs.layout, Some(w.clone()), [(start, 8)]);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            ms.read().await.free_blocks(),
+            if lent { 8 } else { 0 },
+            "lent: {}",
+            lent
+        );
+    }
+}

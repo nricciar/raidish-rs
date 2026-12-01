@@ -667,7 +667,7 @@ async fn a_faulted_pool_keeps_the_log_for_later() {
     drop(short);
     assert_eq!(s.committer.fs().dataset_logs().await.unwrap(), logs);
 
-    // H-29: every disk awaiting a resilver, but all online. A record is
+    // H-34: every disk awaiting a resilver, but all online. A record is
     // stale on at most two of them (it was acknowledged only once three
     // took it), so it's read whichever two: replayed, not kept until a
     // resilver that may itself be waiting on this replay.
