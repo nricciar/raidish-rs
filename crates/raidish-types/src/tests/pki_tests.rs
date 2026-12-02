@@ -1479,3 +1479,116 @@ fn an_issuer_is_in_use_until_every_member_has_moved_off() {
         .issuer_use(IssuerId(1), T0 + 31 * DAY, none);
     assert!(u.nodes.is_empty() && u.others.is_empty() && u.clear());
 }
+
+fn enroll_op(id: u8, member: Option<u64>, serial: u8, cert: IssuedCert) -> PkiOp {
+    PkiOp::Enroll {
+        id: tid(id),
+        secret_sha256: [5; 32],
+        member: member.map(m),
+        serial: Serial::from_be_bytes(&[serial]),
+        cert: Box::new(cert),
+    }
+}
+
+/// H-25: a join or enrollment uses its token and records its certificate
+/// in one entry: either both happen or neither does, the certificate is
+/// one the token allows, and the retried proposal uses nothing more.
+#[test]
+fn h25_enrolling_uses_the_token_and_records_the_certificate_together() {
+    let mut pki = installed();
+    enroll(&mut pki, 1, node_enrollment(Some(1), false, 2));
+    let before = pki.clone();
+    // The certificate can't be recorded: the token isn't used either.
+    let mut backwards = node_cert(1, T0 + 30 * DAY);
+    backwards.not_after_ms = backwards.not_before_ms;
+    assert!(run(&mut pki, enroll_op(1, Some(1), 60, backwards), T0 + 1).is_err());
+    assert_eq!(pki, before);
+    // Not what the token allows: another member's, or not a node's.
+    let e = run(
+        &mut pki,
+        enroll_op(1, Some(1), 60, node_cert(2, T0 + 30 * DAY)),
+        T0 + 1,
+    )
+    .unwrap_err();
+    assert!(e.contains("allows"), "{}", e);
+    let mut admin = node_cert(1, T0 + 30 * DAY);
+    admin.identity.profile = ProfileKind::Admin;
+    assert!(run(&mut pki, enroll_op(1, Some(1), 60, admin), T0 + 1).is_err());
+    assert_eq!(pki, before);
+    // Both, in one entry.
+    let good = enroll_op(1, Some(1), 60, node_cert(1, T0 + 30 * DAY));
+    run(&mut pki, good.clone(), T0 + 1).unwrap();
+    let p = pki.as_deref().unwrap();
+    assert_eq!(p.enrollments[&tid(1)].uses_left, 1);
+    assert!(p.certs.contains_key(&Serial::from_be_bytes(&[60])));
+    // The same proposal again (a retry): nothing more used.
+    run(&mut pki, good, T0 + 2).unwrap();
+    assert_eq!(pki.as_deref().unwrap().enrollments[&tid(1)].uses_left, 1);
+}
+
+/// H-25: a client enrollment's certificate is its profile and CN.
+#[test]
+fn h25_a_client_enrollment_records_only_its_identity() {
+    let mut pki = installed();
+    let mut e = node_enrollment(None, false, 1);
+    e.scope = EnrollScope::Client {
+        profile: ProfileKind::Admin,
+        cn: "alice".into(),
+    };
+    enroll(&mut pki, 2, e);
+    let cert = |cn: &str| IssuedCert {
+        identity: Identity {
+            profile: ProfileKind::Admin,
+            cn: cn.into(),
+            sans: vec![],
+            member: None,
+        },
+        issuer: IssuerId(1),
+        not_before_ms: T0,
+        not_after_ms: T0 + 30 * DAY,
+        renews: None,
+    };
+    assert!(run(&mut pki, enroll_op(2, None, 61, cert("mallory")), T0 + 1).is_err());
+    run(&mut pki, enroll_op(2, None, 61, cert("alice")), T0 + 1).unwrap();
+    assert!(pki.as_deref().unwrap().enrollments.is_empty());
+}
+
+/// H-25: a revoked token signer isn't in `certs`, so its revocation
+/// carries its issuer — the one that signed it, even after another took
+/// over — and that issuer's CRL lists it.
+#[test]
+fn h25_a_revoked_token_signer_is_on_its_issuers_crl() {
+    let mut pki = installed();
+    run(&mut pki, signer_op("SIGNER:40|ISSUER1", 40), T0).unwrap();
+    record(&mut pki, 50, node_cert(1, T0 + 30 * DAY));
+    run(
+        &mut pki,
+        PkiOp::AddIssuer {
+            id: IssuerId(2),
+            record: Box::new(issuer("ISSUER2", 3, T0 + 1460 * DAY)),
+            activate: true,
+        },
+        T0,
+    )
+    .unwrap();
+    for s in [40u8, 50] {
+        run(
+            &mut pki,
+            PkiOp::RevokeCert {
+                serial: Serial::from_be_bytes(&[s]),
+                reason: RevocationReason::KeyCompromise,
+            },
+            T0 + 1,
+        )
+        .unwrap();
+    }
+    let p = pki.as_deref().unwrap();
+    let signer = Serial::from_be_bytes(&[40]);
+    assert_eq!(p.revoked_certs[&signer].issuer, Some(IssuerId(1)));
+    let listed = |id| p.revoked_by(id).map(|(s, _)| s.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        listed(IssuerId(1)),
+        vec![signer, Serial::from_be_bytes(&[50])]
+    );
+    assert!(listed(IssuerId(2)).is_empty());
+}

@@ -1194,6 +1194,46 @@ pub struct LocalVm {
     pub vnc_port: Option<u16>,
 }
 
+/// H-22: domain XML handed to `virsh` by path. A fresh private directory
+/// (0700, random name) holds a file made with O_EXCL (0600), so nobody
+/// else on the host can read it, swap it or plant a link where it goes,
+/// and the domain's name never makes up a path. Both go when this drops,
+/// a cancelled call included.
+struct XmlFile {
+    // Field order: the file goes before its directory.
+    file: tempfile::NamedTempFile,
+    _dir: tempfile::TempDir,
+}
+
+impl XmlFile {
+    async fn new(xml: &str) -> Result<Self, VmError> {
+        let xml = xml.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+            // Not the umask's say: created with these modes.
+            let dir = tempfile::Builder::new()
+                .prefix("raidish-virsh-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let mut file = tempfile::Builder::new()
+                .suffix(".xml")
+                .permissions(std::fs::Permissions::from_mode(0o600))
+                .tempfile_in(dir.path())?;
+            file.write_all(xml.as_bytes())?;
+            file.flush()?;
+            Ok(XmlFile { file, _dir: dir })
+        })
+        .await
+        .map_err(|e| VmError::Host(format!("temporary XML file: {}", e)))?
+        .map_err(|e: std::io::Error| VmError::Host(format!("temporary XML file: {}", e)))
+    }
+
+    fn path(&self) -> String {
+        self.file.path().to_string_lossy().into_owned()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Virsh {
     pub bin: String,
@@ -1233,15 +1273,9 @@ impl Virsh {
     }
 
     /// Start `xml` as a transient domain.
-    pub async fn create(&self, name: &str, xml: &str) -> Result<(), VmError> {
-        let path =
-            std::env::temp_dir().join(format!("raidish-vm-{}-{}.xml", name, std::process::id()));
-        tokio::fs::write(&path, xml)
-            .await
-            .map_err(|e| VmError::Host(format!("{}: {}", path.display(), e)))?;
-        let r = self.run(&["create", &path.to_string_lossy()]).await;
-        let _ = tokio::fs::remove_file(&path).await;
-        r.map(|_| ())
+    pub async fn create(&self, _name: &str, xml: &str) -> Result<(), VmError> {
+        let f = XmlFile::new(xml).await?;
+        self.run(&["create", &f.path()]).await.map(|_| ())
     }
 
     /// Whether domain `name` has a libvirt job under way (a migration):
@@ -1318,15 +1352,8 @@ impl Virsh {
             .as_deref()
             .ok_or_else(|| VmError::Host("no libvirt URI for the target".into()))?;
         let host = to.migrate_host.as_deref();
-        let path = std::env::temp_dir().join(format!(
-            "raidish-migrate-{}-{}.xml",
-            name,
-            std::process::id()
-        ));
-        tokio::fs::write(&path, xml)
-            .await
-            .map_err(|e| VmError::Host(format!("{}: {}", path.display(), e)))?;
-        let path_s = path.to_string_lossy().into_owned();
+        let f = XmlFile::new(xml).await?;
+        let path_s = f.path();
         let migrateuri = host.map(|h| {
             if h.contains(':') {
                 format!("tcp://[{}]", h)
@@ -1342,7 +1369,7 @@ impl Virsh {
             args.extend(["--migrateuri", m.as_str()]);
         }
         let r = tokio::time::timeout(timeout, self.run(&args)).await;
-        let _ = tokio::fs::remove_file(&path).await;
+        drop(f);
         match r {
             // libvirt's reason, without the command line.
             Ok(Err(VmError::Virsh { reason, .. })) => Err(VmError::Virsh {
@@ -1386,21 +1413,11 @@ impl Virsh {
 
     /// `virsh` with `xml` in a temporary file, as `args` then that file.
     async fn with_file(&self, args: &[&str], xml: &str) -> Result<String, VmError> {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "raidish-virsh-{}-{}.xml",
-            std::process::id(),
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        tokio::fs::write(&path, xml)
-            .await
-            .map_err(|e| VmError::Host(format!("{}: {}", path.display(), e)))?;
-        let p = path.to_string_lossy().into_owned();
+        let f = XmlFile::new(xml).await?;
+        let p = f.path();
         let mut a = args.to_vec();
         a.push(&p);
-        let r = self.run(&a).await;
-        let _ = tokio::fs::remove_file(&path).await;
-        r
+        self.run(&a).await
     }
 
     /// Whether this host can give a guest the CPU `cpu_xml` (a `<cpu>`

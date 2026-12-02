@@ -98,6 +98,15 @@ impl Agent {
             if self.bg.busy(a.name()) {
                 continue;
             }
+            // Stopping (see `drain`): nothing new starts here.
+            if self.stopping.is_some()
+                && matches!(
+                    a,
+                    plan::VolumeAction::Start { .. } | plan::VolumeAction::AddProxy { .. }
+                )
+            {
+                continue;
+            }
             match a {
                 plan::VolumeAction::HandOff { name, to } => {
                     if self.peer.is_none() {

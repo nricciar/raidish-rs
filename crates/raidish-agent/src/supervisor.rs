@@ -156,6 +156,34 @@ impl NodeSupervisor {
         Ok(self.writer.as_ref().unwrap())
     }
 
+    /// Stopping (MAINT-1), once nothing runs on the writer: give its
+    /// lease and the node's back, rather than leave them to expire. What
+    /// the file API wrote through it is synced first, and the metaslabs it
+    /// borrowed are given back (not left for the committer to reclaim).
+    pub(crate) async fn release(&mut self) {
+        if let Some(w) = self.writer.take() {
+            *self.conf.files.write() = None;
+            self.writer_tx.send_replace(None);
+            let step = std::time::Duration::from_secs(10);
+            match tokio::time::timeout(step, w.fs.sync()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("agent: a last sync of the writer: {}", e),
+                Err(_) => eprintln!("agent: a last sync of the writer: timed out"),
+            }
+            if tokio::time::timeout(step, w.fs.return_metaslabs())
+                .await
+                .is_err()
+            {
+                eprintln!("agent: giving the writer's metaslabs back: timed out");
+            }
+            w._lease.release().await;
+        }
+        if let Some((l, _)) = self.node_lease.take() {
+            l.release().await;
+        }
+        self.placing_tx.send_replace(false);
+    }
+
     async fn open_writer(&self) -> Result<NodeWriter, String> {
         let c = &self.conf;
         let resource = LeaseResource::writer(&c.node);

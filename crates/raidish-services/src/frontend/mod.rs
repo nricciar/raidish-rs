@@ -431,20 +431,20 @@ impl<R: Mutable> Frontend<R> {
             Err(_) => return,
         };
         // Forwarded by a node, for the client it's forwarding.
-        let role = match forwarded {
+        let role = match &forwarded {
             Some(_) if peer != Role::Node => return,
-            Some(r) => r,
+            Some((_, r)) => *r,
             None => peer,
         };
-        // The etcd dataset on this port.
-        let Some(name) = self
-            .routing
-            .read()
-            .routes
-            .iter()
-            .find(|(_, r)| r.format == DatasetFormat::Etcd && r.port == Some(port))
-            .map(|(n, _)| n.clone())
-        else {
+        // The etcd dataset: the one the forwarding node named (H-24: its
+        // routes and ours may disagree for a moment about which dataset
+        // has this port), else the one on this port.
+        let name = etcd_dataset(
+            &self.routing.read().routes,
+            port,
+            forwarded.as_ref().map(|(d, _)| d.as_str()),
+        );
+        let Some(name) = name else {
             return;
         };
         let owner = match self.locate(
@@ -693,12 +693,32 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
     }
 }
 
-/// Read a connection's start: the forwarding line (and the role it
-/// names), or the client's own first bytes (given back). Clients speak
-/// first (HTTP/2's preface is longer than the preamble).
+/// The etcd dataset a connection to `port` is for: the one a forwarding
+/// node named (`forwarded`), if it is an etcd dataset here too, else the
+/// one on `port`.
+fn etcd_dataset(
+    routes: &BTreeMap<String, Route>,
+    port: u16,
+    forwarded: Option<&str>,
+) -> Option<String> {
+    match forwarded {
+        Some(d) => routes
+            .get(d)
+            .is_some_and(|r| r.format == DatasetFormat::Etcd)
+            .then(|| d.to_string()),
+        None => routes
+            .iter()
+            .find(|(_, r)| r.format == DatasetFormat::Etcd && r.port == Some(port))
+            .map(|(n, _)| n.clone()),
+    }
+}
+
+/// Read a connection's start: the forwarding line (and the dataset and
+/// role it names), or the client's own first bytes (given back). Clients
+/// speak first (HTTP/2's preface is longer than the preamble).
 async fn read_preamble<S: AsyncRead + Unpin>(
     mut sock: S,
-) -> std::io::Result<(Prefixed<S>, Option<Role>)> {
+) -> std::io::Result<(Prefixed<S>, Option<(String, Role)>)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut buf = vec![0u8; FORWARD_PREAMBLE.len()];
     tokio::time::timeout_at(deadline, sock.read_exact(&mut buf))
@@ -742,20 +762,20 @@ async fn read_preamble<S: AsyncRead + Unpin>(
             return Err(std::io::ErrorKind::InvalidData.into());
         }
     }
-    let line = String::from_utf8_lossy(&line).into_owned();
-    let role: Role = line
-        .rsplit(' ')
-        .next()
-        .unwrap_or("")
-        .parse()
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let line = String::from_utf8(line).map_err(|_| bad())?;
+    let (dataset, role) = line.split_once(' ').ok_or_else(bad)?;
+    let role: Role = role.parse().map_err(|_| bad())?;
+    if dataset.is_empty() || dataset.contains(' ') {
+        return Err(bad());
+    }
     Ok((
         Prefixed {
             pre: Vec::new(),
             pos: 0,
             inner: sock,
         },
-        Some(role),
+        Some((dataset.to_string(), role)),
     ))
 }
 
@@ -823,9 +843,14 @@ pub mod testing {
                     role,
                     exp: None,
                     internal: false,
+                    cert: false,
                 },
             )
             .unwrap()
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/frontend_tests.rs"]
+mod tests;

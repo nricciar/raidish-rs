@@ -164,6 +164,7 @@ fn revoking_the_signer_or_the_token_refuses_it() {
         reason: RevocationReason::KeyCompromise,
         at_ms: 1,
         expires_ms: None,
+        issuer: None,
     };
     // Enough of a CA state for the trust to read its revocations.
     let mut pki: raidish_types::pki::PkiState = serde_json::from_value(serde_json::json!({

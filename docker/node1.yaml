@@ -10,6 +10,8 @@ cluster:
 # Export volumes, but don't attach kernel devices (unprivileged containers).
 automount:
   helper: none
+  # A stop moves what runs here off first, for up to this long (MAINT-1).
+  drain_timeout_secs: 30
   # Reachable from the compose network (the nfs-client container).
   bind: 0.0.0.0
 # This node's certificate, from the cluster CA (ca init / join, see docker-compose.yml).

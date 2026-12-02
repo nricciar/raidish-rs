@@ -81,6 +81,16 @@ where
         FORWARDED_HEADER,
         hyper::header::HeaderValue::from_static("1"),
     );
+    // HTTP/1 has no `:authority`: an HTTP/2 client's goes in `Host`
+    // (H-24), which SigV4 signs. Before the URI is cut to its path.
+    if !req.headers().contains_key(hyper::header::HOST)
+        && let Some(v) = req
+            .uri()
+            .authority()
+            .and_then(|a| hyper::header::HeaderValue::from_str(a.as_str()).ok())
+    {
+        req.headers_mut().insert(hyper::header::HOST, v);
+    }
     // The request line carries just the path (the Host header is kept).
     let pq = req
         .uri()

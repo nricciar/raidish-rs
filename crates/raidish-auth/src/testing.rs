@@ -202,3 +202,61 @@ pub async fn spawn_on(
     tokio::spawn(crate::http::serve(listener, tls, app, shutdown));
     Ok(())
 }
+
+/// A cluster PKI state that revokes the certificates `serials` (and
+/// nothing else; its anchor and seal are placeholders): for feeding a
+/// `crate::trust::Trust`.
+pub fn pki_revoking(serials: &[raidish_types::pki::Serial]) -> raidish_types::pki::PkiState {
+    use raidish_types::pki::*;
+    use std::collections::BTreeMap;
+    let blob = || SealedBlob {
+        v: 1,
+        nonce: [0; 12],
+        ct: vec![],
+    };
+    PkiState {
+        anchor: TrustAnchor {
+            cert_pem: "ROOT".into(),
+            fingerprint: CertFingerprint([1; 32]),
+            sealed_key: None,
+        },
+        issuers: BTreeMap::new(),
+        token_signer: None,
+        seal: SealConfig {
+            cluster_id: [7; 16],
+            slots: vec![KeySlot {
+                id: "recovery".into(),
+                label: "recovery key".into(),
+                kind: SlotKind::RecoveryKey(KdfParams {
+                    salt: [0; 16],
+                    m_kib: 8,
+                    t: 1,
+                    p: 1,
+                }),
+                wrapped_dek: blob(),
+            }],
+            epoch: 0,
+        },
+        certs: BTreeMap::new(),
+        revoked_certs: serials
+            .iter()
+            .map(|s| {
+                (
+                    s.clone(),
+                    Revocation {
+                        reason: RevocationReason::KeyCompromise,
+                        at_ms: 1,
+                        expires_ms: None,
+                        issuer: None,
+                    },
+                )
+            })
+            .collect(),
+        revoked_tokens: BTreeMap::new(),
+        enrollments: BTreeMap::new(),
+        profiles: BTreeMap::new(),
+        crl: None,
+        root_crl: None,
+        generation: 1,
+    }
+}

@@ -123,6 +123,13 @@ pub async fn listen(
         },
     )
     .map_err(|e| format!("ca: {}", e))?;
+    // A stop (SIGTERM) goes in order (MAINT-1): the agent drains this node
+    // and stops what's left, then the committer gives the pool back, then
+    // the API stops and Raft with it. Until the agent's done, the API
+    // serves on: the handoffs and the cluster need it.
+    let (stopping, stop_rx) = tokio::sync::watch::channel(false);
+    let mut agent_task = None;
+    let mut committer_task = None;
     let slot: crate::committer::CommitterSlot = Default::default();
     let agent_state: crate::agent::AgentState = Default::default();
     let files: crate::files_api::WriterSlot = Default::default();
@@ -202,14 +209,17 @@ pub async fn listen(
             opts,
         };
         if !no_committer {
-            tokio::spawn(crate::committer::run(
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(crate::committer::run(
                 slot.clone(),
                 node.clone(),
                 access.clone(),
                 cluster::lease::LeaseClient::local(node.clone()),
                 name.clone(),
                 events.clone(),
+                rx,
             ));
+            committer_task = Some((tx, task));
         }
         let mut agent = crate::agent::Agent::new(
             name.clone(),
@@ -220,7 +230,7 @@ pub async fn listen(
             agent_state.clone(),
             files.clone(),
         );
-        agent = agent.with_events(events.clone());
+        agent = agent.with_events(events.clone()).with_stop(stop_rx.clone());
         if let Some(vms) = &vms {
             agent = agent.with_vms(vms.clone());
         }
@@ -264,7 +274,7 @@ pub async fn listen(
             }
             agent = agent.with_frontend(fe);
         }
-        tokio::spawn(agent.run());
+        agent_task = Some(tokio::spawn(agent.run()));
         if let Some(nfs) = &config.nfs {
             let slot = files.clone();
             let leases = cluster::lease::LeaseClient::local(node.clone());
@@ -300,6 +310,27 @@ pub async fn listen(
         warn_expiry(t);
     }
     println!("dashboard: {}://localhost:{}/", crate::tls::scheme(), port);
+    // The agent's drain, plus time for it to stop what's left.
+    let agent_limit = config.automount.drain_timeout() + std::time::Duration::from_secs(90);
+    let shutdown = async move {
+        api::stop_signal().await;
+        let _ = stopping.send(true);
+        if let Some(task) = agent_task
+            && tokio::time::timeout(agent_limit, task).await.is_err()
+        {
+            eprintln!(
+                "agent: didn't stop in {}s; stopping anyway",
+                agent_limit.as_secs()
+            );
+        }
+        if let Some((tx, task)) = committer_task {
+            let _ = tx.send(true);
+            let limit = std::time::Duration::from_secs(15);
+            if tokio::time::timeout(limit, task).await.is_err() {
+                eprintln!("committer: didn't stop in time; stopping anyway");
+            }
+        }
+    };
     api::listen(
         disks,
         pool,
@@ -318,6 +349,7 @@ pub async fn listen(
         facts,
         events,
         ca,
+        shutdown,
     )
     .await;
     Ok(())

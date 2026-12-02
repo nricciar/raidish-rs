@@ -374,6 +374,21 @@ impl PoolAdmin for CommitClient {
             .await
     }
 
+    async fn set_props_if(
+        &self,
+        name: &DatasetName,
+        expect: &DatasetProps,
+        props: &DatasetProps,
+    ) -> Result<(), CommitError> {
+        let path = format!("/api/v1/pool/volumes/{}/props/swap", name);
+        let body = PropsSwap {
+            expect: expect.clone(),
+            props: props.clone(),
+        };
+        self.call(reqwest::Method::PUT, &path, Some(&body), Some(10))
+            .await
+    }
+
     async fn snapshots(&self, name: &DatasetName) -> Result<Vec<SnapshotInfo>, CommitError> {
         let path = format!("/api/v1/pool/volumes/{}/snapshots", name);
         self.call(reqwest::Method::GET, &path, None::<&()>, Some(10))

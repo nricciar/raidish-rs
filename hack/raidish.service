@@ -11,7 +11,9 @@ ExecStartPre=/bin/sh -c '[ -e /var/lib/raidish/disk ] || truncate -s 6G /var/lib
 ExecStart=/usr/local/bin/raidish -c /etc/raidish/raidish.yaml listen --port 8881
 Restart=on-failure
 RestartSec=5s
-TimeoutStopSec=60s
+# A stop drains the node first (automount.drain_timeout_secs, default 60s),
+# then stops what's left: keep this well above the drain timeout.
+TimeoutStopSec=180s
 LimitNOFILE=65536
 
 [Install]

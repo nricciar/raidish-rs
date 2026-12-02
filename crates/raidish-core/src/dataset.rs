@@ -525,9 +525,30 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         name: &DatasetName,
         props: DatasetProps,
     ) -> Result<(), FileSystemError> {
+        self.set_dataset_props_if(name, None, props).await
+    }
+
+    /// `set_dataset_props`, only if its settings are still `expect` (None:
+    /// whatever they are): Conflict otherwise. Compared under the commit
+    /// lock, so a read-modify-write by two callers at once can't lose one
+    /// of them (H-17).
+    pub async fn set_dataset_props_if(
+        &self,
+        name: &DatasetName,
+        expect: Option<&DatasetProps>,
+        props: DatasetProps,
+    ) -> Result<(), FileSystemError> {
         let mut tx = self.begin_tx().await;
         let tx = &mut tx;
         let vol = self.open_dataset(name).await?;
+        if let Some(e) = expect
+            && *vol.props.lock() != *e
+        {
+            return Err(FileSystemError::Conflict(format!(
+                "dataset '{}' settings changed meanwhile",
+                name
+            )));
+        }
         let before = std::mem::replace(&mut *vol.props.lock(), props);
         {
             let vol = vol.clone();

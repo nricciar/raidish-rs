@@ -117,9 +117,10 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         .unwrap()
 }
 
-/// Equal, in time that doesn't depend on where they differ.
+/// Equal, in time that doesn't depend on where they differ (only on the
+/// lengths). `subtle`, rather than a loop the optimiser may shorten.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    subtle::ConstantTimeEq::ct_eq(a, b).into()
 }
 
 // ---- the cluster DEK's uses ----------------------------------------------------

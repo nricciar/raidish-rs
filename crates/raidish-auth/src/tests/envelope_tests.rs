@@ -190,3 +190,17 @@ fn a_node_key_opens_only_its_nodes_slots() {
     // A recovery key or passphrase opens no node-key slot.
     assert!(unwrap_dek(&slots[1..], &cluster, &Secret::parse(&rk).unwrap()).is_err());
 }
+
+/// H-25: `ct_eq` (now `subtle`'s) is plain equality in what it answers.
+#[test]
+fn h25_ct_eq_is_equality() {
+    assert!(ct_eq(b"", b""));
+    assert!(ct_eq(&[7; 32], &[7; 32]));
+    let mut b = [7u8; 32];
+    for i in [0, 15, 31] {
+        b[i] ^= 1;
+        assert!(!ct_eq(&[7; 32], &b), "differs at {}", i);
+        b[i] ^= 1;
+    }
+    assert!(!ct_eq(&[7; 32], &[7; 31]), "a prefix isn't equal");
+}

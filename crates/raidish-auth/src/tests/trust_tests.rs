@@ -106,6 +106,7 @@ fn revocation() -> Revocation {
         reason: RevocationReason::KeyCompromise,
         at_ms: 1,
         expires_ms: None,
+        issuer: None,
     }
 }
 
@@ -296,4 +297,201 @@ async fn a_split_stream_wakes_its_parked_reader_after_another_task_wrote() {
         .expect("the parked reader is woken")
         .unwrap();
     assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::ConnectionAborted);
+}
+
+fn short_leaf(signer: &Signer, cn: &str, life_s: u64) -> Vec<u8> {
+    let (_key, csr) = generate_csr("ignored").unwrap();
+    let issued = signer
+        .sign(
+            &csr,
+            &LeafSpec {
+                profile: ProfileKind::Admin,
+                cn: cn.into(),
+                sans: vec![],
+                days: 30,
+                life_s: Some(life_s),
+            },
+        )
+        .unwrap();
+    first_der(&issued.cert_pem).unwrap().to_vec()
+}
+
+/// H-23: a connection outliving its certificate is ended when it expires,
+/// and an expired one can't register at all.
+#[tokio::test]
+async fn h23_a_connection_ends_when_its_certificate_expires() {
+    let ca = ca();
+    let der = short_leaf(&ca.issuer, "brief", 2);
+    let trust = Trust::new(vec![]);
+    let p = trust.connections().register(der.clone().into()).unwrap();
+    let long = trust
+        .connections()
+        .register(leaf(&ca.issuer, "lasting").into())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), p.closed())
+        .await
+        .expect("closed at its not_after");
+    assert!(!long.lifeline().is_closed());
+    let Err(e) = trust.connections().register(der.into()) else {
+        panic!("expired: refused");
+    };
+    assert!(e.contains("expired"), "{}", e);
+}
+
+/// H-23: a revocation applied between the handshake (which checked the
+/// certificate) and the registration found nothing to close; the
+/// registration checks again once it is in.
+#[test]
+fn h23_a_certificate_revoked_before_it_registers_is_refused() {
+    let ca = ca();
+    let der = leaf(&ca.issuer, "late");
+    let trust = Trust::new(vec![]);
+    let mut pki = state(&ca);
+    pki.revoked_certs
+        .insert(facts(&der).unwrap().serial, revocation());
+    trust.observe_pki(Some(&pki));
+    let serial = facts(&der).unwrap().serial;
+    let Err(e) = trust.connections().register(der.into()) else {
+        panic!("revoked: refused");
+    };
+    assert!(e.contains("revoked"), "{}", e);
+    assert_eq!(
+        trust.connections().count(&serial),
+        0,
+        "and not left registered"
+    );
+}
+
+/// H-23: a stream opened with a token is ended when the token is revoked
+/// or expires, and a revoked or expired one can't open one.
+#[tokio::test]
+async fn h23_a_tokens_streams_end_when_it_is_revoked_or_expires() {
+    let ca = ca();
+    let trust = Trust::new(vec![]);
+    let conns = trust.connections();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let a = conns.register_token("00000000000000aa", None).unwrap();
+    let b = conns.register_token("00000000000000bb", None).unwrap();
+    let brief = conns
+        .register_token("00000000000000cc", Some(now + 2))
+        .unwrap();
+    assert_eq!(conns.count_token("00000000000000aa"), 1);
+    let mut pki = state(&ca);
+    pki.revoked_tokens
+        .insert(TokenId::parse("00000000000000aa").unwrap(), revocation());
+    trust.observe_pki(Some(&pki));
+    tokio::time::timeout(Duration::from_secs(1), a.closed())
+        .await
+        .expect("a's stream is closed");
+    assert!(!b.is_closed(), "b's stays open");
+    tokio::time::timeout(Duration::from_secs(5), brief.closed())
+        .await
+        .expect("closed at its exp");
+    assert!(conns.register_token("00000000000000aa", None).is_err());
+    assert!(
+        conns
+            .register_token("00000000000000dd", Some(now - 1))
+            .is_err()
+    );
+    drop(a);
+    assert_eq!(conns.count_token("00000000000000aa"), 0);
+}
+
+/// H-23: each request on a connection checks its certificate's dates, not
+/// just the handshake; the caller's expiry is the certificate's.
+#[tokio::test]
+async fn h23_a_request_after_the_certificate_expired_is_refused() {
+    use axum::extract::FromRequestParts;
+    let ca = ca();
+    let trust = Trust::new(vec![]);
+    let v = crate::auth::Verifier::new(crate::ca::pem_certs(&ca.root_pem).unwrap(), vec![])
+        .unwrap()
+        .with_trust(trust.clone());
+    let state = Arc::new(crate::auth::AuthState(Some(v)));
+    let der = short_leaf(&ca.issuer, "brief", 2);
+    let peer = trust.connections().register(der.into()).unwrap();
+    let ask = || {
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        parts.extensions.insert(state.clone());
+        parts.extensions.insert(peer.clone());
+        parts
+    };
+    let who = crate::auth::Authed::from_request_parts(&mut ask(), &())
+        .await
+        .unwrap();
+    assert!(
+        who.exp.is_some(),
+        "a certificate caller's expiry is its not_after"
+    );
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let Err((code, why)) = crate::auth::Authed::from_request_parts(&mut ask(), &()).await else {
+        panic!("expired: refused");
+    };
+    assert_eq!(code, axum::http::StatusCode::UNAUTHORIZED);
+    assert!(why.contains("expired"), "{}", why);
+}
+
+/// H-24: an S3/SQS key made with a certificate names it by
+/// `cert_key_id`; revoking the certificate, or the issuer of a recorded
+/// one, revokes the key.
+#[test]
+fn h24_a_certificates_keys_are_revoked_with_it_or_its_issuer() {
+    let ca = ca();
+    let (pem2, key2) = create_issuer("issuer 2", &ca.root_pem, &ca.root_key, 730).unwrap();
+    let issuer2 = Signer::new(IssuerId(2), &pem2, &key2).unwrap();
+    let (a, b, c) = (
+        leaf(&ca.issuer, "a"),
+        leaf(&ca.issuer, "b"),
+        leaf(&issuer2, "c"),
+    );
+    let key = |d: &[u8]| cert_key_id(&facts(d).unwrap().serial);
+    assert_ne!(key(&a), key(&b));
+    let trust = Trust::new(vec![]);
+    let mut pki = state(&ca);
+    pki.issuers
+        .insert(IssuerId(2), record(&pem2, IssuerStatus::Active));
+    let f = facts(&c).unwrap();
+    pki.certs.insert(
+        f.serial.clone(),
+        raidish_types::pki::IssuedCert {
+            identity: raidish_types::pki::Identity {
+                cn: "c".into(),
+                profile: ProfileKind::Admin,
+                sans: vec![],
+                member: None,
+            },
+            issuer: IssuerId(2),
+            not_before_ms: f.not_before_ms,
+            not_after_ms: f.not_after_ms,
+            renews: None,
+        },
+    );
+    trust.observe_pki(Some(&pki));
+    assert!(![&a, &b, &c].iter().any(|d| trust.cert_key_revoked(&key(d))));
+    pki.revoked_certs
+        .insert(facts(&a).unwrap().serial, revocation());
+    pki.issuers.get_mut(&IssuerId(2)).unwrap().status = IssuerStatus::Revoked { at_ms: 2 };
+    trust.observe_pki(Some(&pki));
+    assert!(trust.cert_key_revoked(&key(&a)), "its certificate revoked");
+    assert!(trust.cert_key_revoked(&key(&c)), "its issuer revoked");
+    assert!(!trust.cert_key_revoked(&key(&b)));
+    assert!(!trust.token_revoked(&key(&a)), "not a token id");
+}
+
+/// H-23 (review): a certificate that never expires (RFC 5280's 9999-12-31,
+/// or anything from year 9000) gives its connections no expiry at all,
+/// like `auth::resolve`'s; a date past what the clock holds is no panic.
+#[test]
+fn h23_a_certificate_that_never_expires_gives_no_expiry() {
+    use crate::http::cert_until;
+    assert_eq!(cert_until(253_402_300_799_000), None, "9999-12-31");
+    assert_eq!(cert_until(u64::MAX), None);
+    let soon = 4_000_000_000_000;
+    assert_eq!(
+        cert_until(soon),
+        Some(std::time::UNIX_EPOCH + Duration::from_millis(soon))
+    );
 }

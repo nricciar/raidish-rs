@@ -38,6 +38,16 @@ pub(crate) struct Served {
     pub(crate) running: BTreeMap<DatasetName, RunningService>,
 }
 
+/// What the agent asks of the services' task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Run,
+    /// The node is stopping: what may run elsewhere goes (see `drain`).
+    Drain,
+    /// Stop everything here cleanly, and end.
+    Stop,
+}
+
 /// The services' task: see the module docs.
 pub(crate) struct ServiceController {
     served: Served,
@@ -51,6 +61,8 @@ pub(crate) struct ServiceController {
     placing: watch::Receiver<bool>,
     /// Poked when a service's lease is lost.
     wake: Arc<Notify>,
+    /// What the agent asks of it.
+    phase: watch::Receiver<Phase>,
 }
 
 impl std::ops::Deref for ServiceController {
@@ -67,7 +79,11 @@ impl std::ops::DerefMut for ServiceController {
 }
 
 impl ServiceController {
-    pub(crate) fn new(agent: &Agent, frontend: Arc<Frontend>) -> Self {
+    pub(crate) fn new(
+        agent: &Agent,
+        frontend: Arc<Frontend>,
+        phase: watch::Receiver<Phase>,
+    ) -> Self {
         ServiceController {
             served: Served {
                 node: agent.node.clone(),
@@ -83,16 +99,26 @@ impl ServiceController {
             writers: agent.sup.writers(),
             placing: agent.sup.placing(),
             wake: Arc::new(Notify::new()),
+            phase,
         }
     }
 
-    /// Every `TICK`, or once the writer changes or a lease is lost.
+    /// Every `TICK`, or once the writer changes or a lease is lost; until
+    /// asked to stop (`Phase::Stop`).
     pub(crate) async fn run(mut self) {
         loop {
+            if *self.phase.borrow() == Phase::Stop {
+                let names: Vec<DatasetName> = self.running.keys().cloned().collect();
+                for name in names {
+                    self.stop(&name, true).await;
+                }
+                return;
+            }
             self.tick().await;
             tokio::select! {
                 _ = tokio::time::sleep(TICK) => {}
                 _ = self.wake.notified() => {}
+                _ = self.phase.changed() => {}
                 changed = self.writers.changed() => {
                     if changed.is_err() {
                         return; // the agent is gone
@@ -179,6 +205,13 @@ impl ServiceController {
             })
             .collect();
         let serving: BTreeSet<String> = nodes.keys().cloned().collect();
+        let avoid: BTreeSet<String> = state.cordoned.keys().cloned().collect();
+        // Draining (in maintenance that drains, or stopping): what may run
+        // elsewhere goes there (MAINT-2).
+        let draining = *self.phase.borrow() != Phase::Run
+            || state
+                .cordon(&self.node)
+                .is_some_and(crate::cluster::state::Cordon::drains);
         let mut routes = BTreeMap::new();
         let mut wanted = BTreeMap::new();
         for d in datasets.iter().filter(|d| d.format.is_service()) {
@@ -200,7 +233,14 @@ impl ServiceController {
                     owner,
                 },
             );
-            let target = place_on(&d.props, holder.and_then(|h| h.node.as_deref()), &serving);
+            let target = service_target(
+                &d.props,
+                holder.and_then(|h| h.node.as_deref()),
+                &self.node,
+                &serving,
+                &avoid,
+                draining,
+            );
             if target.as_deref() == Some(&self.node) {
                 wanted.insert(d.name.clone(), (d.format, holder.is_some()));
             }
@@ -310,6 +350,38 @@ impl ServiceController {
         );
         Ok(())
     }
+}
+
+/// Where a service dataset (settings `props`, its lease's `holder`) runs,
+/// as node `me` sees it: as placed (`place_on`), except that while `me`
+/// drains, what runs on it goes elsewhere if anywhere will take it.
+pub(crate) fn service_target(
+    props: &crate::inode::DatasetProps,
+    holder: Option<&str>,
+    me: &str,
+    serving: &BTreeSet<String>,
+    avoid: &BTreeSet<String>,
+    draining: bool,
+) -> Option<String> {
+    let mut avoid = avoid.clone();
+    if draining {
+        avoid.insert(me.to_string());
+    }
+    let target = place_on(props, holder, serving, &avoid);
+    if !(draining && target.as_deref() == Some(me)) {
+        return target;
+    }
+    // Where it would go were this node gone. A service dataset has no
+    // `automount` (it isn't a block volume), so it's `place_on`, not
+    // `elsewhere` (which goes through `place`).
+    let others: BTreeSet<String> = serving.iter().filter(|n| *n != me).cloned().collect();
+    let props = crate::inode::DatasetProps {
+        move_to: None,
+        ..props.clone()
+    };
+    place_on(&props, None, &others, &avoid)
+        .filter(|n| !avoid.contains(n))
+        .or(target)
 }
 
 impl Served {

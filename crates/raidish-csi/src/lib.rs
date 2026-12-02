@@ -24,6 +24,11 @@
 //!   (`volumeMode: Block`) skips staging: NodePublishVolume bind-mounts the
 //!   device itself onto the file kubelet hands it.
 //!
+//! Publishing changes a volume's settings by compare-and-set
+//! (`PoolAdmin::set_props_if`): two publishes at once (to two nodes, or a
+//! publish and an unpublish) can't both win on settings each read before
+//! the other wrote. The loser reads again and decides again.
+//!
 //! A filesystem volume is single-node (ReadWriteOnce / ReadWriteOncePod):
 //! Kubernetes' attach/detach controller won't publish one to a second node
 //! while it's still published to another, and the `ds/` lease would refuse
@@ -78,6 +83,9 @@ const DEFAULT_SIZE: u64 = 1 << 30;
 const ATTACH_WAIT: Duration = Duration::from_secs(90);
 /// How long ControllerUnpublishVolume waits for the volume to stop.
 const RELEASE_WAIT: Duration = Duration::from_secs(45);
+/// How many times a publish reads and decides again when the volume's
+/// settings changed under it.
+const CAS_TRIES: usize = 5;
 
 type Rpc<T> = Result<Response<T>, Status>;
 
@@ -91,6 +99,105 @@ struct Driver {
     /// This node's `listen` API (its agent's status).
     agent: String,
     http: reqwest::Client,
+    /// Per volume, held across a stage or unstage: kubelet may retry one
+    /// while the first still runs, and two `blkid`/`mkfs` at once on a new
+    /// volume could format it twice (the second over the first's mount).
+    stage: VolumeLocks,
+}
+
+/// A lock per volume (see `Driver::stage`).
+#[derive(Clone, Default)]
+struct VolumeLocks(
+    std::sync::Arc<parking_lot::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>>,
+);
+
+impl VolumeLocks {
+    async fn lock(&self, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let m = self.0.lock().entry(name.to_string()).or_default().clone();
+        m.lock_owned().await
+    }
+}
+
+/// Whether `e` says the settings changed since they were read (a
+/// `set_props_if` lost): read again, decide again.
+fn changed(e: &CommitError) -> bool {
+    e.kind() == crate::types::ErrorKind::Conflict
+}
+
+/// `mount` arguments: `fs` (None: a bind mount, its kind in `opts`), the
+/// options, then `--` so a source or target can't be taken for an option.
+fn mount_args<'a>(
+    fs: Option<&'a str>,
+    opts: &'a str,
+    src: &'a str,
+    target: &'a str,
+) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    if let Some(fs) = fs {
+        args.extend(["-t", fs]);
+    }
+    if !opts.is_empty() {
+        args.extend(["-o", opts]);
+    }
+    args.extend(["--", src, target]);
+    args
+}
+
+/// What unpublishing a volume from `node` does, given its settings and
+/// the nodes it's attached to (as read now).
+#[derive(Debug, PartialEq, Eq)]
+struct Unpublish {
+    /// Attached there (a multi-node raw block volume): detach it from that
+    /// node only.
+    shared: bool,
+    /// Its last node (or its one node, or any node: `node` empty) and still
+    /// enabled: stop it.
+    disable: bool,
+}
+
+fn unpublish_plan(
+    props: &crate::inode::DatasetProps,
+    attached: &[String],
+    node: &str,
+) -> Unpublish {
+    let shared = attached.iter().any(|n| n == node);
+    let last = match shared {
+        true => attached.len() == 1,
+        false => attached.is_empty() && (node.is_empty() || props.nodes == [node]),
+    };
+    Unpublish {
+        shared,
+        disable: last && props.enabled,
+    }
+}
+
+/// `umount` arguments (with `--`, as `mount_args`).
+fn umount_args(path: &str) -> [&str; 2] {
+    ["--", path]
+}
+
+/// Whether node `node`'s agent still has volume `name` (written or proxied
+/// there), from the agents' statuses; None: no status from that node.
+fn still_on(statuses: &[crate::api_types::AgentStatus], node: &str, name: &str) -> Option<bool> {
+    statuses
+        .iter()
+        .find(|s| s.node == node)
+        .map(|s| s.volumes.iter().any(|v| v.name.as_str() == name))
+}
+
+/// Bind the driver's socket at `path`, readable and writable by its owner
+/// only (root: kubelet and the sidecars): bound under a temporary name,
+/// made 0600, then renamed into place, so it's never reachable with the
+/// umask's mode.
+fn bind_socket(path: &str) -> Result<tokio::net::UnixListener, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = format!("{}.{}.tmp", path, std::process::id());
+    let _ = std::fs::remove_file(&tmp);
+    let uds = tokio::net::UnixListener::bind(&tmp).map_err(|e| format!("{}: {}", tmp, e))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {}", tmp, e))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {}", path, e))?;
+    Ok(uds)
 }
 
 fn commit_status(e: CommitError) -> Status {
@@ -188,7 +295,9 @@ async fn is_mounted(path: &str) -> bool {
 
 async fn unmount(path: &str) -> Result<(), Status> {
     if is_mounted(path).await {
-        run("umount", &[path]).await.map_err(Status::internal)?;
+        run("umount", &umount_args(path))
+            .await
+            .map_err(Status::internal)?;
     }
     Ok(())
 }
@@ -262,12 +371,48 @@ impl Driver {
             props.enabled = true;
             props.move_to = None;
             println!("csi: publishing volume '{}' to {}", v.name, node);
-            self.committer
-                .set_props(&valid_name(&v.name)?, &props)
+            return self
+                .committer
+                .set_props_if(&valid_name(&v.name)?, &v.props, &props)
                 .await
-                .map_err(commit_status)?;
+                .map_err(|e| match changed(&e) {
+                    true => Status::aborted(e.to_string()),
+                    false => commit_status(e),
+                });
         }
         Ok(())
+    }
+
+    /// Whether node `node` still has volume `name` exported (written or
+    /// proxied), by its agent's status. A node that isn't live has nothing
+    /// running; one that is but whose agent doesn't answer still might.
+    async fn exported_on(&self, name: &crate::types::DatasetName, node: &str) -> bool {
+        let Ok(status) = self.leases().status().await else {
+            return true;
+        };
+        let now = crate::cluster::now_ms();
+        if !status.state.live_nodes(now).any(|(n, _)| n == node) {
+            return false;
+        }
+        let mut statuses = Vec::new();
+        for ep in &self.endpoints {
+            let s = async {
+                self.http
+                    .get(format!("{}/api/v1/agent/status", ep.trim_end_matches('/')))
+                    .send()
+                    .await?
+                    .json::<crate::api_types::AgentStatus>()
+                    .await
+            };
+            if let Ok(s) = s.await {
+                let found = s.node == node;
+                statuses.push(s);
+                if found {
+                    break;
+                }
+            }
+        }
+        still_on(&statuses, node, name.as_str()).unwrap_or(true)
     }
 
     async fn volume(
@@ -328,6 +473,61 @@ impl Driver {
             "volume '{}' isn't attached on {}: {}",
             name, self.node, last
         )))
+    }
+
+    /// One try at ControllerPublishVolume: Aborted if the volume's settings
+    /// changed since they were read (try again).
+    #[allow(clippy::result_large_err)] // tonic's Status, as everywhere here
+    async fn publish(
+        &self,
+        req: &pb::ControllerPublishVolumeRequest,
+        volume: &crate::types::DatasetName,
+    ) -> Result<(), Status> {
+        let Some(v) = self.volume(volume).await? else {
+            return Err(Status::not_found(format!("no volume '{}'", req.volume_id)));
+        };
+        if req.volume_capability.as_ref().is_some_and(multi_node) {
+            return self.publish_shared(&v, &req.node_id).await;
+        }
+        let attached = self.attached(volume).await?;
+        if !attached.is_empty() && attached != [req.node_id.clone()] {
+            return Err(Status::failed_precondition(format!(
+                "volume '{}' is published to {}",
+                req.volume_id,
+                attached.join(",")
+            )));
+        }
+        let mut props = v.props.clone();
+        let want = vec![req.node_id.clone()];
+        if props.enabled && props.automount == Some(Transport::Nvme) && props.nodes == want {
+            return Ok(()); // already
+        }
+        if props.enabled
+            && props.automount.is_some()
+            && !props.nodes.is_empty()
+            && props.nodes != want
+        {
+            return Err(Status::failed_precondition(format!(
+                "volume '{}' is published to {}",
+                req.volume_id,
+                props.nodes.join(",")
+            )));
+        }
+        props.nodes = want;
+        props.automount = Some(Transport::Nvme);
+        props.enabled = true;
+        props.move_to = None;
+        println!(
+            "csi: publishing volume '{}' to {}",
+            req.volume_id, req.node_id
+        );
+        self.committer
+            .set_props_if(volume, &v.props, &props)
+            .await
+            .map_err(|e| match changed(&e) {
+                true => Status::aborted(e.to_string()),
+                false => commit_status(e),
+            })
     }
 }
 
@@ -455,50 +655,17 @@ impl Controller for Driver {
         if let Some(cap) = &req.volume_capability {
             supported(cap).map_err(Status::invalid_argument)?;
         }
-        let Some(v) = self.volume(&volume).await? else {
-            return Err(Status::not_found(format!("no volume '{}'", req.volume_id)));
-        };
-        if req.volume_capability.as_ref().is_some_and(multi_node) {
-            self.publish_shared(&v, &req.node_id).await?;
-            return Ok(Response::new(Default::default()));
+        // Read, decide, write only if nothing changed meanwhile; else again.
+        for _ in 0..CAS_TRIES {
+            match self.publish(&req, &volume).await {
+                Err(e) if e.code() == tonic::Code::Aborted => continue,
+                r => return r.map(|()| Response::new(Default::default())),
+            }
         }
-        let attached = self.attached(&volume).await?;
-        if !attached.is_empty() && attached != [req.node_id.clone()] {
-            return Err(Status::failed_precondition(format!(
-                "volume '{}' is published to {}",
-                req.volume_id,
-                attached.join(",")
-            )));
-        }
-        let mut props = v.props.clone();
-        let want = vec![req.node_id.clone()];
-        if props.enabled && props.automount == Some(Transport::Nvme) && props.nodes == want {
-            return Ok(Response::new(Default::default())); // already
-        }
-        if props.enabled
-            && props.automount.is_some()
-            && !props.nodes.is_empty()
-            && props.nodes != want
-        {
-            return Err(Status::failed_precondition(format!(
-                "volume '{}' is published to {}",
-                req.volume_id,
-                props.nodes.join(",")
-            )));
-        }
-        props.nodes = want;
-        props.automount = Some(Transport::Nvme);
-        props.enabled = true;
-        props.move_to = None;
-        println!(
-            "csi: publishing volume '{}' to {}",
-            req.volume_id, req.node_id
-        );
-        self.committer
-            .set_props(&volume, &props)
-            .await
-            .map_err(commit_status)?;
-        Ok(Response::new(Default::default()))
+        Err(Status::aborted(format!(
+            "volume '{}' kept changing while publishing it; try again",
+            req.volume_id
+        )))
     }
 
     async fn controller_unpublish_volume(
@@ -507,33 +674,46 @@ impl Controller for Driver {
     ) -> Rpc<pb::ControllerUnpublishVolumeResponse> {
         let req = req.into_inner();
         let volume = valid_name(&req.volume_id)?;
-        let Some(v) = self.volume(&volume).await? else {
-            return Ok(Response::new(Default::default())); // gone: nothing to undo
-        };
-        let attached = self.attached(&volume).await?;
-        let shared = attached.contains(&req.node_id);
-        // Unpublished from the last of several nodes, or from its one node.
-        let last = match shared {
-            true => attached.len() == 1,
-            false => {
-                attached.is_empty()
-                    && (req.node_id.is_empty() || v.props.nodes == [req.node_id.clone()])
+        // Read, decide, swap only if nothing changed meanwhile; else read
+        // and decide again (a publish to another node may have come in:
+        // then this isn't its last node any more, and it stays enabled).
+        let mut decided = None;
+        for _ in 0..CAS_TRIES {
+            let Some(v) = self.volume(&volume).await? else {
+                return Ok(Response::new(Default::default())); // gone: nothing to undo
+            };
+            let attached = self.attached(&volume).await?;
+            let plan = unpublish_plan(&v.props, &attached, &req.node_id);
+            if !plan.disable {
+                decided = Some(plan);
+                break;
             }
-        };
-        // Stopped before it's detached from its last node: detached first,
-        // it would fall back to its own placement and start somewhere.
-        if last && v.props.enabled {
-            let mut props = v.props.clone();
-            props.enabled = false;
+            // Stopped before it's detached from its last node: detached
+            // first, it would fall back to its own placement and start
+            // somewhere. Only `enabled` changes.
             println!(
                 "csi: unpublishing volume '{}' from {}",
                 req.volume_id, req.node_id
             );
-            self.committer
-                .set_props(&volume, &props)
-                .await
-                .map_err(commit_status)?;
+            let props = crate::inode::DatasetProps {
+                enabled: false,
+                ..v.props.clone()
+            };
+            match self.committer.set_props_if(&volume, &v.props, &props).await {
+                Ok(()) => {
+                    decided = Some(plan);
+                    break;
+                }
+                Err(e) if changed(&e) => continue,
+                Err(e) => return Err(commit_status(e)),
+            }
         }
+        let Some(Unpublish { shared, .. }) = decided else {
+            return Err(Status::aborted(format!(
+                "volume '{}' kept changing while unpublishing it; try again",
+                req.volume_id
+            )));
+        };
         // Still published elsewhere: if this node writes it, it hands it to
         // one of them.
         if shared {
@@ -543,20 +723,37 @@ impl Controller for Driver {
             );
             self.attach(&volume, &req.node_id, false).await?;
         }
-        // Done once nobody (or not that node) runs it any more.
+        // Done once nobody (or not that node) runs it any more, and once
+        // that node no longer exports it either (its proxy and device taken
+        // down): until then a pod there could still write through it. Asked
+        // by node, not by `shared`: a retry, after the detach went through,
+        // no longer finds it attached there, and still has to wait.
         let start = Instant::now();
         loop {
-            match self.holder(&volume).await? {
-                None => break,
-                Some(h) if !req.node_id.is_empty() && h != req.node_id => break,
-                Some(h) if start.elapsed() > RELEASE_WAIT => {
-                    return Err(Status::deadline_exceeded(format!(
-                        "volume '{}' still runs on {}",
-                        req.volume_id, h
-                    )));
+            let runs = match self.holder(&volume).await? {
+                None => None,
+                Some(h) if !req.node_id.is_empty() && h != req.node_id => None,
+                Some(h) => Some(h),
+            };
+            let left = match &runs {
+                Some(h) => Some(format!("still runs on {}", h)),
+                None if !req.node_id.is_empty()
+                    && self.exported_on(&volume, &req.node_id).await =>
+                {
+                    Some(format!("still exported on {}", req.node_id))
                 }
-                Some(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                None => None,
+            };
+            let Some(left) = left else {
+                break;
+            };
+            if start.elapsed() > RELEASE_WAIT {
+                return Err(Status::deadline_exceeded(format!(
+                    "volume '{}' {}",
+                    req.volume_id, left
+                )));
             }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
         Ok(Response::new(Default::default()))
     }
@@ -700,6 +897,7 @@ impl Node for Driver {
         if target.is_empty() {
             return Err(Status::invalid_argument("no staging path"));
         }
+        let _staging = self.stage.lock(volume.as_str()).await;
         let dev = self.wait_device(&volume).await?;
         // A raw block volume is used straight from the device (NodePublish).
         let Some(AccessType::Mount(m)) = &cap.access_type else {
@@ -772,13 +970,10 @@ impl Node for Driver {
             Err(e) => return Err(Status::internal(e)),
         }
         std::fs::create_dir_all(target).map_err(|e| Status::internal(e.to_string()))?;
-        let mut args = vec!["-t", fs];
         let opts = m.mount_flags.join(",");
-        if !opts.is_empty() {
-            args.extend(["-o", &opts]);
-        }
-        args.extend([dev.as_str(), target]);
-        run("mount", &args).await.map_err(Status::internal)?;
+        run("mount", &mount_args(Some(fs), &opts, &dev, target))
+            .await
+            .map_err(Status::internal)?;
         println!("csi: staged '{}' ({}) at {}", req.volume_id, dev, target);
         Ok(Response::new(pb::NodeStageVolumeResponse {}))
     }
@@ -788,6 +983,7 @@ impl Node for Driver {
         req: Request<pb::NodeUnstageVolumeRequest>,
     ) -> Rpc<pb::NodeUnstageVolumeResponse> {
         let req = req.into_inner();
+        let _staging = self.stage.lock(&req.volume_id).await;
         unmount(&req.staging_target_path).await?;
         println!("csi: unstaged '{}'", req.volume_id);
         Ok(Response::new(pb::NodeUnstageVolumeResponse {}))
@@ -834,7 +1030,7 @@ impl Node for Driver {
             }
         };
         let opts = if req.readonly { "bind,ro" } else { "bind" };
-        run("mount", &["-o", opts, &source, target])
+        run("mount", &mount_args(None, opts, &source, target))
             .await
             .map_err(Status::internal)?;
         println!("csi: published '{}' at {}", req.volume_id, target);
@@ -981,7 +1177,7 @@ pub async fn serve(
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
     }
     let _ = std::fs::remove_file(path);
-    let uds = tokio::net::UnixListener::bind(path).map_err(|e| format!("{}: {}", path, e))?;
+    let uds = bind_socket(path)?;
     let driver = Driver {
         node: node.clone(),
         committer: CommitClient::new(endpoints.clone()),
@@ -991,6 +1187,7 @@ pub async fn serve(
             .trim_end_matches('/')
             .to_string(),
         http: crate::tls::http_client(Some(Duration::from_secs(10)))?,
+        stage: VolumeLocks::default(),
     };
     println!("csi: {} on {} as {}", DRIVER_NAME, path, node);
     tonic::transport::Server::builder()

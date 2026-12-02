@@ -92,6 +92,7 @@ fn view(live: &[&str], vols: Vec<VolumeInfo>) -> Placement {
         state: ClusterState::default(),
         now: 1_000,
         live: live.iter().map(|s| s.to_string()).collect(),
+        avoid: Default::default(),
         peer_on: true,
         volumes: vols.into_iter().map(|v| (v.name.clone(), v)).collect(),
         vm: Default::default(),
@@ -516,4 +517,204 @@ fn a_running_vms_leaked_attachments_are_detached_unless_it_migrates() {
         },
     );
     assert_eq!(plan(&p, &book, &here, &v), vec![VmAction::Keep(vmn("web"))]);
+}
+
+// ---- maintenance (H-27: MAINT-1, MAINT-2) ----
+
+use crate::placement::{Drain, plan_drain};
+
+fn cordon(p: &mut Placement, nodes: &[&str]) {
+    p.avoid = nodes.iter().map(|s| s.to_string()).collect();
+}
+
+/// H-27: a cordoned node gets nothing new, but keeps what it runs; and a
+/// cordon never leaves a volume nowhere.
+#[test]
+fn h27_a_cordoned_node_gets_nothing_new_and_keeps_what_it_runs() {
+    let mut p = view(&[ME, "node-1"], vec![vol("a", &[]), vol("b", &[])]);
+    held(&mut p, "b", ME);
+    cordon(&mut p, &[ME]);
+    let here = Here::default().writes("b", Transport::Nvme);
+    assert!(
+        plan_volumes(&p, &here).is_empty(),
+        "a goes to node-1, b stays where it runs"
+    );
+    assert_eq!(
+        p.target(&dn("a"), &p.volume(&dn("a")).unwrap().props.clone())
+            .as_deref(),
+        Some("node-1")
+    );
+    // Nowhere else to go: here after all.
+    let mut p = view(&[ME], vec![vol("a", &[])]);
+    cordon(&mut p, &[ME]);
+    assert_eq!(
+        plan_volumes(&p, &Here::default()),
+        vec![VolumeAction::Start {
+            name: dn("a"),
+            transport: Transport::Nvme,
+            attach: true,
+        }]
+    );
+    // Nor is anything moved (`move_to`) onto a cordoned node.
+    let mut v = vol("c", &[]);
+    v.props.move_to = Some("node-1".into());
+    let mut p = view(&[ME, "node-1"], vec![v]);
+    held(&mut p, "c", ME);
+    cordon(&mut p, &["node-1"]);
+    assert!(plan_volumes(&p, &Here::default().writes("c", Transport::Nvme)).is_empty());
+}
+
+/// H-27: draining asks each volume written here to move to where it would
+/// go without this node, avoiding cordoned ones; what's asked already is
+/// moving; what may run nowhere else is stuck (and doesn't hold the drain
+/// up).
+#[test]
+fn h27_a_drain_moves_each_volume_to_a_node_not_cordoned() {
+    let mut moving = vol("m", &[]);
+    moving.props.move_to = Some("node-2".into());
+    let mut to_cordoned = vol("x", &[]);
+    to_cordoned.props.move_to = Some("node-1".into());
+    let mut p = view(
+        &[ME, "node-1", "node-2"],
+        vec![
+            vol("a", &[]),
+            vol("pinned", &[ME]),
+            moving,
+            to_cordoned,
+            vol("other", &[]),
+        ],
+    );
+    cordon(&mut p, &[ME, "node-1"]);
+    let here = Here::default()
+        .writes("a", Transport::Nvme)
+        .writes("pinned", Transport::Nvme)
+        .writes("m", Transport::Nvme)
+        .writes("x", Transport::Nvme);
+    let d = plan_drain(&p, &here, &BTreeMap::new());
+    assert_eq!(
+        d,
+        Drain {
+            moves: vec![(dn("a"), "node-2".into()), (dn("x"), "node-2".into())],
+            moving: vec![dn("m")],
+            stuck: vec![dn("pinned")],
+        }
+    );
+    assert!(!d.done());
+    // Only the stuck one left: done.
+    let here = Here::default().writes("pinned", Transport::Nvme);
+    let d = plan_drain(&p, &here, &BTreeMap::new());
+    assert!(d.done(), "{:?}", d);
+    // Every other node cordoned: nowhere to go either.
+    let mut p = view(&[ME, "node-1"], vec![vol("a", &[])]);
+    cordon(&mut p, &[ME, "node-1"]);
+    let d = plan_drain(
+        &p,
+        &Here::default().writes("a", Transport::Nvme),
+        &BTreeMap::new(),
+    );
+    assert_eq!(d.stuck, vec![dn("a")]);
+    // No other live node: nothing can move.
+    let p = view(&[ME], vec![vol("a", &[])]);
+    let d = plan_drain(
+        &p,
+        &Here::default().writes("a", Transport::Nvme),
+        &BTreeMap::new(),
+    );
+    assert_eq!(d.stuck, vec![dn("a")]);
+    assert!(d.done());
+}
+
+/// H-27 (review): a `move_to` placement would ignore (to a node the volume
+/// may not run on) isn't a move under way: it's asked again, to somewhere
+/// it may go, not waited on until the drain times out.
+#[test]
+fn h27_a_stale_move_to_is_asked_again() {
+    let mut stale = vol("stale", &[ME, "node-1"]);
+    stale.props.move_to = Some("node-2".into());
+    let mut ok = vol("ok", &[ME, "node-2"]);
+    ok.props.move_to = Some("node-2".into());
+    let mut p = view(&[ME, "node-1", "node-2"], vec![stale, ok]);
+    cordon(&mut p, &[ME]);
+    let here = Here::default()
+        .writes("stale", Transport::Nvme)
+        .writes("ok", Transport::Nvme);
+    let d = plan_drain(&p, &here, &BTreeMap::new());
+    assert_eq!(
+        d,
+        Drain {
+            moves: vec![(dn("stale"), "node-1".into())],
+            moving: vec![dn("ok")],
+            stuck: vec![],
+        }
+    );
+}
+
+/// H-27: a VM's disks move by its anchor (once, whichever disks run
+/// here): the VM and the rest follow it, live where they can.
+#[test]
+fn h27_a_drain_moves_a_vms_disks_by_its_anchor() {
+    let mut anchor = vol("vm-root", &[]);
+    anchor.props.automount = None; // a VM's: exported for qemu anyway
+    let p = view(&[ME, "node-1"], vec![anchor, vol("vm-data", &[])]);
+    let anchor_of: BTreeMap<DatasetName, DatasetName> = [
+        (dn("vm-root"), dn("vm-root")),
+        (dn("vm-data"), dn("vm-root")),
+    ]
+    .into();
+    let here = Here::default()
+        .writes("vm-root", Transport::Nbd)
+        .writes("vm-data", Transport::Nbd);
+    let d = plan_drain(&p, &here, &anchor_of);
+    assert_eq!(d.moves, vec![(dn("vm-root"), "node-1".into())]);
+    assert!(d.stuck.is_empty());
+}
+
+/// H-27: once a drain set `move_to`, the ordinary machinery hands the
+/// volume over (live, by peer I/O).
+#[test]
+fn h27_a_drained_volume_is_handed_over() {
+    let mut v = vol("a", &[]);
+    v.props.move_to = Some("node-1".into());
+    let mut p = view(&[ME, "node-1"], vec![v]);
+    held(&mut p, "a", ME);
+    cordon(&mut p, &[ME]);
+    assert_eq!(
+        plan_volumes(&p, &Here::default().writes("a", Transport::Nvme)),
+        vec![VolumeAction::HandOff {
+            name: dn("a"),
+            to: "node-1".into(),
+        }]
+    );
+}
+
+/// H-27: a draining node's service datasets go where another node will
+/// take them (and stay if none will); one not draining keeps them.
+#[test]
+fn h27_a_draining_nodes_services_go_elsewhere() {
+    use crate::services::service_target;
+    let serving: BTreeSet<String> = [ME, "node-1", "node-2"].map(String::from).into();
+    let cordoned: BTreeSet<String> = ["node-1".to_string()].into();
+    // A service dataset isn't a block volume: no automount.
+    let svc = |nodes: &[&str]| DatasetProps {
+        automount: None,
+        ..vol("s3", nodes).props
+    };
+    let props = svc(&[]);
+    let t = |draining, avoid: &BTreeSet<String>| {
+        service_target(&props, Some(ME), ME, &serving, avoid, draining)
+    };
+    assert_eq!(t(false, &cordoned).as_deref(), Some(ME), "held here: kept");
+    assert_eq!(
+        t(true, &cordoned).as_deref(),
+        Some("node-2"),
+        "not to cordoned node-1"
+    );
+    let all: BTreeSet<String> = ["node-1".to_string(), "node-2".to_string()].into();
+    assert_eq!(t(true, &all).as_deref(), Some(ME), "nowhere else: stays");
+    // Pinned here by its node list: stays.
+    let pinned = svc(&[ME]);
+    assert_eq!(
+        service_target(&pinned, Some(ME), ME, &serving, &cordoned, true).as_deref(),
+        Some(ME)
+    );
 }

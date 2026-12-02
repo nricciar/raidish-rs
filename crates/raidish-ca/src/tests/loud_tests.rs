@@ -63,6 +63,7 @@ fn a_members_latest_live_node_cert_counts() {
             reason: RevocationReason::Superseded,
             at_ms: T0,
             expires_ms: None,
+            issuer: None,
         },
     );
     assert!(node_cert_due(&p, n1, T0).is_some());

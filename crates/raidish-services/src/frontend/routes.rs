@@ -7,7 +7,9 @@ use crate::cluster::Cluster;
 use crate::pki::Role;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode as Status;
-use raidish_auth::http::{Json, Refusal};
+use raidish_auth::http::{Json, Peer, Refusal};
+use raidish_auth::trust::cert_key_id;
+use raidish_types::pki::Serial;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -38,8 +40,14 @@ pub struct KeyResponse {
 
 type Res<T> = Result<T, (Status, String)>;
 
-/// Make the key `req` asks for, as `caller`.
-pub fn make_key(caller: &Principal, req: &KeyRequest, service_key: &[u8]) -> Res<KeyResponse> {
+/// Make the key `req` asks for, as `caller` (`cert`: the serial of the
+/// certificate it presented, if it came with one).
+pub fn make_key(
+    caller: &Principal,
+    cert: Option<&Serial>,
+    req: &KeyRequest,
+    service_key: &[u8],
+) -> Res<KeyResponse> {
     let bad = |m: String| (Status::BAD_REQUEST, m);
     let top = caller.role.min(Role::Admin);
     let role = match &req.role {
@@ -57,23 +65,40 @@ pub fn make_key(caller: &Principal, req: &KeyRequest, service_key: &[u8]) -> Res
     }
     let now = chrono::Utc::now().timestamp();
     let asked = match &req.expires {
-        Some(e) => Some(now + crate::pki::parse_duration(e).map_err(bad)?),
+        Some(e) => Some(
+            now.checked_add(crate::pki::parse_duration(e).map_err(bad)?)
+                .ok_or_else(|| bad(format!("expires '{}' is too far off", e)))?,
+        ),
         None => None,
     };
+    // A key's expiry is u32 seconds (`keys`): one later than that is
+    // clamped to it here, so what's answered is what the key says.
     let exp = match (asked, caller.exp) {
         (Some(a), Some(t)) => Some(a.min(t)),
         (a, t) => a.or(t),
-    };
-    // A token's keys carry its id: revoking the token revokes them.
-    let id = match &caller.via {
-        Via::Token(id) => id.clone(),
-        _ => keys::random_id(),
+    }
+    .map(|e| e.min(i64::from(u32::MAX)));
+    // A token's keys carry its id, a certificate's its serial (hashed):
+    // revoking either revokes them (H-24). Both expire with it (`exp`).
+    let (id, by_cert) = match &caller.via {
+        Via::Token(id) => (id.clone(), false),
+        Via::Cert => {
+            let serial = cert.ok_or_else(|| {
+                (
+                    Status::INTERNAL_SERVER_ERROR,
+                    "a certificate caller without its certificate".to_string(),
+                )
+            })?;
+            (cert_key_id(serial), true)
+        }
+        Via::Open => (keys::random_id(), false),
     };
     let key = AccessKey {
         id,
         role,
         exp,
         internal: false,
+        cert: by_cert,
     };
     let (access_key_id, secret_access_key) = keys::mint(service_key, &key).map_err(bad)?;
     Ok(KeyResponse {
@@ -89,6 +114,7 @@ pub async fn create_key(
     caller: Result<Authed, Refusal>,
     Extension(auth): Extension<Arc<AuthState>>,
     State(cluster): State<Arc<Cluster>>,
+    peer: Option<Extension<Peer>>,
     req: Json<KeyRequest>,
 ) -> Res<Json<KeyResponse>> {
     let Some(verifier) = &auth.0 else {
@@ -107,7 +133,8 @@ pub async fn create_key(
         .ensure_service_key()
         .await
         .map_err(|e| (Status::SERVICE_UNAVAILABLE, e))?;
-    make_key(&caller, &req, &service_key).map(Json)
+    let serial = peer.as_ref().map(|Extension(p)| p.serial());
+    make_key(&caller, serial, &req, &service_key).map(Json)
 }
 
 /// The routes, on this node's member.

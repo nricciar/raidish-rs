@@ -20,7 +20,7 @@ pub(crate) use raidish_vm::vm_store;
 pub mod events;
 pub mod object_lease;
 
-pub use crate::api_types::{CreateVolume, NewName};
+pub use crate::api_types::{CreateVolume, NewName, PropsSwap};
 use crate::cluster::lease::{HeldLease, LeaseClient};
 use crate::cluster::state::MetaslabGrant;
 use crate::cluster::state::{ClusterState, POOL, Response};
@@ -1206,6 +1206,17 @@ impl<D: PoolDevice> Committer<D> {
         name: &DatasetName,
         props: DatasetProps,
     ) -> Result<(), FileSystemError> {
+        self.set_props_if(name, None, props).await
+    }
+
+    /// `set_props`, only if the settings are still `expect` (Conflict
+    /// otherwise; see `FileSystem::set_dataset_props_if`).
+    pub async fn set_props_if(
+        &self,
+        name: &DatasetName,
+        expect: Option<&DatasetProps>,
+        props: DatasetProps,
+    ) -> Result<(), FileSystemError> {
         if let Ok(e) = self.fs.dataset_entry(name).await {
             if e.format.is_system() {
                 return Err(reserved(name));
@@ -1214,7 +1225,7 @@ impl<D: PoolDevice> Committer<D> {
                 self.check_etcd_port(name, &props).await?;
             }
         }
-        self.fs.set_dataset_props(name, props).await
+        self.fs.set_dataset_props_if(name, expect, props).await
     }
 
     /// Dataset `name`'s kind ("Volume"...) and settings, for describing a
@@ -1503,8 +1514,16 @@ pub async fn run(
     leases: LeaseClient,
     node: String,
     events: crate::events::EventSink,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
+    // Asked to stop (MAINT-1): once the agent here has let go of what it
+    // ran, the pool lease is given back rather than left to expire, so the
+    // next committer starts at once.
+    let stopped = |stop: &tokio::sync::watch::Receiver<bool>| *stop.borrow();
     loop {
+        if stopped(&stop) {
+            return;
+        }
         let held = match HeldLease::acquire(
             leases.clone(),
             POOL,
@@ -1514,7 +1533,10 @@ pub async fn run(
         {
             Ok(h) => Arc::new(h),
             Err(_) => {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = stop.changed() => {}
+                }
                 continue;
             }
         };
@@ -1535,7 +1557,10 @@ pub async fn run(
                 // Not formatted yet (or unreadable): let `format` have the lease.
                 eprintln!("committer: pool not available ({}); retrying", e);
                 held.release().await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = stop.changed() => {}
+                }
                 continue;
             }
         };
@@ -1551,12 +1576,20 @@ pub async fn run(
                 e
             );
             held.release().await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = stop.changed() => {}
+            }
             continue;
         }
-        // The read can take its whole timeout: the lease may have lapsed.
+        // The read can take its whole timeout: the lease may have lapsed,
+        // or a stop come meanwhile (then it's not taken up at all).
         if lost.load(Ordering::SeqCst) {
             continue;
+        }
+        if stopped(&stop) {
+            held.release().await;
+            return;
         }
         let committer = Arc::new(
             Committer::new(
@@ -1611,9 +1644,27 @@ pub async fn run(
                 }
                 Err(_) => {}
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = stop.changed() => {}
+            }
+            if stopped(&stop) {
+                break;
+            }
         }
         *slot.write().await = None;
+        if stopped(&stop) && !lost.load(Ordering::SeqCst) {
+            // What's under way finishes first (each request holds the
+            // committer), for a little while.
+            let until = tokio::time::Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&committer) > 1 && tokio::time::Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            monitor.abort();
+            held.release().await;
+            println!("committer: stopped; the pool lease is given back");
+            return;
+        }
         // It holds the pool (and its disk connections) for as long as it
         // runs, and this one may no longer write: the next term opens the
         // pool afresh with its own.

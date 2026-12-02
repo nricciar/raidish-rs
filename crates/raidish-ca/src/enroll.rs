@@ -156,16 +156,15 @@ impl CaService {
             pki.params(*profile).default_days,
             None,
         )?;
-        self.commit_at(
+        self.enroll_and_record(
             &pki,
-            PkiOp::ConsumeEnrollment {
-                id: req.id.clone(),
-                secret_sha256: hash,
-                member: None,
-            },
+            &req.id,
+            hash,
+            None,
+            &issued.serial,
+            crate::service::issued_cert(&signer, &identity, &issued, None),
         )
         .await?;
-        self.record(&pki, &signer, &identity, &issued, None).await?;
         println!(
             "ca: '{}' enrolled ({}, certificate {})",
             identity.cn, identity.profile, issued.serial

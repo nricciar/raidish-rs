@@ -334,6 +334,16 @@ enum ClusterCommands {
         #[arg(long, value_delimiter = ',', default_value = "")]
         nodes: Vec<String>,
     },
+    /// Put node `node` in maintenance: nothing new is placed on it; what
+    /// runs there stays.
+    Cordon { node: String },
+    /// Cordon node `node` and move what runs there off it (volumes handed
+    /// over, VMs migrated live where they can be, services restarted
+    /// elsewhere). What may run nowhere else stays.
+    Drain { node: String },
+    /// Take node `node` out of maintenance. What moved off stays where it
+    /// went.
+    Uncordon { node: String },
 }
 
 impl Commands {
@@ -688,6 +698,39 @@ pub async fn main() -> std::io::Result<()> {
                 match nodes.is_empty() {
                     true => println!("{}: placed as usual", volume),
                     false => println!("{}: attached to {}", volume, nodes.join(", ")),
+                }
+            }
+            ClusterCommands::Cordon { node }
+            | ClusterCommands::Drain { node }
+            | ClusterCommands::Uncordon { node } => {
+                let cordon = match command {
+                    ClusterCommands::Cordon { .. } => Some(cluster::state::Cordon::Cordon),
+                    ClusterCommands::Drain { .. } => Some(cluster::state::Cordon::Drain),
+                    _ => None,
+                };
+                let client = cluster::lease::LeaseClient::new(endpoints);
+                let status = client.status().await.unwrap_or_else(|e| fail(e));
+                let known = status
+                    .state
+                    .leases
+                    .contains_key(&crate::types::LeaseResource::node(node))
+                    || status.state.cordon(node).is_some();
+                if !known {
+                    fail(format!(
+                        "no node '{}' has run an agent in this cluster",
+                        node
+                    ));
+                }
+                let op = cluster::LeaseOp::Cordon {
+                    node: node.clone(),
+                    cordon,
+                };
+                match client.call(&op).await.unwrap_or_else(|e| fail(e)) {
+                    cluster::state::Response::Refused(e) => fail(e),
+                    _ => match cordon {
+                        Some(c) => println!("{}: {}", node, c),
+                        None => println!("{}: back in service", node),
+                    },
                 }
             }
         }
@@ -1638,6 +1681,9 @@ fn print_cluster_status(s: &cluster::Status) {
     }
     for (volume, nodes) in &s.state.attached {
         println!("attached {} to {}", volume, nodes.join(", "));
+    }
+    for (node, c) in &s.state.cordoned {
+        println!("maintenance {} {}", node, c);
     }
     for (vm, m) in &s.state.migrations {
         let vols: Vec<&str> = m.volumes.iter().map(|v| v.as_str()).collect();

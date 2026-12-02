@@ -203,7 +203,8 @@ impl CaService {
         let mut dek = None;
         if once.exists() {
             if opts.unseal_once {
-                let read = std::fs::read_to_string(&once);
+                // The DEK in hex: wiped once dealt with (H-25).
+                let read = std::fs::read_to_string(&once).map(Zeroizing::new);
                 // Gone whatever comes of it: it's only good once.
                 if let Err(e) = std::fs::remove_file(&once) {
                     warnings.push(format!("couldn't remove {}: {}", once.display(), e));
@@ -625,20 +626,15 @@ impl CaService {
             days,
             self.life_s(identity.profile),
         )?;
-        // At the epoch the MAC was checked at: after a `ca seal` or `ca
-        // rekey` this node hasn't applied yet, the token isn't used up (nor
-        // a replaced member's certificates revoked) for a certificate that
-        // then can't be recorded.
-        self.commit_at(
+        self.enroll_and_record(
             &pki,
-            PkiOp::ConsumeEnrollment {
-                id: req.id.clone(),
-                secret_sha256: hash,
-                member: Some(req.member),
-            },
+            &req.id,
+            hash,
+            Some(req.member),
+            &issued.serial,
+            issued_cert(&signer, &identity, &issued, None),
         )
         .await?;
-        self.record(&pki, &signer, &identity, &issued, None).await?;
         println!(
             "ca: {} joined as '{}' (certificate {})",
             req.member, identity.cn, issued.serial
@@ -706,13 +702,34 @@ impl CaService {
             pki,
             PkiOp::RecordIssued {
                 serial: issued.serial.clone(),
-                cert: IssuedCert {
-                    identity: identity.clone(),
-                    issuer: signer.id,
-                    not_before_ms: issued.not_before_ms,
-                    not_after_ms: issued.not_after_ms,
-                    renews,
-                },
+                cert: issued_cert(signer, identity, issued, renews),
+            },
+        )
+        .await
+    }
+
+    /// Use up enrollment `id` (its secret hashing to `hash`) and record the
+    /// certificate `serial`, `cert` for it, in one entry (H-25), at the epoch
+    /// `pki`'s MAC was checked at: after a `ca seal` or `ca rekey` this node
+    /// hasn't applied yet, neither happens (nor a replaced member's
+    /// certificates revoked).
+    pub(crate) async fn enroll_and_record(
+        &self,
+        pki: &PkiState,
+        id: &pki::TokenId,
+        hash: [u8; 32],
+        member: Option<NodeId>,
+        serial: &pki::Serial,
+        cert: IssuedCert,
+    ) -> Result<(), CaError> {
+        self.commit_at(
+            pki,
+            PkiOp::Enroll {
+                id: id.clone(),
+                secret_sha256: hash,
+                member,
+                serial: serial.clone(),
+                cert: Box::new(cert),
             },
         )
         .await
@@ -1134,5 +1151,21 @@ async fn hand_over(ca: std::sync::Weak<CaService>) {
         }
         drop(staged);
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// What's recorded of certificate `issued`.
+pub(crate) fn issued_cert(
+    signer: &Signer,
+    identity: &Identity,
+    issued: &raidish_auth::ca::Issued,
+    renews: Option<pki::Serial>,
+) -> IssuedCert {
+    IssuedCert {
+        identity: identity.clone(),
+        issuer: signer.id,
+        not_before_ms: issued.not_before_ms,
+        not_after_ms: issued.not_after_ms,
+        renews,
     }
 }

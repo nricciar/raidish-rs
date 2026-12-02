@@ -315,6 +315,12 @@ impl Verifier {
         self.trust.token_revoked(id)
     }
 
+    /// Whether the certificate behind a certificate's access key id
+    /// (`crate::trust::cert_key_id`) is revoked.
+    pub fn is_cert_key_revoked(&self, id: &str) -> bool {
+        self.trust.cert_key_revoked(id)
+    }
+
     /// A token's holder, if the token is good.
     pub fn verify_token(&self, token: &str) -> Result<Principal, String> {
         let t = parse_token(token)?;
@@ -415,6 +421,16 @@ fn resolve(parts: &Parts) -> Result<Principal, Refusal> {
             .check_leaf(peer.cert())
             .map_err(unauthorized)?;
         let info = pki::inspect_der(peer.cert()).map_err(unauthorized)?;
+        // H-23: the handshake checked its dates once; the connection may
+        // have outlived them since.
+        let exp = info.not_after.unix_timestamp();
+        let forever = info.never_expires();
+        if now() >= exp {
+            return Err(unauthorized(format!(
+                "client certificate expired {}",
+                info.expiry()
+            )));
+        }
         let role = info
             .role
             .ok_or_else(|| unauthorized("client certificate has no raidish role (OU)".into()))?;
@@ -422,7 +438,7 @@ fn resolve(parts: &Parts) -> Result<Principal, Refusal> {
             name: info.name,
             role,
             via: Via::Cert,
-            exp: None,
+            exp: (!forever).then_some(exp),
         });
     }
     match bearer(parts) {
@@ -461,6 +477,45 @@ impl<S: Send + Sync> FromRequestParts<S> for Authed {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refusal> {
         caller(parts).map(Authed)
+    }
+}
+
+/// What ends a stream (a WebSocket) upgraded off this request: its
+/// caller's certificate or token revoked, or expired (H-23). None without
+/// TLS. The handler holds it for the stream's life and stops when
+/// [`Lifeline::closed`](crate::http::Lifeline::closed) resolves.
+pub struct Stream(pub Option<crate::http::Lifeline>);
+
+impl<S: Send + Sync> FromRequestParts<S> for Stream {
+    type Rejection = Refusal;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Refusal> {
+        let who = caller(parts)?;
+        match &who.via {
+            Via::Open => Ok(Stream(None)),
+            Via::Cert => {
+                let peer = parts.extensions.get::<crate::http::Peer>().ok_or((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "a certificate caller without its connection".to_string(),
+                ))?;
+                Ok(Stream(Some(peer.lifeline().clone())))
+            }
+            Via::Token(id) => {
+                let state = parts.extensions.get::<Arc<AuthState>>();
+                let Some(verifier) = state.and_then(|s| s.0.as_ref()) else {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "a token caller without authentication configured".into(),
+                    ));
+                };
+                verifier
+                    .trust()
+                    .connections()
+                    .register_token(id, who.exp)
+                    .map(|l| Stream(Some(l)))
+                    .map_err(|e| (StatusCode::UNAUTHORIZED, e))
+            }
+        }
     }
 }
 

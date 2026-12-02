@@ -7,6 +7,11 @@ use crate::test_util::dsn;
 use raidish_core::role::WriterFs;
 use std::collections::BTreeSet;
 
+/// No node cordoned.
+fn none() -> std::collections::BTreeSet<String> {
+    Default::default()
+}
+
 fn props(nodes: &[&str]) -> DatasetProps {
     DatasetProps {
         nodes: nodes.iter().map(|s| s.to_string()).collect(),
@@ -25,16 +30,16 @@ fn live(nodes: &[&str]) -> BTreeSet<String> {
 fn first_live_node_of_the_list() {
     let p = props(&["node-1", "node-2"]);
     assert_eq!(
-        place(&p, None, &live(&["node-0", "node-1", "node-2"])).as_deref(),
+        place(&p, None, &live(&["node-0", "node-1", "node-2"]), &none()).as_deref(),
         Some("node-1")
     );
     // node-1 is down: the next one.
     assert_eq!(
-        place(&p, None, &live(&["node-0", "node-2"])).as_deref(),
+        place(&p, None, &live(&["node-0", "node-2"]), &none()).as_deref(),
         Some("node-2")
     );
     // None of the list is live: nowhere (not node-0).
-    assert_eq!(place(&p, None, &live(&["node-0"])), None);
+    assert_eq!(place(&p, None, &live(&["node-0"]), &none()), None);
 }
 
 #[test]
@@ -42,12 +47,12 @@ fn no_fail_back() {
     let p = props(&["node-1", "node-2"]);
     // Running on node-2 after node-1 failed; node-1 is back: it stays.
     assert_eq!(
-        place(&p, Some("node-2"), &live(&["node-1", "node-2"])).as_deref(),
+        place(&p, Some("node-2"), &live(&["node-1", "node-2"]), &none()).as_deref(),
         Some("node-2")
     );
     // Its holder died: back to the list order.
     assert_eq!(
-        place(&p, Some("node-2"), &live(&["node-1"])).as_deref(),
+        place(&p, Some("node-2"), &live(&["node-1"]), &none()).as_deref(),
         Some("node-1")
     );
     // A holder outside the list (taken off it) doesn't keep it.
@@ -55,7 +60,8 @@ fn no_fail_back() {
         place(
             &props(&["node-1"]),
             Some("node-2"),
-            &live(&["node-1", "node-2"])
+            &live(&["node-1", "node-2"]),
+            &none()
         )
         .as_deref(),
         Some("node-1")
@@ -67,10 +73,13 @@ fn moves_go_where_asked_while_that_node_is_live() {
     let mut p = props(&["node-1", "node-2"]);
     p.move_to = Some("node-1".into());
     let all = live(&["node-1", "node-2"]);
-    assert_eq!(place(&p, Some("node-2"), &all).as_deref(), Some("node-1"));
+    assert_eq!(
+        place(&p, Some("node-2"), &all, &none()).as_deref(),
+        Some("node-1")
+    );
     // The target is down: stay put.
     assert_eq!(
-        place(&p, Some("node-2"), &live(&["node-2"])).as_deref(),
+        place(&p, Some("node-2"), &live(&["node-2"]), &none()).as_deref(),
         Some("node-2")
     );
 }
@@ -79,20 +88,20 @@ fn moves_go_where_asked_while_that_node_is_live() {
 fn any_node_and_off() {
     let p = props(&[]);
     assert_eq!(
-        place(&p, None, &live(&["node-10", "node-2"])).as_deref(),
+        place(&p, None, &live(&["node-10", "node-2"]), &none()).as_deref(),
         Some("node-2")
     );
     assert_eq!(
-        place(&p, Some("node-10"), &live(&["node-10", "node-2"])).as_deref(),
+        place(&p, Some("node-10"), &live(&["node-10", "node-2"]), &none()).as_deref(),
         Some("node-10")
     );
-    assert_eq!(place(&p, None, &live(&[])), None);
+    assert_eq!(place(&p, None, &live(&[]), &none()), None);
     let mut off = props(&[]);
     off.enabled = false;
-    assert_eq!(place(&off, None, &live(&["node-1"])), None);
+    assert_eq!(place(&off, None, &live(&["node-1"]), &none()), None);
     let mut manual = props(&[]);
     manual.automount = None;
-    assert_eq!(place(&manual, None, &live(&["node-1"])), None);
+    assert_eq!(place(&manual, None, &live(&["node-1"]), &none()), None);
 }
 
 fn names(nodes: &[&str]) -> Vec<String> {
@@ -105,33 +114,43 @@ fn an_attached_volume_is_written_by_one_of_its_attached_nodes() {
     let all = live(&["node-0", "node-1", "node-2"]);
     // Not attached anywhere in particular: its own placement.
     assert_eq!(
-        place_attached(&p, None, &all, &[]).as_deref(),
+        place_attached(&p, None, &all, &[], &none()).as_deref(),
         Some("node-0")
     );
     // Attached to node-1 and node-2: its node list doesn't count.
     let att = names(&["node-1", "node-2"]);
     assert_eq!(
-        place_attached(&p, None, &all, &att).as_deref(),
+        place_attached(&p, None, &all, &att, &none()).as_deref(),
         Some("node-1")
     );
     // Written by node-2 (attached, live): it stays there.
     assert_eq!(
-        place_attached(&p, Some("node-2"), &all, &att).as_deref(),
+        place_attached(&p, Some("node-2"), &all, &att, &none()).as_deref(),
         Some("node-2")
     );
     // Written by node-0, which isn't attached any more: to the first
     // attached node (a handoff).
     assert_eq!(
-        place_attached(&p, Some("node-0"), &all, &att).as_deref(),
+        place_attached(&p, Some("node-0"), &all, &att, &none()).as_deref(),
         Some("node-1")
     );
     // The first attached node is down: the next.
     assert_eq!(
-        place_attached(&p, Some("node-0"), &live(&["node-0", "node-2"]), &att).as_deref(),
+        place_attached(
+            &p,
+            Some("node-0"),
+            &live(&["node-0", "node-2"]),
+            &att,
+            &none()
+        )
+        .as_deref(),
         Some("node-2")
     );
     // None of them live: nowhere.
-    assert_eq!(place_attached(&p, None, &live(&["node-0"]), &att), None);
+    assert_eq!(
+        place_attached(&p, None, &live(&["node-0"]), &att, &none()),
+        None
+    );
 }
 
 #[test]
@@ -141,7 +160,7 @@ fn a_move_within_the_attached_nodes_wins_and_off_is_off() {
     let all = live(&["node-1", "node-2"]);
     let att = names(&["node-1", "node-2"]);
     assert_eq!(
-        place_attached(&p, Some("node-1"), &all, &att).as_deref(),
+        place_attached(&p, Some("node-1"), &all, &att, &none()).as_deref(),
         Some("node-2")
     );
     // A move somewhere not attached doesn't count.
@@ -151,16 +170,23 @@ fn a_move_within_the_attached_nodes_wins_and_off_is_off() {
             &p,
             Some("node-1"),
             &live(&["node-1", "node-2", "node-3"]),
-            &att
+            &att,
+            &none()
         )
         .as_deref(),
         Some("node-1")
     );
     p.enabled = false;
-    assert_eq!(place_attached(&p, Some("node-1"), &all, &att), None);
+    assert_eq!(
+        place_attached(&p, Some("node-1"), &all, &att, &none()),
+        None
+    );
     p.enabled = true;
     p.automount = None;
-    assert_eq!(place_attached(&p, Some("node-1"), &all, &att), None);
+    assert_eq!(
+        place_attached(&p, Some("node-1"), &all, &att, &none()),
+        None
+    );
 }
 
 /// A6: a failed migration's guest may have switched over before the
@@ -1385,5 +1411,34 @@ async fn an_unclean_stop_commits_nothing() {
     assert!(
         got.iter().all(|&b| b == 0),
         "an unflushed write was committed"
+    );
+}
+
+/// H-27: a move (`move_to`) to a cordoned node isn't followed, and a new
+/// placement prefers nodes not cordoned.
+#[test]
+fn h27_placement_avoids_cordoned_nodes() {
+    let avoid: std::collections::BTreeSet<String> = ["node-0".to_string()].into();
+    let mut p = props(&[]);
+    assert_eq!(
+        place(&p, None, &live(&["node-0", "node-1"]), &avoid).as_deref(),
+        Some("node-1")
+    );
+    assert_eq!(
+        place(&p, Some("node-0"), &live(&["node-0", "node-1"]), &avoid).as_deref(),
+        Some("node-0"),
+        "the holder keeps it"
+    );
+    p.move_to = Some("node-0".into());
+    assert_eq!(
+        place(&p, Some("node-1"), &live(&["node-0", "node-1"]), &avoid).as_deref(),
+        Some("node-1"),
+        "not moved onto a cordoned node"
+    );
+    // The listed nodes all cordoned: still placed.
+    let p = props(&["node-0"]);
+    assert_eq!(
+        place(&p, None, &live(&["node-0", "node-1"]), &avoid).as_deref(),
+        Some("node-0")
     );
 }
