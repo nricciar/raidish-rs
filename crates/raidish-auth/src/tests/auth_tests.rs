@@ -95,3 +95,28 @@ fn token_rejections() {
 
     assert!(f.verifier(vec![]).verify_token("garbage").is_err());
 }
+
+/// H-23: a stream upgraded off a token's request is registered under the
+/// token's id, so revoking the token can end it.
+#[tokio::test]
+async fn h23_a_token_callers_stream_is_registered_by_its_id() {
+    use axum::extract::FromRequestParts;
+    let f = Fixture::new();
+    let (cert, key) = f.identity("admin");
+    let (tok, claims) = create_token("alice", Role::Readonly, Some(3600), &cert, &key).unwrap();
+    let trust = crate::trust::Trust::new(vec![]);
+    let state = Arc::new(AuthState(Some(
+        f.verifier(vec![]).with_trust(trust.clone()),
+    )));
+    let (mut parts, ()) = axum::http::Request::builder()
+        .header("authorization", format!("Bearer {}", tok))
+        .body(())
+        .unwrap()
+        .into_parts();
+    parts.extensions.insert(state);
+    let Stream(life) = Stream::from_request_parts(&mut parts, &()).await.unwrap();
+    let life = life.expect("a lifeline for a token caller");
+    assert_eq!(trust.connections().count_token(&claims.id), 1);
+    trust.connections().close_token(&claims.id);
+    assert!(life.is_closed());
+}

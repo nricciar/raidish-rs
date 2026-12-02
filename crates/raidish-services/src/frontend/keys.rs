@@ -6,7 +6,7 @@
 //! (`raidish token s3-key`, `POST /api/v1/services/keys`):
 //!
 //! ```text
-//!   access key id  RDK1 <hex: token id (8 bytes), role (1; top bit: internal), expiry (u32 secs, 0: never)>
+//!   access key id  RDK1 <hex: id (8 bytes), role (1; 0x80: internal, 0x40: a certificate's), expiry (u32 secs, 0: never)>
 //!   secret         base64url(HMAC-SHA256(service key, "raidish-service-key-v1\n" + access key id))
 //! ```
 //!
@@ -17,6 +17,9 @@
 //! without changing the secret), and the secret is recomputed. A key made
 //! from a token carries the token's id, role and expiry: revoking the token
 //! (`auth.revoked`) revokes its keys, and a readonly token's keys only read.
+//! A key made with a certificate carries `raidish_auth::trust::cert_key_id`
+//! of its serial and expires with it (H-24): revoking the certificate (or
+//! the issuer of a recorded one) revokes its keys.
 
 use crate::auth::Verifier;
 use crate::pki::Role;
@@ -30,6 +33,8 @@ const PREFIX: &str = "RDK1";
 const CONTEXT: &[u8] = b"raidish-service-key-v1\n";
 /// The role byte's flag for an internal key (`AccessKey::internal`).
 const INTERNAL: u8 = 0x80;
+/// The role byte's flag for a certificate's key (`AccessKey::cert`).
+const CERT: u8 = 0x40;
 
 /// Where the cluster's service key comes from (live, from the replicated
 /// state; None: not made yet).
@@ -47,6 +52,9 @@ pub struct AccessKey {
     /// traded for a token: only such a key may run the internal actions
     /// (an SQS dead-letter move). Covered by the secret like the rest.
     pub internal: bool,
+    /// Made with a certificate: `id` is its `cert_key_id`, checked against
+    /// the revoked certificates rather than the revoked tokens.
+    pub cert: bool,
 }
 
 impl AccessKey {
@@ -59,10 +67,12 @@ impl AccessKey {
             Role::Readonly => 1u8,
             Role::Admin => 2,
             Role::Node => return Err("access keys can't carry the node role".into()),
-        } | if self.internal { INTERNAL } else { 0 };
+        } | if self.internal { INTERNAL } else { 0 }
+            | if self.cert { CERT } else { 0 };
         let exp = match self.exp {
             None => 0u32,
-            Some(e) => u32::try_from(e.max(1)).map_err(|_| "expiry out of range")?,
+            // Past 2106 (a long-lived certificate's): as far as fits.
+            Some(e) => u32::try_from(e.clamp(1, i64::from(u32::MAX))).expect("clamped"),
         };
         let mut b = id;
         b.push(role);
@@ -75,7 +85,7 @@ impl AccessKey {
         if b.len() != 13 {
             return None;
         }
-        let role = match b[8] & !INTERNAL {
+        let role = match b[8] & !(INTERNAL | CERT) {
             1 => Role::Readonly,
             2 => Role::Admin,
             _ => return None,
@@ -86,6 +96,7 @@ impl AccessKey {
             role,
             exp: (exp != 0).then_some(exp as i64),
             internal: b[8] & INTERNAL != 0,
+            cert: b[8] & CERT != 0,
         })
     }
 }
@@ -153,6 +164,7 @@ impl ServiceAuth {
                 role: Role::Admin,
                 exp: Some(now() + 3600),
                 internal: true,
+                cert: false,
             },
         )
         .map_err(AuthError::Malformed)
@@ -169,7 +181,12 @@ impl Keys for ServiceAuth {
         if k.exp.is_some_and(|e| now() >= e) {
             return Err(AuthError::KeyExpired);
         }
-        if self.verifier.is_revoked(&k.id) {
+        let revoked = if k.cert {
+            self.verifier.is_cert_key_revoked(&k.id)
+        } else {
+            self.verifier.is_revoked(&k.id)
+        };
+        if revoked {
             return Err(AuthError::UnknownKey);
         }
         let key = (self.key)().ok_or(AuthError::UnknownKey)?;

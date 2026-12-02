@@ -351,11 +351,24 @@ pub fn revocable<T>(
     tls: tokio_rustls::server::TlsStream<T>,
     conns: Option<&crate::http::Connections>,
 ) -> Revocable<tokio_rustls::server::TlsStream<T>> {
-    let peer = conns.and_then(|c| {
-        let der = tls.get_ref().1.peer_certificates()?.first()?.clone();
-        c.register(der.into_owned())
-    });
-    Revocable::new(tls, peer)
+    let presented = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|d| d.clone().into_owned());
+    match (conns, presented) {
+        (Some(c), Some(der)) => match c.register(der) {
+            Ok(peer) => Revocable::new(tls, Some(peer)),
+            // Revoked (or expired) since its handshake: ended at once.
+            Err(_) => {
+                let mut r = Revocable::new(tls, None);
+                r.ended = true;
+                r
+            }
+        },
+        _ => Revocable::new(tls, None),
+    }
 }
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Revocable<S> {

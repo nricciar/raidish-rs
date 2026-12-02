@@ -111,10 +111,9 @@ impl CaService {
             return Ok(false);
         }
         let signer = self.signer(&pki)?;
+        // Its token signers too, which `certs` doesn't hold (H-25).
         let revoked: Vec<_> = pki
-            .revoked_certs
-            .iter()
-            .filter(|(s, _)| pki.certs.get(*s).is_some_and(|c| c.issuer == signer.id))
+            .revoked_by(signer.id)
             .map(|(s, r)| (s.clone(), r.reason, r.at_ms))
             .collect();
         let number = pki

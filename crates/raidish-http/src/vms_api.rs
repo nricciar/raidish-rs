@@ -833,13 +833,12 @@ async fn action(
 async fn console(
     _auth: crate::auth::CanWrite,
     Path(name): Path<String>,
-    peer: Option<axum::Extension<raidish_auth::http::Peer>>,
+    raidish_auth::auth::Stream(peer): raidish_auth::auth::Stream,
     ws: WebSocketUpgrade,
     State(st): State<Arc<VmsState>>,
     State(volumes): State<Arc<VolumesState>>,
     State(cluster): State<Arc<Cluster>>,
 ) -> Result<Response, ApiError> {
-    let peer = peer.map(|axum::Extension(p)| p);
     let name = &vm(&name)?;
     let spec = spec(&volumes, name).await?;
     let node = vm_node(&cluster, &spec)
@@ -881,10 +880,10 @@ async fn console(
     }
 }
 
-/// Run a console bridge until it ends, or until its peer's connections
-/// are closed (its certificate revoked: `raidish_auth::http::Connections`).
+/// Run a console bridge until it ends, or until its caller's certificate
+/// or token is revoked or expires (`raidish_auth::http::Connections`).
 async fn until_closed(
-    peer: Option<raidish_auth::http::Peer>,
+    peer: Option<raidish_auth::http::Lifeline>,
     bridge: impl std::future::Future<Output = std::io::Result<()>>,
 ) {
     let closed = async {

@@ -22,6 +22,19 @@ struct Revoked {
     issuers: HashSet<KeyId>,
     /// Token (and access key) ids: the cluster's and the config's.
     tokens: HashSet<String>,
+    /// [`cert_key_id`]s of the revoked certificates, and of the recorded
+    /// ones whose issuer is revoked: S3/SQS keys made with a certificate.
+    cert_keys: HashSet<String>,
+}
+
+/// The id an S3/SQS access key made with certificate `serial` carries
+/// (8 bytes, hex: what fits an access key id), so revoking the
+/// certificate revokes its keys (H-24).
+pub fn cert_key_id(serial: &Serial) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"raidish-cert-key-v1\n");
+    h.update(serial.as_str().as_bytes());
+    h.finalize().to_hex()[..16].to_string()
 }
 
 pub struct Trust {
@@ -45,10 +58,14 @@ impl Trust {
             tokens: configured.iter().cloned().collect(),
             ..Default::default()
         };
-        Arc::new(Trust {
-            revoked: RwLock::new(Arc::new(revoked)),
-            configured,
-            conns: Connections::new(),
+        Arc::new_cyclic(|me| {
+            let conns = Connections::new();
+            conns.checked_by(me.clone());
+            Trust {
+                revoked: RwLock::new(Arc::new(revoked)),
+                configured,
+                conns,
+            }
         })
     }
 
@@ -87,6 +104,12 @@ impl Trust {
     pub fn token_revoked(&self, id: &str) -> bool {
         self.current().tokens.contains(id)
     }
+
+    /// Whether the certificate an access key's [`cert_key_id`] names is
+    /// revoked.
+    pub fn cert_key_revoked(&self, id: &str) -> bool {
+        self.current().cert_keys.contains(id)
+    }
 }
 
 impl PkiObserver for Trust {
@@ -99,14 +122,29 @@ impl PkiObserver for Trust {
             next.serials.extend(pki.revoked_certs.keys().cloned());
             next.tokens
                 .extend(pki.revoked_tokens.keys().map(|t| t.as_str().to_string()));
-            for issuer in pki.issuers.values() {
+            let mut gone_issuers = HashSet::new();
+            for (id, issuer) in &pki.issuers {
                 if matches!(issuer.status, IssuerStatus::Revoked { .. }) {
                     next.issuers.insert(issuer.ski.clone());
                     // Its own certificate too (a client never presents
                     // it, but a chain check might see it).
                     next.serials.insert(issuer.serial.clone());
+                    gone_issuers.insert(*id);
                 }
             }
+            // A key carries its certificate's serial only (hashed), not
+            // its issuer: what a revoked issuer signed, as recorded.
+            let issued_by_gone = pki
+                .certs
+                .iter()
+                .filter(|(_, c)| gone_issuers.contains(&c.issuer))
+                .map(|(s, _)| s);
+            next.cert_keys = next
+                .serials
+                .iter()
+                .chain(issued_by_gone)
+                .map(cert_key_id)
+                .collect();
         }
         let next = Arc::new(next);
         let prev = std::mem::replace(&mut *self.revoked.write(), next.clone());
@@ -116,6 +154,9 @@ impl PkiObserver for Trust {
         }
         for ski in next.issuers.difference(&prev.issuers) {
             self.conns.close_issued_by(ski);
+        }
+        for t in next.tokens.difference(&prev.tokens) {
+            self.conns.close_token(t);
         }
     }
 }

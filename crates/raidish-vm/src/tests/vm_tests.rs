@@ -736,3 +736,59 @@ fn the_longest_vm_name_makes_a_disk_volume() {
     assert!(!d.is_system());
     assert!(d.ends_with("-disk0"));
 }
+
+/// H-22: the domain XML `virsh` reads goes in a private directory (0700)
+/// as a file only we can read (0600), at a path that neither the domain's
+/// name nor anything else predictable makes up, and is gone after.
+#[tokio::test]
+async fn domain_xml_goes_through_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let log = d.path().join("seen");
+    let bin = d.path().join("virsh");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *.xml) [ -f \"$a\" ] && \
+             echo \"$(stat -c %a \"$(dirname \"$a\")\") $(stat -c %a \"$a\") $(cat \"$a\") $a\" >> {}; esac; done\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let v = crate::vm::Virsh {
+        bin: bin.to_string_lossy().into_owned(),
+        uri: "test:///default".into(),
+    };
+    v.create("../../evil", "<domain/>").await.unwrap();
+    v.cpu_compare("<cpu/>").await.unwrap();
+    let to = crate::vm::Incoming {
+        uri: Some("qemu+tls://peer/system".into()),
+        migrate_host: None,
+        nbd_host: "peer".into(),
+        nbd_port: 10809,
+        console: String::new(),
+        node: "node1".into(),
+    };
+    v.migrate(
+        "../../evil",
+        "<migrated/>",
+        &to,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let seen = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", seen);
+    for (l, body) in lines.iter().zip(["<domain/>", "<cpu/>", "<migrated/>"]) {
+        let f: Vec<&str> = l.split(' ').collect();
+        assert_eq!(f[0], "700", "private directory: {}", l);
+        assert_eq!(f[1], "600", "private file: {}", l);
+        assert_eq!(f[2], body);
+        assert!(!f[3].contains("evil"), "the name makes up the path: {}", l);
+        let p = std::path::Path::new(f[3]);
+        assert!(!p.exists(), "left behind: {}", l);
+        assert!(!p.parent().unwrap().exists(), "dir left behind: {}", l);
+    }
+}

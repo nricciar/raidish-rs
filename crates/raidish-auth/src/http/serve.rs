@@ -95,12 +95,20 @@ pub async fn serve(
                         let Ok(tls) = crate::net::tls_accept(&acceptor, sock).await else {
                             return;
                         };
-                        let peer: Option<Peer> = tls
+                        let presented = tls
                             .get_ref()
                             .1
                             .peer_certificates()
                             .and_then(|c| c.first())
-                            .and_then(|d| conns.register(d.clone().into_owned()));
+                            .map(|d| d.clone().into_owned());
+                        // Revoked (or expired) since its handshake: refused.
+                        let peer: Option<Peer> = match presented {
+                            Some(d) => match conns.register(d) {
+                                Ok(p) => Some(p),
+                                Err(_) => return,
+                            },
+                            None => None,
+                        };
                         connection(tls, addr, peer, app, stop).await;
                     }
                 })

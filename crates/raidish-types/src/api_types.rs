@@ -77,6 +77,10 @@ event_kinds! {
     NodeLeft => "node.left",
     NodeDown => "node.down",
     NodeWriterLost => "node.writer_lost",
+    /// Cordoned, draining, shutting down, or back in service (MAINT-2).
+    NodeMaintenance => "node.maintenance",
+    /// A draining node has nothing left that could move off it.
+    NodeDrained => "node.drained",
     DiskOffline => "disk.offline",
     DiskOnline => "disk.online",
     ResilverDone => "resilver.done",
@@ -101,6 +105,8 @@ event_kinds! {
     VolumeHandedOff => "volume.handed_off",
     VolumeHandedOver => "volume.handed_over",
     VolumeHandoffFailed => "volume.handoff_failed",
+    /// Asked to move off a draining node.
+    VolumeDrained => "volume.drained",
     SnapshotCreated => "snapshot.created",
     SnapshotDestroyed => "snapshot.destroyed",
     SnapshotCloned => "snapshot.cloned",
@@ -586,6 +592,14 @@ pub struct CreateVolume {
     pub size_bytes: u64,
 }
 
+/// A dataset's settings to change, only if they're still `expect`
+/// (`PoolAdmin::set_props_if`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PropsSwap {
+    pub expect: crate::types::DatasetProps,
+    pub props: crate::types::DatasetProps,
+}
+
 /// A snapshot or clone to make.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NewName {
@@ -793,6 +807,20 @@ pub struct AgentStatus {
     /// Why VMs that should run here don't (as of the last tick).
     #[serde(default)]
     pub vm_errors: BTreeMap<String, String>,
+    /// While this node drains (MAINT-2): what's still to move off it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<DrainProgress>,
+}
+
+/// A draining node's progress, as of its agent's last look.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrainProgress {
+    /// Asked to move, not gone yet (a VM's volumes by its anchor).
+    pub moving: Vec<String>,
+    /// Nowhere else to go: they stay until the node stops.
+    pub stuck: Vec<String>,
+    /// Nothing is left that could move off.
+    pub done: bool,
 }
 
 impl Probe {

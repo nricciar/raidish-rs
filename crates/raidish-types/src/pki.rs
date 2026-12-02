@@ -521,6 +521,10 @@ pub struct Revocation {
     /// When the revoked thing expires (None: never, kept for ever).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_ms: Option<u64>,
+    /// The issuer of a revoked certificate that isn't in `certs` (the
+    /// token signer), so its issuer's CRL lists it (H-25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<IssuerId>,
 }
 
 // ---- enrollment ----------------------------------------------------------------
@@ -746,13 +750,30 @@ pub enum PkiOp {
         enrollment: Box<Enrollment>,
     },
     /// Use an enrollment once, for `member` (node scopes). Refused without
-    /// a trace (nothing decremented) if anything is off.
+    /// a trace (nothing decremented) if anything is off. Nodes now propose
+    /// [`PkiOp::Enroll`]; this stays for logs that hold it.
     ConsumeEnrollment {
         id: TokenId,
         #[serde(with = "hex_array")]
         secret_sha256: [u8; 32],
         #[serde(default, skip_serializing_if = "Option::is_none")]
         member: Option<NodeId>,
+    },
+    /// Use an enrollment once, for `member` (node scopes), and record the
+    /// certificate it was used for (`serial`, `cert`), in one entry
+    /// (H-25): a leader or seal change between the two can't leave the
+    /// token used up with nothing to show for it, nor a certificate
+    /// recorded for a token still unused. The certificate must be what the
+    /// token's scope allows. Sent again (the same serial and record
+    /// already there), it's the retried proposal: nothing more is used.
+    Enroll {
+        id: TokenId,
+        #[serde(with = "hex_array")]
+        secret_sha256: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member: Option<NodeId>,
+        serial: Serial,
+        cert: Box<IssuedCert>,
     },
     CancelEnrollment {
         id: TokenId,
@@ -831,6 +852,7 @@ impl PkiOp {
                 | PkiOp::CreateEnrollment { .. }
                 // Redeeming checks the MAC with the DEK.
                 | PkiOp::ConsumeEnrollment { .. }
+                | PkiOp::Enroll { .. }
                 | PkiOp::AddSlot(_)
                 | PkiOp::SetCrl(_)
                 | PkiOp::SetTokenSigner(_)
@@ -1087,6 +1109,33 @@ impl PkiState {
         Ok(())
     }
 
+    /// The issuer that signed token signer `t` (it may since have been
+    /// rotated out): the one its certificate checks out against.
+    fn token_signer_issuer(
+        &self,
+        t: &TokenSignerRecord,
+        now_ms: u64,
+        checker: &dyn CertChecker,
+    ) -> Option<IssuerId> {
+        self.issuers
+            .iter()
+            .find(|(_, r)| {
+                checker
+                    .token_signer(&t.chain_pem, &r.cert_pem, now_ms)
+                    .is_ok_and(|f| f.serial == t.serial)
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// The serials issuer `id` signed that are revoked: its CRL's entries.
+    pub fn revoked_by(&self, id: IssuerId) -> impl Iterator<Item = (&Serial, &Revocation)> {
+        self.revoked_certs.iter().filter(move |(s, r)| {
+            self.certs
+                .get(*s)
+                .map_or(r.issuer == Some(id), |c| c.issuer == id)
+        })
+    }
+
     fn apply_op(
         &mut self,
         op: &PkiOp,
@@ -1220,9 +1269,12 @@ impl PkiState {
             PkiOp::RevokeCert { serial, reason } => {
                 // The token signer isn't in `certs`, but can be revoked
                 // (its tokens with it).
-                let expires_ms = match (self.certs.get(serial), &self.token_signer) {
-                    (Some(c), _) => Some(c.not_after_ms),
-                    (None, Some(t)) if t.serial == *serial => Some(t.not_after_ms),
+                let (expires_ms, issuer) = match (self.certs.get(serial), &self.token_signer) {
+                    (Some(c), _) => (Some(c.not_after_ms), None),
+                    (None, Some(t)) if t.serial == *serial => (
+                        Some(t.not_after_ms),
+                        self.token_signer_issuer(t, now_ms, checker),
+                    ),
                     _ => return Err(format!("no certificate {} on record", serial)),
                 };
                 self.revoked_certs
@@ -1231,6 +1283,7 @@ impl PkiState {
                         reason: *reason,
                         at_ms: now_ms,
                         expires_ms,
+                        issuer,
                     });
                 self.generation += 1;
                 self.drop_orphan_node_slots(now_ms);
@@ -1240,6 +1293,7 @@ impl PkiState {
                     reason: RevocationReason::Unspecified,
                     at_ms: now_ms,
                     expires_ms: *expires_ms,
+                    issuer: None,
                 });
                 self.generation += 1;
             }
@@ -1259,6 +1313,55 @@ impl PkiState {
                     return Err(format!("no enrollment issues {} certificates", profile));
                 }
                 self.enrollments.insert(id.clone(), (**enrollment).clone());
+            }
+            PkiOp::Enroll {
+                id,
+                secret_sha256,
+                member,
+                serial,
+                cert,
+            } => {
+                if self.certs.get(serial) == Some(&**cert) {
+                    return Ok(());
+                }
+                let e = self.enrollments.get(id).ok_or("unknown or used-up token")?;
+                let allowed = match &e.scope {
+                    EnrollScope::Node { .. } => {
+                        cert.identity.profile == ProfileKind::Node
+                            && member.is_some()
+                            && cert.identity.member == *member
+                    }
+                    EnrollScope::Client { profile, cn } => {
+                        cert.identity.profile == *profile
+                            && cert.identity.cn == *cn
+                            && cert.identity.member.is_none()
+                    }
+                };
+                if !allowed {
+                    return Err("the certificate isn't one the token allows".into());
+                }
+                // Both made with the DEK, at the epoch this entry was
+                // checked at (it's the current one).
+                let epoch = self.seal.epoch;
+                self.apply_op(
+                    &PkiOp::ConsumeEnrollment {
+                        id: id.clone(),
+                        secret_sha256: *secret_sha256,
+                        member: *member,
+                    }
+                    .at_epoch(epoch),
+                    now_ms,
+                    checker,
+                )?;
+                self.apply_op(
+                    &PkiOp::RecordIssued {
+                        serial: serial.clone(),
+                        cert: (**cert).clone(),
+                    }
+                    .at_epoch(epoch),
+                    now_ms,
+                    checker,
+                )?;
             }
             PkiOp::ConsumeEnrollment {
                 id,
@@ -1316,6 +1419,7 @@ impl PkiState {
                                         reason,
                                         at_ms: now_ms,
                                         expires_ms: Some(exp),
+                                        issuer: None,
                                     },
                                 );
                             }

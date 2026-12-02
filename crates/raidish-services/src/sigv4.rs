@@ -162,7 +162,7 @@ impl ChunkSigner {
 
     fn check(&mut self, sig: &str, sts: &str) -> bool {
         let want = hex::encode(hmac(&self.key, sts.as_bytes()));
-        let ok = constant_eq(want.as_bytes(), sig.as_bytes());
+        let ok = raidish_auth::envelope::ct_eq(want.as_bytes(), sig.as_bytes());
         self.prev = want;
         ok
     }
@@ -172,10 +172,6 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut m = HmacSha256::new_from_slice(key).expect("any key length");
     m.update(data);
     m.finalize().into_bytes().to_vec()
-}
-
-fn constant_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// The key a day's signatures are made with.
@@ -472,7 +468,7 @@ pub fn verify_at(
     );
     let key = signing_key(&secret, date, region, service);
     let want = hex::encode(hmac(&key, sts.as_bytes()));
-    if !constant_eq(want.as_bytes(), signature.as_bytes()) {
+    if !raidish_auth::envelope::ct_eq(want.as_bytes(), signature.as_bytes()) {
         return Err(AuthError::Mismatch);
     }
     Ok(Signed {

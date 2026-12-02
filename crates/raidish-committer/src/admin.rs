@@ -49,6 +49,15 @@ pool_admin! {
     async fn create_volume(&self, name: &DatasetName, size_bytes: u64) -> Result<(), CommitError>;
     async fn delete_volume(&self, name: &DatasetName) -> Result<(), CommitError>;
     async fn set_props(&self, name: &DatasetName, props: &DatasetProps) -> Result<(), CommitError>;
+    /// `set_props`, only if the settings are still `expect`: a
+    /// read-modify-write that loses no one else's change (Conflict when
+    /// there was one: read again, decide again). H-17.
+    async fn set_props_if(
+        &self,
+        name: &DatasetName,
+        expect: &DatasetProps,
+        props: &DatasetProps,
+    ) -> Result<(), CommitError>;
 
     async fn datasets(&self) -> Result<Vec<DatasetInfo>, CommitError>;
     async fn create_dataset(&self, req: &CreateDataset) -> Result<(), CommitError>;
@@ -141,6 +150,40 @@ impl<D: PoolDevice + 'static> LocalAdmin<D> {
     }
 }
 
+impl<D: PoolDevice + 'static> LocalAdmin<D> {
+    /// `set_props` (`expect`: `set_props_if`), with the change recorded.
+    async fn change_props(
+        &self,
+        name: &DatasetName,
+        expect: Option<&DatasetProps>,
+        props: &DatasetProps,
+    ) -> Result<(), CommitError> {
+        let before = self.committer.props_of(name).await;
+        let r = self
+            .committer
+            .set_props_if(name, expect, props.clone())
+            .await;
+        // Only a change worth saying is recorded.
+        let what = before.and_then(|(f, old)| {
+            let d = describe_props(&old, props);
+            (!d.is_empty()).then_some((f, d))
+        });
+        match what {
+            Some((f, d)) => {
+                let label = crate::events::format_label(f);
+                self.noted(
+                    r,
+                    EventKind::DatasetSettings,
+                    Subject::dataset(Some(f), name),
+                    |_| format!("{} '{}': {}", label, name, d),
+                )
+                .await
+            }
+            None => r.map_err(CommitError::from),
+        }
+    }
+}
+
 #[async_trait]
 impl<D: PoolDevice + 'static> PoolAdmin for LocalAdmin<D> {
     async fn volumes(&self) -> Result<Vec<VolumeInfo>, CommitError> {
@@ -168,26 +211,16 @@ impl<D: PoolDevice + 'static> PoolAdmin for LocalAdmin<D> {
     }
 
     async fn set_props(&self, name: &DatasetName, props: &DatasetProps) -> Result<(), CommitError> {
-        let before = self.committer.props_of(name).await;
-        let r = self.committer.set_props(name, props.clone()).await;
-        // Only a change worth saying is recorded.
-        let what = before.and_then(|(f, old)| {
-            let d = describe_props(&old, props);
-            (!d.is_empty()).then_some((f, d))
-        });
-        match what {
-            Some((f, d)) => {
-                let label = crate::events::format_label(f);
-                self.noted(
-                    r,
-                    EventKind::DatasetSettings,
-                    Subject::dataset(Some(f), name),
-                    |_| format!("{} '{}': {}", label, name, d),
-                )
-                .await
-            }
-            None => r.map_err(CommitError::from),
-        }
+        self.change_props(name, None, props).await
+    }
+
+    async fn set_props_if(
+        &self,
+        name: &DatasetName,
+        expect: &DatasetProps,
+        props: &DatasetProps,
+    ) -> Result<(), CommitError> {
+        self.change_props(name, Some(expect), props).await
     }
 
     async fn datasets(&self) -> Result<Vec<DatasetInfo>, CommitError> {

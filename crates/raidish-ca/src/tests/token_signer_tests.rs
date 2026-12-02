@@ -65,6 +65,7 @@ fn due_when_missing_revoked_from_another_issuer_or_two_thirds_gone() {
             reason: RevocationReason::KeyCompromise,
             at_ms: T0,
             expires_ms: None,
+            issuer: None,
         },
     );
     assert!(due(&revoked, T0), "revoked");

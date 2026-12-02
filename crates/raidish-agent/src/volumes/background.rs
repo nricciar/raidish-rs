@@ -57,6 +57,11 @@ impl Background {
         self.tasks.iter().any(|t| &t.name == name)
     }
 
+    /// Whether nothing is under way.
+    pub(crate) fn idle(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
     pub(crate) fn spawn(
         &mut self,
         name: &DatasetName,

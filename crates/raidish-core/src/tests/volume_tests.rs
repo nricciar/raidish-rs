@@ -542,6 +542,49 @@ async fn read_any<D: crate::disk::PoolDevice + Send + Sync + 'static, R: Role>(
     buf
 }
 
+/// H-17: a settings change made by compare-and-set lands only on the
+/// settings it read; one read before another caller's change is refused
+/// (Conflict) and changes nothing, so neither change is lost.
+#[tokio::test]
+async fn h17_a_props_swap_loses_no_one_elses_change() {
+    use crate::inode::{DatasetProps, Transport};
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    fs.create_block(&ds("vol"), MB, DEFAULT_VOLBLOCKSIZE)
+        .await
+        .unwrap();
+    let read = DatasetProps::default();
+    let mine = DatasetProps {
+        nodes: vec!["node-1".into()],
+        automount: Some(Transport::Nvme),
+        enabled: true,
+        ..Default::default()
+    };
+    let theirs = DatasetProps {
+        nodes: vec!["node-2".into()],
+        ..mine.clone()
+    };
+    // Both read the default; they land first.
+    fs.set_dataset_props_if(&ds("vol"), Some(&read), theirs.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        fs.set_dataset_props_if(&ds("vol"), Some(&read), mine.clone())
+            .await,
+        Err(FileSystemError::Conflict(_))
+    ));
+    let vols = fs.list_volumes().await.unwrap();
+    let props = |vols: Vec<crate::volume::VolumeInfo>| {
+        vols.into_iter().find(|v| v.name == "vol").unwrap().props
+    };
+    assert_eq!(props(vols), theirs, "theirs kept");
+    // Read again, decided again: lands.
+    fs.set_dataset_props_if(&ds("vol"), Some(&theirs), mine.clone())
+        .await
+        .unwrap();
+    assert_eq!(props(fs.list_volumes().await.unwrap()), mine);
+}
+
 #[tokio::test]
 async fn volume_props_persist_and_keep_data() {
     use crate::inode::{DatasetProps, Transport};

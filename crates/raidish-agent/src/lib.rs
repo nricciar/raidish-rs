@@ -27,6 +27,7 @@
 //! | `node_facts`, `vm_check` | this node's facts; whether a VM can move live |
 
 mod attach;
+mod drain;
 pub mod node_facts;
 mod placement;
 mod services;
@@ -35,6 +36,7 @@ pub mod vm_check;
 mod vms;
 mod volumes;
 
+pub use drain::DRAIN_TIMEOUT;
 pub use placement::{place, place_attached, place_on};
 use raidish_core::role::WriterFs;
 use supervisor::NodeSupervisor;
@@ -90,6 +92,10 @@ pub struct AutomountConfig {
     /// it on the cluster's network anyway.
     pub peer_bind: Option<String>,
     pub peer_port: Option<u16>,
+    /// How long a stop (SIGTERM) waits for the node to drain before it
+    /// stops what's left (MAINT-1; default 60). Keep the service manager's
+    /// stop timeout well above it.
+    pub drain_timeout_secs: Option<u64>,
 }
 
 impl AutomountConfig {
@@ -107,6 +113,11 @@ impl AutomountConfig {
     }
     pub fn peer_port(&self) -> u16 {
         self.peer_port.unwrap_or(crate::peer_io::DEFAULT_PORT)
+    }
+    /// How long a stop waits for the node to drain.
+    pub fn drain_timeout(&self) -> Duration {
+        self.drain_timeout_secs
+            .map_or(drain::DRAIN_TIMEOUT, Duration::from_secs)
     }
     fn helper(&self) -> Option<String> {
         match self.helper.as_deref() {
@@ -167,6 +178,18 @@ pub struct Agent {
     facts: crate::node_facts::FactsHandle,
     /// Attaches volumes' kernel devices (the root helper).
     attacher: Arc<dyn attach::Attacher>,
+    /// Set once this node is to stop (see `drain`).
+    stop: Option<watch::Receiver<bool>>,
+    /// Stopping: until when it drains.
+    stopping: Option<std::time::Instant>,
+    /// While draining: what's left, as of the last tick.
+    drain: Option<placement::Drain>,
+    /// The services' task, and what it's to do.
+    svc: Option<(watch::Sender<services::Phase>, tokio::task::JoinHandle<()>)>,
+    /// Whether a maintenance it put itself in to stop was lifted.
+    cordon_checked: bool,
+    /// This node's maintenance as last seen (None: not looked yet).
+    cordon_seen: Option<Option<crate::cluster::state::Cordon>>,
 }
 
 /// Peer I/O's TLS and address.
@@ -221,7 +244,20 @@ impl Agent {
             attacher,
             frontend: None,
             events,
+            stop: None,
+            stopping: None,
+            drain: None,
+            svc: None,
+            cordon_checked: false,
+            cordon_seen: None,
         }
+    }
+
+    /// Stop gracefully once `stop` is set (see `drain`): [`Agent::run`]
+    /// then drains the node, stops what's left and returns.
+    pub fn with_stop(mut self, stop: watch::Receiver<bool>) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// Run service datasets too (see `crate::frontend`).
@@ -290,7 +326,8 @@ impl Agent {
         self.shared.volumes.wake()
     }
 
-    /// Keep `node/<name>` and run the placement loop, forever.
+    /// Keep `node/<name>` and run the placement loop, until asked to stop
+    /// (`with_stop`; then gracefully, see `drain`).
     pub async fn run(mut self) {
         *self.shared.desc.lock() = self.holder();
         if let Some(p) = &self.peer {
@@ -311,12 +348,28 @@ impl Agent {
             }
         }
         if let Some(fe) = self.frontend.clone() {
-            let c = services::ServiceController::new(&self, fe);
-            tokio::spawn(c.run());
+            let (phase, rx) = watch::channel(services::Phase::Run);
+            let c = services::ServiceController::new(&self, fe, rx);
+            self.svc = Some((phase, tokio::spawn(c.run())));
         }
         let wake = self.wake().clone();
+        let mut stop = self.stop.clone();
         loop {
+            if self.stopping.is_none() && stop.as_ref().is_some_and(|s| *s.borrow()) {
+                let deadline = std::time::Instant::now() + self.config.drain_timeout();
+                self.begin_stop(deadline).await;
+            }
+            if let Some(deadline) = self.stopping
+                && (self.drained() || std::time::Instant::now() >= deadline)
+            {
+                self.final_stop().await;
+                self.publish();
+                return;
+            }
             if self.sup.ensure_node_lease().await {
+                if self.stopping.is_none() {
+                    self.lift_own_cordon().await;
+                }
                 self.tick().await;
             } else {
                 // Cut off from the cluster (no node lease): place nothing,
@@ -326,6 +379,11 @@ impl Agent {
                 self.drop_lost().await;
             }
             self.publish();
+            // Stopping, and that tick drained the last of it: stop now,
+            // not a tick later.
+            if self.stopping.is_some() && self.drained() {
+                continue;
+            }
             let vm = self.vm.clone();
             let poked = async {
                 match &vm {
@@ -333,10 +391,19 @@ impl Agent {
                     None => std::future::pending().await,
                 }
             };
+            let stopped = async {
+                match &mut stop {
+                    Some(s) if !*s.borrow() => {
+                        let _ = s.changed().await;
+                    }
+                    _ => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = tokio::time::sleep(TICK) => {}
                 _ = wake.notified() => {}
                 _ = poked => {}
+                _ = stopped => {}
             }
         }
     }
@@ -358,7 +425,16 @@ impl Agent {
     }
 
     fn publish(&self) {
-        self.state.write().volumes = self.shared.volumes.published();
+        let mut st = self.state.write();
+        st.volumes = self.shared.volumes.published();
+        st.drain = self
+            .drain
+            .as_ref()
+            .map(|d| crate::api_types::DrainProgress {
+                moving: d.moving.iter().map(|n| n.to_string()).collect(),
+                stuck: d.stuck.iter().map(|n| n.to_string()).collect(),
+                done: self.drained(),
+            });
     }
 
     /// One pass of the placement loop: let go of what this node lost, then
@@ -385,6 +461,37 @@ impl Agent {
         }
         // What was handed to this node since the last tick.
         self.adopt_handed_over(&place).await;
+        let cordon = place.state.cordon(&self.node);
+        if self.cordon_seen.is_some_and(|c| c != cordon)
+            || (self.cordon_seen.is_none() && cordon.is_some())
+        {
+            let message = match cordon {
+                Some(c) => format!("{} is {}", self.node, c),
+                None => format!("{} is back in service", self.node),
+            };
+            self.note(
+                Level::Info,
+                EventKind::NodeMaintenance,
+                Subject::node(&self.node),
+                message,
+            );
+        }
+        self.cordon_seen = Some(cordon);
+        // In maintenance that drains, or stopping: ask what runs here to
+        // move off (see `drain`).
+        let was = self.drained();
+        self.drain = match self.draining(&place) {
+            true => Some(self.drain_step(&place).await),
+            false => None,
+        };
+        if !was && self.drained() && self.stopping.is_none() {
+            self.note(
+                Level::Info,
+                EventKind::NodeDrained,
+                Subject::node(&self.node),
+                format!("{} is drained", self.node),
+            );
+        }
 
         let doms = self.domains().await;
         place.vm.saw(&doms);
@@ -396,7 +503,10 @@ impl Agent {
 
         if let (Some(vm), Ok(listed)) = (self.vm.clone(), &doms.listed) {
             self.stop_unwanted_vms(&vm, &place, &doms.ours).await;
-            self.start_wanted_vms(&vm, &place, listed, &doms.ours).await;
+            // Stopping: nothing new starts here.
+            if self.stopping.is_none() {
+                self.start_wanted_vms(&vm, &place, listed, &doms.ours).await;
+            }
         }
     }
 

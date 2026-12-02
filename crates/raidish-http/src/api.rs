@@ -60,6 +60,7 @@ pub async fn listen(
     facts: crate::node_facts::FactsHandle,
     events: crate::events::EventSink,
     ca: Arc<raidish_ca::CaService>,
+    shutdown: impl std::future::Future<Output = ()>,
 ) {
     // Serving blocks doesn't need a formatted pool (that's how a remote
     // client formats it in the first place).
@@ -125,17 +126,18 @@ pub async fn listen(
     let app = raidish_auth::http::finish(app, auth);
     let tls = tls.map(|t| raidish_auth::http::Server::from_config(t).expect("tls"));
     let listener = crate::net::bind_retrying(address, port, "api").await;
-    // Until asked to stop (SIGINT or SIGTERM), then Raft is stopped at
-    // once: a leader whose heartbeats still get through keeps the followers
+    // Until `shutdown` is over (SIGINT or SIGTERM, then the agent's drain
+    // and the committer's stop: see `server::listen`), then Raft is
+    // stopped at once: a leader whose heartbeats still get through keeps the followers
     // from electing anyone while the lease requests they forward to it
     // fail, long enough for their leases to run out. Stopped, it goes
     // quiet and the others elect a new leader within an election timeout.
-    raidish_auth::http::serve(listener, tls, app, stop_signal()).await;
+    raidish_auth::http::serve(listener, tls, app, shutdown).await;
     let _ = cluster.raft.shutdown().await;
 }
 
 /// SIGINT or SIGTERM.
-async fn stop_signal() {
+pub(crate) async fn stop_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
     tokio::select! {
@@ -419,7 +421,7 @@ struct Version {
 
 async fn ws_endpoint(
     who: crate::auth::Authed,
-    peer: Option<axum::Extension<raidish_auth::http::Peer>>,
+    raidish_auth::auth::Stream(life): raidish_auth::auth::Stream,
     ws: WebSocketUpgrade,
     Query(Version { v }): Query<Version>,
     State(server): State<Arc<DiskServer>>,
@@ -436,7 +438,6 @@ async fn ws_endpoint(
     }
     let can_write = who.can_write();
     let disks = server.disks.clone();
-    let peer = peer.map(|axum::Extension(p)| p);
 
     Ok(ws.on_upgrade(move |stream| async move {
         let (mut sink, mut source) = stream.split();
@@ -458,10 +459,10 @@ async fn ws_endpoint(
             })
         };
 
-        // Until the client goes, or the peer's connections are closed (its
-        // certificate revoked: `raidish_auth::http::Connections`).
+        // Until the client goes, or its certificate or token is revoked or
+        // expires (`raidish_auth::http::Connections`).
         let revoked = async {
-            match &peer {
+            match &life {
                 Some(p) => p.closed().await,
                 None => std::future::pending().await,
             }

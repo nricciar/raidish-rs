@@ -144,6 +144,20 @@ pub async fn props(
     Json(here!(here).set_props(name, &props).await)
 }
 
+pub async fn props_swap(
+    _auth: CanWrite,
+    here: Here,
+    Path(name): Path<String>,
+    req: Json<PropsSwap>,
+) -> Answer<()> {
+    let name = &dataset!(name);
+    Json(
+        here!(here)
+            .set_props_if(name, &req.expect, &req.props)
+            .await,
+    )
+}
+
 pub async fn datasets(_auth: CanRead, here: Here) -> Answer<Vec<DatasetInfo>> {
     Json(here!(here).datasets().await)
 }
@@ -284,6 +298,7 @@ pub fn router(slot: CommitterSlot) -> axum::Router {
             axum::routing::delete(remove),
         )
         .route(&format!("{p}/volumes/{{name}}/props"), put(props))
+        .route(&format!("{p}/volumes/{{name}}/props/swap"), put(props_swap))
         .route(&format!("{p}/datasets"), get(datasets).post(create_dataset))
         .route(
             &format!("{p}/datasets/{{name}}"),

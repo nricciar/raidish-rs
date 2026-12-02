@@ -53,6 +53,8 @@ ring = "0.17"
 # Passphrase and recovery-key KDF for the cluster CA's key slots.
 argon2 = "0.5"
 zeroize = "1"
+# Constant-time comparison of secrets and their hashes.
+subtle = "2.6"
 base64 = "0.22"
 time = "0.3"
 clap = "4.5"

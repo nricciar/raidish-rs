@@ -6,9 +6,11 @@
 //! * [`Peer`]: the client's certificate, in every request's extensions,
 //!   taken from the connection it came on.
 //! * [`Connections`]: every connection, and every stream upgraded off one
-//!   (WebSockets), under its peer's serial, so revoking a serial can end
-//!   them all. A WebSocket handler holds its `Peer` and watches
-//!   [`Peer::closed`] (an upgrade takes the socket out of hyper).
+//!   (WebSockets), under its peer's serial or its token's id, so revoking
+//!   either can end them all; each also ends when its certificate or
+//!   token expires. A WebSocket handler holds its [`Lifeline`]
+//!   (`crate::auth::Stream`) and watches [`Lifeline::closed`] (an upgrade
+//!   takes the socket out of hyper).
 //! * [`serve`]: one listener, TLS or plain, an axum `Router` behind it.
 //! * [`Json`]: JSON in (whatever the `Content-Type`) and out.
 //!
@@ -19,7 +21,9 @@ mod conns;
 mod live;
 mod serve;
 
-pub use conns::{Connections, Peer};
+#[cfg(test)]
+pub(crate) use conns::cert_until;
+pub use conns::{Connections, Lifeline, Peer};
 pub use live::{LiveIdentity, LiveTrust};
 pub use serve::{Server, serve};
 

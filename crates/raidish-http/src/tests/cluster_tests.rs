@@ -1755,3 +1755,42 @@ async fn h10_adopt_renewed_starts_clock_fresh_after_slow_transfer() {
     b.release().await;
     drop(nodes);
 }
+
+/// H-27 (MAINT-2): maintenance is kept per node, set and lifted by
+/// `LeaseOp::Cordon`, and a state from before it reads as none.
+#[test]
+fn h27_cordons_are_recorded_and_lifted() {
+    use crate::cluster::state::Cordon;
+    let mut s = ClusterState::default();
+    let cordon = |node: &str, c| {
+        LeaseOp::Cordon {
+            node: node.into(),
+            cordon: c,
+        }
+        .stamp(10)
+    };
+    assert_eq!(
+        s.apply(&cordon("node-1", Some(Cordon::Drain))),
+        Response::Recorded
+    );
+    assert_eq!(
+        s.apply(&cordon("node-2", Some(Cordon::Shutdown))),
+        Response::Recorded
+    );
+    assert_eq!(s.cordon("node-1"), Some(Cordon::Drain));
+    assert!(Cordon::Drain.drains() && Cordon::Shutdown.drains() && !Cordon::Cordon.drains());
+    // Changed in place, then lifted.
+    s.apply(&cordon("node-1", Some(Cordon::Cordon)));
+    assert_eq!(s.cordon("node-1"), Some(Cordon::Cordon));
+    s.apply(&cordon("node-1", None));
+    assert_eq!(s.cordon("node-1"), None);
+    // Kept across a snapshot; absent from one taken before it existed.
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(json["cordoned"]["node-2"], "shutdown");
+    let back: ClusterState = serde_json::from_value(json).unwrap();
+    assert_eq!(back.cordon("node-2"), Some(Cordon::Shutdown));
+    let mut old = serde_json::to_value(ClusterState::default()).unwrap();
+    old.as_object_mut().unwrap().remove("cordoned");
+    let old: ClusterState = serde_json::from_value(old).unwrap();
+    assert!(old.cordoned.is_empty());
+}

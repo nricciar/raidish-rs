@@ -22,6 +22,9 @@
 x-node: &node
   image: raidish
   init: true
+  # A stop drains the node first (MAINT-1, `automount.drain_timeout_secs`
+  # in docker/node*.yaml): give it that and the time to stop what's left.
+  stop_grace_period: 75s
   environment:
     DISK_SIZE: ${DISK_SIZE:-1G}
     # `listen` serves on 127.0.0.1 unless told otherwise.

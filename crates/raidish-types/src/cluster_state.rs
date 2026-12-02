@@ -201,6 +201,42 @@ pub enum LeaseOp {
     /// CA service in-process; `/api/v1/cluster/lease` refuses it from
     /// outside.
     Pki(crate::pki::PkiOp),
+    /// Put node `node` in maintenance (`Some`: see [`Cordon`]) or take it
+    /// out (`None`). Only intent: the agents act on it (MAINT-2).
+    Cordon {
+        node: String,
+        cordon: Option<Cordon>,
+    },
+}
+
+/// A node in maintenance (`ClusterState::cordoned`, MAINT-2).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cordon {
+    /// Nothing new is placed on it; what runs there stays.
+    Cordon,
+    /// Cordoned, and what runs there is moved off (live where it can be).
+    Drain,
+    /// Draining because it is shutting down (MAINT-1): the node lifts it
+    /// itself when it starts again.
+    Shutdown,
+}
+
+impl Cordon {
+    /// What runs there moves off.
+    pub fn drains(self) -> bool {
+        self != Cordon::Cordon
+    }
+}
+
+impl std::fmt::Display for Cordon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Cordon::Cordon => "cordoned",
+            Cordon::Drain => "draining",
+            Cordon::Shutdown => "shutting down",
+        })
+    }
 }
 
 impl LeaseOp {
@@ -324,6 +360,9 @@ pub struct ClusterState {
     /// state (every agent tick) stays cheap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pki: Option<std::sync::Arc<crate::pki::PkiState>>,
+    /// Nodes in maintenance (MAINT-2): node name → how. Absent: in use.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cordoned: BTreeMap<String, Cordon>,
 }
 
 impl ClusterState {
@@ -383,6 +422,11 @@ impl ClusterState {
 
     /// The nodes whose agents are running (hold their live `node/` lease),
     /// with their leases.
+    /// How node `node` is in maintenance, if it is (MAINT-2).
+    pub fn cordon(&self, node: &str) -> Option<Cordon> {
+        self.cordoned.get(node).copied()
+    }
+
     pub fn live_nodes(&self, now_ms: u64) -> impl Iterator<Item = (&str, &Lease)> {
         let now_ms = now_ms.max(self.clock_ms);
         self.leases.iter().filter_map(move |(r, l)| match r {
@@ -701,6 +745,17 @@ impl ClusterState {
                 Ok(()) => Response::Recorded,
                 Err(e) => Response::Refused(e),
             },
+            LeaseOp::Cordon { node, cordon } => {
+                match cordon {
+                    Some(c) => {
+                        self.cordoned.insert(node.clone(), *c);
+                    }
+                    None => {
+                        self.cordoned.remove(node);
+                    }
+                }
+                Response::Recorded
+            }
         }
     }
 }
