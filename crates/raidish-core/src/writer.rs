@@ -427,14 +427,8 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             }),
             commits: Default::default(),
         };
+        // Its metaslabs start with nothing free (`unloaded_metaslabs`).
         let (fs, _) = Self::open(dev, crate::fs::Rewind::None, role).await?;
-        for ms in fs.metaslabs.iter() {
-            let mut ms = ms.write().await;
-            ms.free_extents.clear();
-            ms.freeing.clear();
-            ms.deferred.clear();
-            ms.dirty = false;
-        }
         Ok(fs)
     }
 

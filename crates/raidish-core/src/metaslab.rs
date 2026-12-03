@@ -157,6 +157,14 @@ pub struct MetaslabState {
 }
 
 impl MetaslabState {
+    /// A metaslab with nothing free, and nothing to write back.
+    pub(crate) fn new_full(start_block: u64, block_count: u64, align: u64) -> Self {
+        let mut st = MetaslabState::new_empty(start_block, block_count, align);
+        st.free_extents.clear();
+        st.dirty = false;
+        st
+    }
+
     pub fn new_empty(start_block: u64, block_count: u64, align: u64) -> Self {
         let mut free_extents = BTreeMap::new();
         free_extents.insert(start_block, block_count);
@@ -910,6 +918,24 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         }
     }
 
+    /// Every metaslab with nothing free, read from nowhere: a writer's, whose
+    /// free space is only what the committer lends it (`lease_space`, with
+    /// the lent metaslab's free list). Its space maps aren't a writer's to
+    /// read: on a pool the committer keeps syncing, a read races it (both
+    /// slots of a busy metaslab rewritten past the TXG the open chose: "no
+    /// valid space map slot").
+    pub(crate) fn unloaded_metaslabs(&self) -> Vec<MetaslabState> {
+        (0..self.layout.metaslab_count as usize)
+            .map(|i| {
+                MetaslabState::new_full(
+                    self.layout.metaslab_start(i),
+                    self.layout.metaslab_size_blocks,
+                    self.layout.align,
+                )
+            })
+            .collect()
+    }
+
     /// Load every metaslab from the newest valid slot not newer than `uber_txg`.
     /// Also returns the metaslabs that had no valid slot (loaded as full).
     /// When `repair` is false (e.g. a rewind open before `settle_rewind`
@@ -960,10 +986,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                         ms_idx
                     );
                     missing.push(ms_idx);
-                    let mut st = MetaslabState::new_empty(start, count, self.layout.align);
-                    st.free_extents.clear();
-                    st.dirty = false;
-                    st
+                    MetaslabState::new_full(start, count, self.layout.align)
                 }
             };
             out.push(state);

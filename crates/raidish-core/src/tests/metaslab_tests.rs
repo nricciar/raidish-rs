@@ -3,6 +3,7 @@ use crate::role::CommitterFs;
 use crate::test_util::{TOTAL_BLOCKS, TestPool};
 use crate::types::Txg;
 use crate::vdev::Pool;
+use std::sync::Arc;
 
 /// Alignment of the default test pool (raidz2: 3 data shards).
 const ALIGN: u64 = crate::test_util::DATA_SHARDS as u64;
@@ -280,4 +281,150 @@ async fn h28_a_free_that_overflows_is_refused() {
     fs.free(&mut tx, start, u64::MAX).await.unwrap();
     drop(tx);
     assert_eq!(total_free(&fs).await, before);
+}
+
+/// Counts the reads that land in a range of pool blocks.
+struct RangeReads<D> {
+    inner: D,
+    range: std::ops::Range<u64>,
+    hits: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<D> RangeReads<D> {
+    fn note(&self, b: crate::coords::PoolLba, n: usize) {
+        let (s, e) = (b.get(), b.get() + n as u64);
+        if s < self.range.end && self.range.start < e {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<D: crate::disk::PoolDevice> crate::disk::PoolDevice for RangeReads<D> {
+    async fn flush(&self) -> Result<(), crate::disk::DiskError> {
+        self.inner.flush().await
+    }
+    async fn capacity_blocks(&self) -> Result<u64, crate::disk::DiskError> {
+        self.inner.capacity_blocks().await
+    }
+    async fn read_block(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &mut crate::disk::Block,
+    ) -> Result<(), crate::disk::DiskError> {
+        self.note(b, 1);
+        self.inner.read_block(b, buf).await
+    }
+    async fn read_blocks(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &mut [crate::disk::Block],
+    ) -> Result<(), crate::disk::DiskError> {
+        self.note(b, buf.len());
+        self.inner.read_blocks(b, buf).await
+    }
+    async fn write_block(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &crate::disk::Block,
+    ) -> Result<(), crate::disk::DiskError> {
+        self.inner.write_block(b, buf).await
+    }
+    async fn write_blocks(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &[crate::disk::Block],
+    ) -> Result<(), crate::disk::DiskError> {
+        self.inner.write_blocks(b, buf).await
+    }
+    async fn reconstruct_candidates(
+        &self,
+        b: crate::coords::PoolLba,
+    ) -> Result<crate::disk::Candidates, crate::disk::DiskError> {
+        self.note(b, 1);
+        self.inner.reconstruct_candidates(b).await
+    }
+    async fn repair_block(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &crate::disk::Block,
+    ) -> Result<(), crate::disk::DiskError> {
+        self.inner.repair_block(b, buf).await
+    }
+    fn pool(&self) -> &Pool {
+        self.inner.pool()
+    }
+}
+
+/// A writer's free space is only what the committer lends it, so opening
+/// the pool as a writer reads no space map: on a pool the committer keeps
+/// syncing, that read raced it, found both slots of a busy metaslab
+/// rewritten past the TXG the open chose, and warned "no valid space map
+/// slot" (seen on compose, Phase 3 gate). Every metaslab starts with
+/// nothing free.
+#[tokio::test]
+async fn a_writer_opens_without_reading_the_space_maps() {
+    use crate::writer::{
+        CommitError, CommitSink, Committed, DatasetCommit, FsCommit, FsCommitted, LentMetaslab,
+    };
+    struct NoSink;
+    #[async_trait::async_trait]
+    impl CommitSink for NoSink {
+        fn writer(&self) -> crate::types::LeaseRef {
+            unreachable!()
+        }
+        async fn lease_metaslab(&self, _: u64) -> Result<LentMetaslab, CommitError> {
+            unreachable!()
+        }
+        async fn return_metaslab(&self, _: crate::types::MetaslabIdx) -> Result<(), CommitError> {
+            unreachable!()
+        }
+        async fn commit(&self, _: DatasetCommit) -> Result<Committed, CommitError> {
+            unreachable!()
+        }
+        async fn commit_fs(&self, _: FsCommit) -> Result<FsCommitted, CommitError> {
+            unreachable!()
+        }
+        async fn claim_dataset(
+            &self,
+            _: &crate::types::DatasetName,
+            _: &crate::types::Holding,
+        ) -> Result<(), CommitError> {
+            unreachable!()
+        }
+    }
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    let l = fs.layout;
+    let slots = l.slot_lba(0, 0).get()
+        ..l.slot_lba(0, 0).get() + l.metaslab_count * SPACEMAP_SLOTS * l.spacemap_slot_blocks;
+    drop(fs);
+
+    let open = |hits: Arc<std::sync::atomic::AtomicU64>| {
+        let slots = slots.clone();
+        let pool = &pool;
+        async move {
+            RangeReads {
+                inner: pool.dev().await,
+                range: slots,
+                hits,
+            }
+        }
+    };
+    // The committer does read them (the counter sees slot reads).
+    let hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    drop(FileSystem::load(open(hits.clone()).await).await.unwrap());
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 0);
+
+    let hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let w = FileSystem::load_writer(open(hits.clone()).await, Arc::new(NoSink))
+        .await
+        .unwrap();
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(w.metaslabs.len(), l.metaslab_count as usize);
+    for ms in w.metaslabs.iter() {
+        let ms = ms.read().await;
+        assert_eq!(ms.free_blocks(), 0);
+        assert!(!ms.dirty);
+    }
 }

@@ -968,7 +968,10 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         *fs.degraded.lock() = degraded;
         *fs.miss_seen.lock() = fs.miss_counts();
         fs.adopt_disks().await;
-        let (metaslabs, missing) = fs.load_metaslabs(uber.txg, !rewound).await?;
+        let (metaslabs, missing) = match fs.by_role() {
+            View::Writer(_) => (fs.unloaded_metaslabs(), Vec::new()),
+            _ => fs.load_metaslabs(uber.txg, !rewound).await?,
+        };
         // A committer's rewind rebuilds them (`settle_rewind`).
         if !missing.is_empty() && !(rewound && matches!(fs.by_role(), View::Committer(_))) {
             eprintln!(
