@@ -103,7 +103,16 @@ impl TlsConfig {
     }
 
     /// A rustls client config: trust the bundle, present the identity.
+    /// Sessions are never resumed (S11): a resumed session skips the server
+    /// certificate check, so a peer revoked since the last full handshake
+    /// would still be accepted.
     pub fn client_config(&self) -> Result<rustls::ClientConfig, String> {
+        let mut config = self.client_config_resuming()?;
+        config.resumption = rustls::client::Resumption::disabled();
+        Ok(config)
+    }
+
+    fn client_config_resuming(&self) -> Result<rustls::ClientConfig, String> {
         install_provider();
         let mut roots = rustls::RootCertStore::empty();
         for c in self.roots()? {
@@ -167,8 +176,17 @@ impl TlsConfig {
             }
         };
         c.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        no_resumption(&mut c);
         Ok(c)
     }
+}
+
+/// A server that resumes no sessions (S11): a resumed handshake skips the
+/// client certificate check, so a client revoked since its last full
+/// handshake would be accepted. No TLS 1.3 tickets, no TLS 1.2 cache.
+pub(crate) fn no_resumption(c: &mut rustls::ServerConfig) {
+    c.send_tls13_tickets = 0;
+    c.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 }
 
 // ---- revocation, on top of the chain checks (see `crate::trust`) ------------
@@ -518,3 +536,7 @@ mod swap_tests {
         assert!(!new_path(&key).exists() && !new_path(&cert).exists());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/tls_tests.rs"]
+mod tests;

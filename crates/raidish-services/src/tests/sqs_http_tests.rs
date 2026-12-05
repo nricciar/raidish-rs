@@ -63,6 +63,17 @@ async fn server(pool: &TestPool) -> Sqs {
 
 impl Sqs {
     async fn raw(&self, target: &str, body: &Value, sign: bool) -> (u16, String, Value) {
+        let payload = sign.then(|| hex::encode(Sha256::digest(body.to_string())));
+        self.raw_as(target, body, payload.as_deref()).await
+    }
+
+    /// Send `body`, signed as carrying `payload` (`None`: unsigned).
+    async fn raw_as(
+        &self,
+        target: &str,
+        body: &Value,
+        payload: Option<&str>,
+    ) -> (u16, String, Value) {
         let body = body.to_string().into_bytes();
         let uri: hyper::Uri = format!("https://{}/", self.addr).parse().unwrap();
         let mut h = HeaderMap::new();
@@ -75,8 +86,8 @@ impl Sqs {
             "x-amz-target",
             HeaderValue::from_str(&format!("AmazonSQS.{}", target)).unwrap(),
         );
-        let signed = if sign {
-            sigv4::sign(
+        let signed = match payload {
+            Some(p) => sigv4::sign_payload(
                 &self.key.0,
                 &self.key.1,
                 "us-east-1",
@@ -84,10 +95,9 @@ impl Sqs {
                 &Method::POST,
                 &uri,
                 &h,
-                &body,
-            )
-        } else {
-            Vec::new()
+                p,
+            ),
+            None => Vec::new(),
         };
         let mut rb = self.http.post(format!("https://{}/", self.addr));
         for (k, v) in &h {
@@ -427,4 +437,24 @@ async fn a_clients_message_history_is_ignored() {
         .unwrap();
     assert!(sent <= before, "sent at {}", sent);
     assert!(m["Attributes"].get("DeadLetterQueueSourceArn").is_none());
+}
+
+/// A request's signature covers its body: a body that isn't the one
+/// signed, or one sent as unsigned, is refused, so a signed request
+/// replayed (in its window) can't carry another message (S9).
+#[tokio::test]
+async fn a_body_that_was_not_signed_is_refused() {
+    let pool = TestPool::new().await;
+    let s = server(&pool).await;
+    let q = s.url("q");
+    let signed = json!({"QueueUrl": q, "MessageBody": "signed"});
+    let sent = json!({"QueueUrl": q, "MessageBody": "swapped"});
+    let sha = hex::encode(Sha256::digest(signed.to_string()));
+    let (st, _, v) = s.raw_as("SendMessage", &sent, Some(&sha)).await;
+    assert_eq!(st, 403, "{}", v);
+    let (st, _, v) = s.raw_as("SendMessage", &sent, Some(sigv4::UNSIGNED)).await;
+    assert_eq!(st, 403, "{}", v);
+
+    let v = s.ok("ReceiveMessage", json!({"QueueUrl": q})).await;
+    assert!(v["Messages"].as_array().is_none_or(Vec::is_empty), "{}", v);
 }

@@ -428,3 +428,195 @@ async fn a_writer_opens_without_reading_the_space_maps() {
         assert!(!ms.dirty);
     }
 }
+
+fn uberblock_at(txg: u64) -> crate::fs::Uberblock {
+    crate::fs::Uberblock {
+        magic: 0,
+        version: 0,
+        txg: Txg::from_raw(txg),
+        timestamp: 0,
+        objects: crate::object::TreeRoot {
+            ptr: None,
+            levels: 0,
+        },
+        degraded: Vec::new(),
+        next_object: 0,
+        datasets: crate::disk::FileId::from_raw(0),
+    }
+}
+
+/// D5: a settle given up on while it waits for the in-memory uberblock's
+/// lock must leave the landed uberblock in the tail. Losing it would let
+/// the metaslabs advance to the commit's TXG while the uberblock stays at
+/// the one before, and the next commit would reuse that TXG.
+#[tokio::test]
+async fn settle_cancelled_waiting_for_the_uberblock_keeps_it() {
+    let txg = Txg::from_raw(5);
+    let metaslabs = vec![Arc::new(tokio::sync::RwLock::new(
+        MetaslabState::new_empty(0, 64, ALIGN),
+    ))];
+    let scan_hold = std::sync::atomic::AtomicUsize::new(0);
+    let uberblock = tokio::sync::Mutex::new(uberblock_at(4));
+    let mut tail = crate::tx::CommitTail {
+        txg,
+        synced: vec![SyncedMetaslab {
+            ms_idx: 0,
+            slot: 1,
+            freeing: Vec::new(),
+        }],
+        landed: true,
+        uberblock: Some(uberblock_at(5)),
+    };
+
+    // Someone else holds the uberblock: the settle waits, and is dropped.
+    let held = uberblock.lock().await;
+    {
+        let settle = settle_tail(&mut tail, &metaslabs, &scan_hold, &uberblock);
+        futures::pin_mut!(settle);
+        assert!(futures::poll!(settle.as_mut()).is_pending());
+    }
+    drop(held);
+    assert!(
+        tail.uberblock.is_some(),
+        "the landed uberblock was dropped with the cancelled settle"
+    );
+    assert_eq!(tail.synced.len(), 1, "nothing after the uberblock ran");
+
+    // The settle that finishes the job (as `Tx`'s drop does) advances both.
+    settle_tail(&mut tail, &metaslabs, &scan_hold, &uberblock).await;
+    assert_eq!(uberblock.lock().await.txg, txg);
+    let ms = metaslabs[0].read().await;
+    assert_eq!(ms.synced_txg, txg);
+    assert_eq!(ms.active_slot, Some(1));
+}
+
+/// Refuses writes into a range of pool blocks (a crash before they land).
+struct FailWrites<D> {
+    inner: D,
+    range: std::ops::Range<u64>,
+}
+
+impl<D> FailWrites<D> {
+    fn check(&self, b: crate::coords::PoolLba, n: usize) -> Result<(), crate::disk::DiskError> {
+        let (s, e) = (b.get(), b.get() + n as u64);
+        if s < self.range.end && self.range.start < e {
+            return Err(crate::disk::DiskError::IoError(std::io::Error::other(
+                "test: crashed before this write",
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl<D: crate::disk::PoolDevice> crate::disk::PoolDevice for FailWrites<D> {
+    async fn flush(&self) -> Result<(), crate::disk::DiskError> {
+        self.inner.flush().await
+    }
+    async fn capacity_blocks(&self) -> Result<u64, crate::disk::DiskError> {
+        self.inner.capacity_blocks().await
+    }
+    async fn read_block(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &mut crate::disk::Block,
+    ) -> Result<(), crate::disk::DiskError> {
+        self.inner.read_block(b, buf).await
+    }
+    async fn read_blocks(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &mut [crate::disk::Block],
+    ) -> Result<(), crate::disk::DiskError> {
+        self.inner.read_blocks(b, buf).await
+    }
+    async fn write_block(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &crate::disk::Block,
+    ) -> Result<(), crate::disk::DiskError> {
+        self.check(b, 1)?;
+        self.inner.write_block(b, buf).await
+    }
+    async fn write_blocks(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &[crate::disk::Block],
+    ) -> Result<(), crate::disk::DiskError> {
+        self.check(b, buf.len())?;
+        self.inner.write_blocks(b, buf).await
+    }
+    async fn reconstruct_candidates(
+        &self,
+        b: crate::coords::PoolLba,
+    ) -> Result<crate::disk::Candidates, crate::disk::DiskError> {
+        self.inner.reconstruct_candidates(b).await
+    }
+    async fn repair_block(
+        &self,
+        b: crate::coords::PoolLba,
+        buf: &crate::disk::Block,
+    ) -> Result<(), crate::disk::DiskError> {
+        self.check(b, 1)?;
+        self.inner.repair_block(b, buf).await
+    }
+    fn pool(&self) -> &Pool {
+        self.inner.pool()
+    }
+}
+
+/// D6: a writable rewind commits past the newest TXG in the ring. Its
+/// space maps must not go into the slot that newest TXG's uberblock relies
+/// on: if the rewind then dies before its own uberblock lands, a normal
+/// import opens that newest TXG and must still find its space maps.
+#[tokio::test]
+async fn a_rewind_that_dies_before_its_uberblock_leaves_the_newest_txg_whole() {
+    use crate::fs::{LoadOptions, Rewind};
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    fs.write_file(Path::new("/a"), &[1u8; 200_000])
+        .await
+        .unwrap();
+    let target = fs.uberblock().await.txg;
+    // The next TXG allocates in the same metaslabs: their other slot.
+    fs.write_file(Path::new("/b"), &[2u8; 200_000])
+        .await
+        .unwrap();
+    let newest = fs.uberblock().await.txg;
+    assert!(newest > target);
+    let header = fs.header.clone();
+    drop(fs);
+
+    // The rewind to `target` dies before its uberblock lands.
+    let ring =
+        header.uberblock_start.get()..header.uberblock_start.get() + header.uberblock_blocks();
+    let dying = FailWrites {
+        inner: pool.dev().await,
+        range: ring,
+    };
+    assert!(
+        FileSystem::load_with(
+            dying,
+            LoadOptions {
+                rewind: Rewind::Txg(target)
+            }
+        )
+        .await
+        .is_err(),
+        "the rewind's uberblock write was refused"
+    );
+
+    // A normal import is still TXG `newest`, with /b's space allocated.
+    let fs = pool.load().await;
+    assert_eq!(fs.uberblock().await.txg, newest);
+    assert_eq!(
+        fs.read_file(Path::new("/b")).await.unwrap(),
+        vec![2u8; 200_000]
+    );
+    let report = fs.fsck().await.unwrap();
+    assert!(
+        report.is_clean(),
+        "newest TXG lost its space maps to the rewind: {}",
+        report
+    );
+}

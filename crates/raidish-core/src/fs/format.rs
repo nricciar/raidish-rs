@@ -273,6 +273,31 @@ pub async fn probe_superblock_of<D: PoolDevice>(dev: &D) -> Result<Option<Superb
     if read_any { Ok(None) } else { Err(Unreadable) }
 }
 
+/// Whether `format` may write over what `dev` holds (O1). Blank disks are
+/// fine. An existing pool is destroyed only when the operator names its
+/// guid (`destroy`, as `--destroy-pool` gives it), so a mistyped config or
+/// a free `pool` lease can't wipe a live pool. Disks that can't be read
+/// at all are refused: nothing says whether a pool is on them.
+pub async fn check_format_target<D: PoolDevice>(
+    dev: &D,
+    destroy: Option<u64>,
+) -> Result<(), String> {
+    match probe_superblock_of(dev).await {
+        Ok(None) => Ok(()),
+        Ok(Some(sb)) if destroy == Some(sb.pool_guid) => Ok(()),
+        Ok(Some(sb)) => Err(format!(
+            "these disks hold pool {:016x} ({} blocks): formatting destroys it. \
+             To do that anyway, pass --destroy-pool {:016x}",
+            sb.pool_guid, sb.total_blocks, sb.pool_guid
+        )),
+        Err(Unreadable) => Err(
+            "no superblock copy could be read, so whether a pool is on these disks \
+             can't be checked: bring the disks online first"
+                .into(),
+        ),
+    }
+}
+
 /// Every valid uberblock version in `dev`'s ring, newest first (one per
 /// TXG). Read without a pool value, to decide whether there is one.
 pub(crate) async fn uberblock_ring_of<D: PoolDevice>(dev: &D) -> Vec<Uberblock> {

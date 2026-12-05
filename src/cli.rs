@@ -50,6 +50,10 @@ enum Commands {
         /// Override the pool size in 4 KiB blocks (e.g. for HTTP-only disks).
         #[arg(long)]
         blocks: Option<u64>,
+        /// Format over the existing pool with this guid (16 hex digits, as
+        /// the refusal names it), destroying everything in it.
+        #[arg(long, value_name = "GUID", value_parser = parse_guid)]
+        destroy_pool: Option<u64>,
     },
     Load,
     Nbd {
@@ -135,6 +139,11 @@ enum Commands {
         /// for maintenance: fsck --repair, format, defrag).
         #[arg(long)]
         no_committer: bool,
+
+        /// Serve the API on a non-loopback address without `tls:`. Every
+        /// caller then has full access to every disk.
+        #[arg(long)]
+        insecure: bool,
     },
     /// Serve the Kubernetes CSI driver (`csi.raidish.io`) on a unix socket:
     /// pods get raidish volumes as persistent volumes. Runs as root on every
@@ -403,6 +412,12 @@ impl Commands {
     }
 }
 
+/// A pool guid as `format` names it: 16 hex digits.
+fn parse_guid(s: &str) -> Result<u64, String> {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16)
+        .map_err(|_| format!("'{}' isn't a pool guid (16 hex digits)", s))
+}
+
 fn load_config(path: &str) -> std::io::Result<Config> {
     // Expand tilde to home directory
     let expanded_path = if path.starts_with("~/") {
@@ -657,11 +672,20 @@ pub async fn main() -> std::io::Result<()> {
         port,
         address,
         no_committer,
+        insecure,
     } = &cli.command
     {
-        crate::server::listen(&config, spec, opts, address, *port, *no_committer)
-            .await
-            .unwrap_or_else(|e| fail(e));
+        crate::server::listen(
+            &config,
+            spec,
+            opts,
+            address,
+            *port,
+            *no_committer,
+            *insecure,
+        )
+        .await
+        .unwrap_or_else(|e| fail(e));
         return Ok(());
     }
 
@@ -1011,7 +1035,13 @@ pub async fn main() -> std::io::Result<()> {
                 .unwrap_or_else(|e| fail(e));
             fs.sync().await.unwrap_or_else(|e| fail(e));
         }
-        Commands::Format { blocks } => {
+        Commands::Format {
+            blocks,
+            destroy_pool,
+        } => {
+            crate::fs::check_format_target(&raid, destroy_pool)
+                .await
+                .unwrap_or_else(|e| fail(format!("format: {}", e)));
             let blocks = match blocks {
                 Some(b) => b,
                 None => raid.capacity_blocks().await.unwrap_or_else(|e| {

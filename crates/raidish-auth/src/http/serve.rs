@@ -62,6 +62,7 @@ impl Server {
             .with_client_cert_verifier(self.trust.clone())
             .with_cert_resolver(self.cert.clone());
         c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        crate::tls::no_resumption(&mut c);
         Arc::new(c)
     }
 }

@@ -523,10 +523,29 @@ pub fn sign(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Vec<(String, String)> {
+    let payload = hex::encode(Sha256::digest(body));
+    sign_payload(
+        access_key, secret, region, service, method, uri, headers, &payload,
+    )
+}
+
+/// [`sign`], naming the payload as given (`x-amz-content-sha256`): a
+/// body's hash, or one of the unsigned forms.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_payload(
+    access_key: &str,
+    secret: &str,
+    region: &str,
+    service: &str,
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    payload: &str,
+) -> Vec<(String, String)> {
     let now = chrono::Utc::now();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
     let date = now.format("%Y%m%d").to_string();
-    let payload = hex::encode(Sha256::digest(body));
+    let payload = payload.to_string();
     let mut h = headers.clone();
     h.insert("x-amz-date", amz_date.parse().unwrap());
     h.insert("x-amz-content-sha256", payload.parse().unwrap());

@@ -9,6 +9,39 @@ use crate::disks::DiskSet;
 use crate::{api, cluster};
 use std::sync::Arc;
 
+/// Whether the API may listen on `address` (S3). Without `tls:` every
+/// caller is anonymous and gets the `node` role (raw disk writes, Raft), so
+/// that is only allowed on a loopback address unless the operator says
+/// `--insecure` outright.
+pub fn check_api_bind(address: &str, tls: bool, insecure: bool) -> Result<(), String> {
+    if tls || is_loopback(address) {
+        return Ok(());
+    }
+    if insecure {
+        tracing::warn!(
+            "INSECURE: serving the API on {} without TLS: anyone who can reach it \
+             can read and write every disk",
+            address
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to serve the API on {} without TLS: anyone who could reach it \
+         could read and write every disk. Configure `tls:`, listen on 127.0.0.1, \
+         or pass --insecure",
+        address
+    ))
+}
+
+/// A loopback address (or `localhost`), with or without brackets.
+fn is_loopback(address: &str) -> bool {
+    let host = address.trim_start_matches('[').trim_end_matches(']');
+    host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Serve this node until it is asked to stop. Err: the config can't be
 /// served (said once, before anything starts).
 pub async fn listen(
@@ -18,7 +51,9 @@ pub async fn listen(
     address: &str,
     port: Option<u16>,
     no_committer: bool,
+    insecure: bool,
 ) -> Result<(), String> {
+    check_api_bind(address, config.tls.is_some(), insecure)?;
     let serve = config.serve_disks()?;
     let paths: Vec<&str> = serve.iter().map(|s| s.as_str()).collect();
     let disks = Arc::new(DiskSet::new_with(&paths, opts).await);
@@ -422,3 +457,7 @@ impl raidish_ca::CaEvents for CaEventSink {
         self.0.clear(subject)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/server_tests.rs"]
+mod tests;
