@@ -422,6 +422,11 @@ async fn handle_inner<R: Mutable>(
         &parts.headers,
         Some(&sha),
     )?;
+    // The signature covers the body only through its hash: a body that
+    // isn't the one signed, or sent unsigned, is refused (S9).
+    if !matches!(&signed.payload, sigv4::Payload::Sha256(want) if *want == sha) {
+        return Err(ErrQ::from(AuthError::Mismatch));
+    }
     // A readonly token's keys look, and change nothing (receiving does).
     const READS: &[&str] = &[
         "GetQueueUrl",

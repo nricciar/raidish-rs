@@ -275,8 +275,13 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         // uberblocks, and newest-wins must never pick one again; nor
         // may a copy of one outrank the tombstones below in a repair.
         if let Some(newest) = r.ring.iter().map(|u| u.txg).max() {
-            let mut u = self.uberblock.lock().await;
-            u.txg = u.txg.max(newest);
+            {
+                let mut u = self.uberblock.lock().await;
+                u.txg = u.txg.max(newest);
+            }
+            // Nor may this commit's space maps overwrite the slots `newest`
+            // relies on, until its uberblock has replaced it (D6).
+            self.guard_newest_slots(newest).await;
         }
         let txg = self.commit_locked(tx).await?;
         tracing::info!("rewind: committed as TXG {}", txg);

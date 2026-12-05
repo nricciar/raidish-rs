@@ -268,3 +268,29 @@ async fn h9_capacity_is_found_with_a_member_offline() {
     assert_eq!(disks.shard_capacity(&all).await.unwrap(), want);
     assert!(disks.shard_capacity(&all[2..]).await.is_err());
 }
+
+/// O1: `format` writes over blank disks, but an existing pool only when the
+/// operator names its guid.
+#[tokio::test]
+async fn format_refuses_an_existing_pool_unless_named() {
+    let pool = crate::test_util::TestPool::new().await;
+    crate::fs::check_format_target(&pool.dev().await, None)
+        .await
+        .expect("blank disks may be formatted");
+
+    let guid = pool.format().await.superblock().pool_guid;
+    let dev = pool.dev().await;
+    let e = crate::fs::check_format_target(&dev, None)
+        .await
+        .expect_err("an existing pool is refused");
+    assert!(e.contains(&format!("--destroy-pool {:016x}", guid)), "{e}");
+    assert!(
+        crate::fs::check_format_target(&dev, Some(guid ^ 1))
+            .await
+            .is_err(),
+        "another pool's guid doesn't count"
+    );
+    crate::fs::check_format_target(&dev, Some(guid))
+        .await
+        .expect("named by its guid");
+}

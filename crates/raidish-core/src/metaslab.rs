@@ -614,8 +614,15 @@ pub(crate) async fn settle_tail(
     uberblock: &tokio::sync::Mutex<crate::fs::Uberblock>,
 ) {
     let txg = tail.txg;
-    if let Some(u) = tail.uberblock.take() {
-        *uberblock.lock().await = u;
+    if tail.uberblock.is_some() {
+        // Locked first, taken after: given up on while waiting for the
+        // lock, the uberblock stays in the tail for the next settle (D5).
+        // Taken before the wait, it would be lost while the metaslabs
+        // still advance to `txg`, and the next commit would reuse `txg`.
+        let mut current = uberblock.lock().await;
+        if let Some(u) = tail.uberblock.take() {
+            *current = u;
+        }
     }
     while let Some(idx) = tail.synced.last().map(|s| s.ms_idx) {
         let mut ms = metaslabs[idx].write().await;
@@ -907,6 +914,32 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             self.write_raw_block_txg(lba + b, txg, chunk).await?;
         }
         Ok(())
+    }
+
+    /// Before a rewind commits (D6): point each metaslab's active slot at
+    /// the slot holding its newest state as of `newest`, the newest TXG in
+    /// the uberblock ring, so the rewind's space maps go into the *other*
+    /// slot. A rewind opened at an older TXG loaded the slot of that TXG,
+    /// and its commit would otherwise overwrite the slot `newest` relies
+    /// on: dying before its own uberblock landed, it would leave `newest`
+    /// importable with an older slot's maps (live blocks free).
+    pub(crate) async fn guard_newest_slots(&self, newest: Txg) {
+        for (ms_idx, ms) in self.metaslabs.iter().enumerate() {
+            let mut best: Option<(Txg, u64)> = None;
+            for slot in 0..SPACEMAP_SLOTS {
+                if let Some((txg, _)) = self
+                    .read_slot(self.layout.slot_lba(ms_idx, slot), newest, false)
+                    .await
+                    && txg <= newest
+                    && best.is_none_or(|(t, _)| txg > t)
+                {
+                    best = Some((txg, slot));
+                }
+            }
+            if let Some((_, slot)) = best {
+                ms.write().await.active_slot = Some(slot);
+            }
+        }
     }
 
     /// Release the deferred frees a scan held back (call after the hold is
