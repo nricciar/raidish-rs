@@ -62,7 +62,7 @@ impl CaService {
         let dek = self.dek_at(&pki)?;
         let next = IssuerId(pki.issuers.keys().map(|i| i.0).max().unwrap_or(0) + 1);
         if req.id != next {
-            return Err(CaError::conflict(format!(
+            return Err(CaError::stale(format!(
                 "the next issuer is {}, not {}: make it again",
                 next, req.id
             )));
@@ -113,7 +113,7 @@ impl CaService {
                 ),
             }
         );
-        println!("ca: {}", msg);
+        tracing::info!("ca: {}", msg);
         self.event(
             EventKind::CaIssuerAdded,
             raidish_types::api_types::Subject::Cluster,
@@ -163,7 +163,7 @@ impl CaService {
                 n => format!(" ({} others besides the cluster's)", n),
             }
         );
-        println!("ca: {}", msg);
+        tracing::info!("ca: {}", msg);
         self.event(
             EventKind::CaIssuerRevoked,
             raidish_types::api_types::Subject::Cluster,

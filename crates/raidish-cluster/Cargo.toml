@@ -5,12 +5,16 @@ edition = "2024"
 description = "The RAIDish cluster: the nodes' Raft group (openraft) and the lease API."
 
 [features]
-testutil = ["raidish-types/testutil", "raidish-auth/testutil"]
+testutil = ["raidish-types/testutil", "raidish-auth/testutil", "dep:raidish-core", "raidish-core/testutil"]
 
 [dependencies]
+tracing = { workspace = true }
+raidish-util = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
+# The disk-server fence, for `testing`.
+raidish-core = { workspace = true, optional = true }
 openraft = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "fs", "sync"] }
 futures = { workspace = true }
@@ -26,5 +30,9 @@ url = { workspace = true }
 
 [dev-dependencies]
 raidish-types = { workspace = true, features = ["testutil"] }
+raidish-core = { workspace = true, features = ["testutil"] }
+raidish-auth = { workspace = true, features = ["http", "testutil"] }
+serde_json = { workspace = true }
+futures = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

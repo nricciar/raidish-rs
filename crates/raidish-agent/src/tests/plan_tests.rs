@@ -1,10 +1,12 @@
 //! The agent's decisions (`volumes::plan`, `vms::plan`) as tables: what a
 //! tick does from what it sees, without a cluster, a pool or libvirt.
 
-use crate::cluster::state::{ClusterState, Lease, MigrationRecord};
+use crate::cluster::state::{ClusterStateView, Lease, MigrationRecord};
 use crate::inode::{DatasetProps, Transport};
 use crate::placement::Placement;
-use crate::types::{DatasetName, Epoch, Holder, HolderRole, LeaseResource, VmName, VolumeInfo};
+use crate::types::{
+    DatasetName, Epoch, Holder, HolderRole, LeaseResource, NodeId, VmName, VolumeInfo,
+};
 use crate::vm::{DomMeta, DomOwner, DomState, LocalVm, VmDisks, VmSpec};
 use crate::vms::VmBook;
 use crate::vms::plan::{VmAction, migration_target, plan_domain};
@@ -14,7 +16,12 @@ use crate::volumes::plan::{VolumeAction, plan_proxies, plan_volumes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-const ME: &str = "node-0";
+/// Node `k`.
+const fn n(k: u64) -> NodeId {
+    NodeId::from_raw(k)
+}
+
+const ME: NodeId = n(0);
 const OWNER: &str = "agent:node-0";
 
 fn dn(s: &str) -> DatasetName {
@@ -70,13 +77,13 @@ impl VolumeView for Here {
 }
 
 /// A volume placed on `nodes` (first live wins), exported over NVMe.
-fn vol(name: &str, nodes: &[&str]) -> VolumeInfo {
+fn vol(name: &str, nodes: &[NodeId]) -> VolumeInfo {
     VolumeInfo {
         name: dn(name),
         size_bytes: 1 << 20,
         volblocksize: 4096,
         props: DatasetProps {
-            nodes: nodes.iter().map(|s| s.to_string()).collect(),
+            nodes: nodes.to_vec(),
             automount: Some(Transport::Nvme),
             enabled: true,
             move_to: None,
@@ -86,12 +93,12 @@ fn vol(name: &str, nodes: &[&str]) -> VolumeInfo {
 }
 
 /// This node's view: `live` nodes, these volumes, peer I/O on.
-fn view(live: &[&str], vols: Vec<VolumeInfo>) -> Placement {
+fn view(live: &[NodeId], vols: Vec<VolumeInfo>) -> Placement {
     Placement {
-        me: ME.into(),
-        state: ClusterState::default(),
+        me: ME,
+        state: ClusterStateView::default(),
         now: 1_000,
-        live: live.iter().map(|s| s.to_string()).collect(),
+        live: live.iter().copied().collect(),
         avoid: Default::default(),
         peer_on: true,
         volumes: vols.into_iter().map(|v| (v.name.clone(), v)).collect(),
@@ -100,14 +107,14 @@ fn view(live: &[&str], vols: Vec<VolumeInfo>) -> Placement {
 }
 
 /// `node`'s agent holds volume `v`'s lease.
-fn held(p: &mut Placement, v: &str, node: &str) {
+fn held(p: &mut Placement, v: &str, node: NodeId) {
     p.state.leases.insert(
-        LeaseResource::dataset(v),
+        LeaseResource::dataset(&dn(v)),
         Lease {
             owner: format!("agent:{}", node),
             holder: Holder {
                 role: HolderRole::Agent,
-                node: Some(node.into()),
+                node: Some(node),
                 ..Default::default()
             },
             epoch: Epoch::from(1),
@@ -117,17 +124,15 @@ fn held(p: &mut Placement, v: &str, node: &str) {
     );
 }
 
-fn attach(p: &mut Placement, v: &str, nodes: &[&str]) {
-    p.state
-        .attached
-        .insert(v.into(), nodes.iter().map(|s| s.to_string()).collect());
+fn attach(p: &mut Placement, v: &str, nodes: &[NodeId]) {
+    p.state.attached.insert(dn(v), nodes.to_vec());
 }
 
 // ---- volumes ----
 
 #[test]
 fn a_volume_that_belongs_here_and_runs_nowhere_is_started() {
-    let p = view(&[ME, "node-1"], vec![vol("a", &[ME])]);
+    let p = view(&[ME, n(1)], vec![vol("a", &[ME])]);
     assert_eq!(
         plan_volumes(&p, &Here::default()),
         vec![VolumeAction::Start {
@@ -140,7 +145,7 @@ fn a_volume_that_belongs_here_and_runs_nowhere_is_started() {
     assert!(plan_volumes(&p, &Here::default().writes("a", Transport::Nvme)).is_empty());
     // Someone else still holds its lease: wait for them to let go.
     let mut p = p;
-    held(&mut p, "a", "node-1");
+    held(&mut p, "a", n(1));
     assert!(plan_volumes(&p, &Here::default()).is_empty());
 }
 
@@ -166,24 +171,24 @@ fn a_vms_volume_is_exported_not_attached() {
 fn a_volume_going_elsewhere_is_handed_over_only_where_it_can_be() {
     let here = Here::default().writes("a", Transport::Nvme);
     // Placed on node-1, attached there too: handed over.
-    let mut p = view(&[ME, "node-1"], vec![vol("a", &["node-1"])]);
-    attach(&mut p, "a", &[ME, "node-1"]);
+    let mut p = view(&[ME, n(1)], vec![vol("a", &[n(1)])]);
+    attach(&mut p, "a", &[ME, n(1)]);
     p.state
         .attached
         .get_mut("a")
         .unwrap()
-        .retain(|n| n == "node-1");
+        .retain(|k| *k == n(1));
     let hand = vec![VolumeAction::HandOff {
         name: dn("a"),
-        to: "node-1".into(),
+        to: n(1),
     }];
     assert_eq!(plan_volumes(&p, &here), hand);
     // Asked to move there: handed over too.
-    let mut q = view(&[ME, "node-1"], vec![vol("a", &[])]);
-    q.volumes.get_mut(&dn("a")).unwrap().props.move_to = Some("node-1".into());
+    let mut q = view(&[ME, n(1)], vec![vol("a", &[])]);
+    q.volumes.get_mut(&dn("a")).unwrap().props.move_to = Some(n(1));
     assert_eq!(plan_volumes(&q, &here), hand);
     // Neither attached nor asked to move there: stopped (node-1 starts it).
-    let r = view(&[ME, "node-1"], vec![vol("a", &["node-1"])]);
+    let r = view(&[ME, n(1)], vec![vol("a", &[n(1)])]);
     assert_eq!(plan_volumes(&r, &here), vec![VolumeAction::Stop(dn("a"))]);
     // No peer I/O: stopped.
     p.peer_on = false;
@@ -205,11 +210,11 @@ fn a_volume_is_stopped_when_gone_moved_away_or_reexported_unless_a_vm_pins_it() 
     q.volumes.get_mut(&dn("a")).unwrap().props.automount = Some(Transport::Nbd);
     assert_eq!(plan_volumes(&q, &here), vec![VolumeAction::Stop(dn("a"))]);
     // A VM here uses it: it stays, wherever it belongs.
-    let mut r = view(&[ME, "node-1"], vec![vol("a", &["node-1"])]);
+    let mut r = view(&[ME, n(1)], vec![vol("a", &[n(1)])]);
     r.vm.in_use.insert(dn("a"));
     assert!(plan_volumes(&r, &here).is_empty());
     // A VM's, and libvirt can't say whether one uses it: it stays too.
-    let mut s = view(&[ME, "node-1"], vec![vol("a", &["node-1"])]);
+    let mut s = view(&[ME, n(1)], vec![vol("a", &[n(1)])]);
     let props = s.volumes[&dn("a")].props.clone();
     s.vm.place.insert(dn("a"), (props, None));
     s.vm.libvirt_unknown = true;
@@ -219,8 +224,8 @@ fn a_volume_is_stopped_when_gone_moved_away_or_reexported_unless_a_vm_pins_it() 
 #[test]
 fn proxies_follow_attachment_writer_and_transport() {
     // Attached here and written on node-1: proxied here.
-    let mut p = view(&[ME, "node-1"], vec![vol("a", &["node-1"])]);
-    attach(&mut p, "a", &["node-1", ME]);
+    let mut p = view(&[ME, n(1)], vec![vol("a", &[n(1)])]);
+    attach(&mut p, "a", &[n(1), ME]);
     let add = vec![VolumeAction::AddProxy {
         name: dn("a"),
         transport: Transport::Nvme,
@@ -228,7 +233,7 @@ fn proxies_follow_attachment_writer_and_transport() {
     }];
     // Nobody writes it yet: not yet (the kernel's reads would just wait).
     assert!(plan_proxies(&p, &Here::default()).is_empty());
-    held(&mut p, "a", "node-1");
+    held(&mut p, "a", n(1));
     assert_eq!(plan_proxies(&p, &Here::default()), add);
     // Already proxied, or written here: nothing to add.
     let proxied = Here::default().proxies("a", Transport::Nvme);
@@ -241,13 +246,13 @@ fn proxies_follow_attachment_writer_and_transport() {
         vec![VolumeAction::RemoveProxy(dn("a"))]
     );
     // No longer attached here: removed.
-    attach(&mut p, "a", &["node-1"]);
+    attach(&mut p, "a", &[n(1)]);
     assert_eq!(
         plan_proxies(&p, &proxied),
         vec![VolumeAction::RemoveProxy(dn("a"))]
     );
     // Deleted: removed.
-    let q = view(&[ME, "node-1"], vec![]);
+    let q = view(&[ME, n(1)], vec![]);
     assert_eq!(
         plan_proxies(&q, &proxied),
         vec![VolumeAction::RemoveProxy(dn("a"))]
@@ -278,7 +283,7 @@ fn dom(name: &str, vols: &[&str], owner: DomOwner) -> LocalVm {
             change: 1,
             owner,
             pool: String::new(),
-            node: ME.into(),
+            node: ME.name(),
         },
         vcpus: None,
         memory: None,
@@ -293,12 +298,9 @@ fn ours(name: &str, vols: &[&str]) -> LocalVm {
 
 /// VM `vm` defined (on `vols`) and wanted running; its volumes placed
 /// on `nodes`, written here.
-fn vm_setup(vm: &str, vols: &[&str], nodes: &[&str]) -> (Placement, VmBook, Here) {
-    let mut p = view(
-        &[ME, "node-1"],
-        vols.iter().map(|v| vol(v, nodes)).collect(),
-    );
-    p.state.vms.insert(vm.into(), 0);
+fn vm_setup(vm: &str, vols: &[&str], nodes: &[NodeId]) -> (Placement, VmBook, Here) {
+    let mut p = view(&[ME, n(1)], vols.iter().map(|v| vol(v, nodes)).collect());
+    p.state.vms.insert(vmn(vm), 0);
     let mut book = VmBook::default();
     book.specs.insert(vmn(vm), spec(vm, vols));
     let mut here = Here::default();
@@ -360,11 +362,11 @@ fn a_vm_migrating_here_waits_for_its_volumes_then_is_made_ours() {
 
 #[test]
 fn a_vm_leaving_by_migration_is_left_alone() {
-    let (p, mut book, here) = vm_setup("web", &["w0"], &["node-1"]);
+    let (p, mut book, here) = vm_setup("web", &["w0"], &[n(1)]);
     book.states.insert(
         vmn("web"),
         VmState::HandingOffVolumes(crate::vms::migrate::Migrated {
-            to: "node-1".into(),
+            to: n(1),
             volumes: vec![dn("w0")],
             detached: false,
         }),
@@ -374,7 +376,7 @@ fn a_vm_leaving_by_migration_is_left_alone() {
 
 #[test]
 fn a_vm_that_doesnt_belong_here_is_shut_down_then_forced_off() {
-    let (p, mut book, here) = vm_setup("web", &["w0"], &["node-1"]);
+    let (p, mut book, here) = vm_setup("web", &["w0"], &[n(1)]);
     let v = ours("web", &["w0"]);
     let now = Instant::now();
     let step = |book: &VmBook| match plan_domain(&p, book, &here, &v, false, T, now).as_slice() {
@@ -382,7 +384,7 @@ fn a_vm_that_doesnt_belong_here_is_shut_down_then_forced_off() {
             VmAction::Unwanted {
                 migrate_to, stop, ..
             },
-        ] => (migrate_to.clone(), *stop),
+        ] => (*migrate_to, *stop),
         other => panic!("{:?}", other),
     };
     // Not asked to move: no migration, the shutdown is sent.
@@ -427,7 +429,7 @@ fn a_vm_that_doesnt_belong_here_is_shut_down_then_forced_off() {
 fn moving() -> (Placement, VmBook, Here) {
     let (mut p, book, here) = vm_setup("web", &["w0", "w1"], &[]);
     for v in ["w0", "w1"] {
-        p.volumes.get_mut(&dn(v)).unwrap().props.move_to = Some("node-1".into());
+        p.volumes.get_mut(&dn(v)).unwrap().props.move_to = Some(n(1));
     }
     (p, book, here)
 }
@@ -440,27 +442,23 @@ fn a_vm_asked_to_move_migrates_live_when_it_can() {
         plan(&p, &book, &here, &v),
         vec![VmAction::Unwanted {
             vm: vmn("web"),
-            migrate_to: Some("node-1".into()),
+            migrate_to: Some(n(1)),
             stop: StopStep::Shutdown,
         }]
     );
-    let to = |p: &Placement, book: &VmBook, here: &Here, v: &LocalVm, cold: Option<&str>| {
+    let to = |p: &Placement, book: &VmBook, here: &Here, v: &LocalVm, cold: Option<NodeId>| {
         migration_target(p, book, here, v, false, cold)
     };
-    assert_eq!(to(&p, &book, &here, &v, None).as_deref(), Some("node-1"));
+    assert_eq!(to(&p, &book, &here, &v, None), Some(n(1)));
     // Not live to a node it already failed to move to live.
-    assert_eq!(to(&p, &book, &here, &v, Some("node-1")), None);
+    assert_eq!(to(&p, &book, &here, &v, Some(n(1))), None);
     assert!(matches!(
         plan(
             &p,
             &{
                 VmBook {
                     specs: book.specs.clone(),
-                    states: [(
-                        vmn("web"),
-                        VmState::Stopping(Stopping::cold("node-1".into())),
-                    )]
-                    .into(),
+                    states: [(vmn("web"), VmState::Stopping(Stopping::cold(n(1))))].into(),
                 }
             },
             &here,
@@ -491,14 +489,14 @@ fn a_vm_asked_to_move_migrates_live_when_it_can() {
     assert_eq!(to(&r, &book, &here, &v, None), None);
     // The target isn't live.
     let mut s = p.clone();
-    s.live.remove("node-1");
+    s.live.remove(&n(1));
     assert_eq!(to(&s, &book, &here, &v, None), None);
 }
 
 #[test]
 fn a_running_vms_leaked_attachments_are_detached_unless_it_migrates() {
     let (mut p, book, here) = vm_setup("web", &["w0", "w1"], &[ME]);
-    attach(&mut p, "w1", &[ME, "node-1"]);
+    attach(&mut p, "w1", &[ME, n(1)]);
     let v = ours("web", &["w0", "w1"]);
     assert_eq!(
         plan(&p, &book, &here, &v),
@@ -510,8 +508,8 @@ fn a_running_vms_leaked_attachments_are_detached_unless_it_migrates() {
     p.state.migrations.insert(
         vmn("web"),
         MigrationRecord {
-            from: "node-1".into(),
-            to: ME.into(),
+            from: n(1),
+            to: ME,
             volumes: vec![dn("w0"), dn("w1")],
             since_ms: 0,
         },
@@ -523,15 +521,15 @@ fn a_running_vms_leaked_attachments_are_detached_unless_it_migrates() {
 
 use crate::placement::{Drain, plan_drain};
 
-fn cordon(p: &mut Placement, nodes: &[&str]) {
-    p.avoid = nodes.iter().map(|s| s.to_string()).collect();
+fn cordon(p: &mut Placement, nodes: &[NodeId]) {
+    p.avoid = nodes.iter().copied().collect();
 }
 
 /// H-27: a cordoned node gets nothing new, but keeps what it runs; and a
 /// cordon never leaves a volume nowhere.
 #[test]
 fn h27_a_cordoned_node_gets_nothing_new_and_keeps_what_it_runs() {
-    let mut p = view(&[ME, "node-1"], vec![vol("a", &[]), vol("b", &[])]);
+    let mut p = view(&[ME, n(1)], vec![vol("a", &[]), vol("b", &[])]);
     held(&mut p, "b", ME);
     cordon(&mut p, &[ME]);
     let here = Here::default().writes("b", Transport::Nvme);
@@ -540,9 +538,8 @@ fn h27_a_cordoned_node_gets_nothing_new_and_keeps_what_it_runs() {
         "a goes to node-1, b stays where it runs"
     );
     assert_eq!(
-        p.target(&dn("a"), &p.volume(&dn("a")).unwrap().props.clone())
-            .as_deref(),
-        Some("node-1")
+        p.target(&dn("a"), &p.volume(&dn("a")).unwrap().props.clone()),
+        Some(n(1))
     );
     // Nowhere else to go: here after all.
     let mut p = view(&[ME], vec![vol("a", &[])]);
@@ -557,10 +554,10 @@ fn h27_a_cordoned_node_gets_nothing_new_and_keeps_what_it_runs() {
     );
     // Nor is anything moved (`move_to`) onto a cordoned node.
     let mut v = vol("c", &[]);
-    v.props.move_to = Some("node-1".into());
-    let mut p = view(&[ME, "node-1"], vec![v]);
+    v.props.move_to = Some(n(1));
+    let mut p = view(&[ME, n(1)], vec![v]);
     held(&mut p, "c", ME);
-    cordon(&mut p, &["node-1"]);
+    cordon(&mut p, &[n(1)]);
     assert!(plan_volumes(&p, &Here::default().writes("c", Transport::Nvme)).is_empty());
 }
 
@@ -571,11 +568,11 @@ fn h27_a_cordoned_node_gets_nothing_new_and_keeps_what_it_runs() {
 #[test]
 fn h27_a_drain_moves_each_volume_to_a_node_not_cordoned() {
     let mut moving = vol("m", &[]);
-    moving.props.move_to = Some("node-2".into());
+    moving.props.move_to = Some(n(2));
     let mut to_cordoned = vol("x", &[]);
-    to_cordoned.props.move_to = Some("node-1".into());
+    to_cordoned.props.move_to = Some(n(1));
     let mut p = view(
-        &[ME, "node-1", "node-2"],
+        &[ME, n(1), n(2)],
         vec![
             vol("a", &[]),
             vol("pinned", &[ME]),
@@ -584,7 +581,7 @@ fn h27_a_drain_moves_each_volume_to_a_node_not_cordoned() {
             vol("other", &[]),
         ],
     );
-    cordon(&mut p, &[ME, "node-1"]);
+    cordon(&mut p, &[ME, n(1)]);
     let here = Here::default()
         .writes("a", Transport::Nvme)
         .writes("pinned", Transport::Nvme)
@@ -594,7 +591,7 @@ fn h27_a_drain_moves_each_volume_to_a_node_not_cordoned() {
     assert_eq!(
         d,
         Drain {
-            moves: vec![(dn("a"), "node-2".into()), (dn("x"), "node-2".into())],
+            moves: vec![(dn("a"), n(2)), (dn("x"), n(2))],
             moving: vec![dn("m")],
             stuck: vec![dn("pinned")],
         }
@@ -605,8 +602,8 @@ fn h27_a_drain_moves_each_volume_to_a_node_not_cordoned() {
     let d = plan_drain(&p, &here, &BTreeMap::new());
     assert!(d.done(), "{:?}", d);
     // Every other node cordoned: nowhere to go either.
-    let mut p = view(&[ME, "node-1"], vec![vol("a", &[])]);
-    cordon(&mut p, &[ME, "node-1"]);
+    let mut p = view(&[ME, n(1)], vec![vol("a", &[])]);
+    cordon(&mut p, &[ME, n(1)]);
     let d = plan_drain(
         &p,
         &Here::default().writes("a", Transport::Nvme),
@@ -629,11 +626,11 @@ fn h27_a_drain_moves_each_volume_to_a_node_not_cordoned() {
 /// it may go, not waited on until the drain times out.
 #[test]
 fn h27_a_stale_move_to_is_asked_again() {
-    let mut stale = vol("stale", &[ME, "node-1"]);
-    stale.props.move_to = Some("node-2".into());
-    let mut ok = vol("ok", &[ME, "node-2"]);
-    ok.props.move_to = Some("node-2".into());
-    let mut p = view(&[ME, "node-1", "node-2"], vec![stale, ok]);
+    let mut stale = vol("stale", &[ME, n(1)]);
+    stale.props.move_to = Some(n(2));
+    let mut ok = vol("ok", &[ME, n(2)]);
+    ok.props.move_to = Some(n(2));
+    let mut p = view(&[ME, n(1), n(2)], vec![stale, ok]);
     cordon(&mut p, &[ME]);
     let here = Here::default()
         .writes("stale", Transport::Nvme)
@@ -642,7 +639,7 @@ fn h27_a_stale_move_to_is_asked_again() {
     assert_eq!(
         d,
         Drain {
-            moves: vec![(dn("stale"), "node-1".into())],
+            moves: vec![(dn("stale"), n(1))],
             moving: vec![dn("ok")],
             stuck: vec![],
         }
@@ -655,7 +652,7 @@ fn h27_a_stale_move_to_is_asked_again() {
 fn h27_a_drain_moves_a_vms_disks_by_its_anchor() {
     let mut anchor = vol("vm-root", &[]);
     anchor.props.automount = None; // a VM's: exported for qemu anyway
-    let p = view(&[ME, "node-1"], vec![anchor, vol("vm-data", &[])]);
+    let p = view(&[ME, n(1)], vec![anchor, vol("vm-data", &[])]);
     let anchor_of: BTreeMap<DatasetName, DatasetName> = [
         (dn("vm-root"), dn("vm-root")),
         (dn("vm-data"), dn("vm-root")),
@@ -665,7 +662,7 @@ fn h27_a_drain_moves_a_vms_disks_by_its_anchor() {
         .writes("vm-root", Transport::Nbd)
         .writes("vm-data", Transport::Nbd);
     let d = plan_drain(&p, &here, &anchor_of);
-    assert_eq!(d.moves, vec![(dn("vm-root"), "node-1".into())]);
+    assert_eq!(d.moves, vec![(dn("vm-root"), n(1))]);
     assert!(d.stuck.is_empty());
 }
 
@@ -674,15 +671,15 @@ fn h27_a_drain_moves_a_vms_disks_by_its_anchor() {
 #[test]
 fn h27_a_drained_volume_is_handed_over() {
     let mut v = vol("a", &[]);
-    v.props.move_to = Some("node-1".into());
-    let mut p = view(&[ME, "node-1"], vec![v]);
+    v.props.move_to = Some(n(1));
+    let mut p = view(&[ME, n(1)], vec![v]);
     held(&mut p, "a", ME);
     cordon(&mut p, &[ME]);
     assert_eq!(
         plan_volumes(&p, &Here::default().writes("a", Transport::Nvme)),
         vec![VolumeAction::HandOff {
             name: dn("a"),
-            to: "node-1".into(),
+            to: n(1),
         }]
     );
 }
@@ -692,29 +689,25 @@ fn h27_a_drained_volume_is_handed_over() {
 #[test]
 fn h27_a_draining_nodes_services_go_elsewhere() {
     use crate::services::service_target;
-    let serving: BTreeSet<String> = [ME, "node-1", "node-2"].map(String::from).into();
-    let cordoned: BTreeSet<String> = ["node-1".to_string()].into();
+    let serving: BTreeSet<NodeId> = [ME, n(1), n(2)].into();
+    let cordoned: BTreeSet<NodeId> = [n(1)].into();
     // A service dataset isn't a block volume: no automount.
-    let svc = |nodes: &[&str]| DatasetProps {
+    let svc = |nodes: &[NodeId]| DatasetProps {
         automount: None,
         ..vol("s3", nodes).props
     };
     let props = svc(&[]);
-    let t = |draining, avoid: &BTreeSet<String>| {
+    let t = |draining, avoid: &BTreeSet<NodeId>| {
         service_target(&props, Some(ME), ME, &serving, avoid, draining)
     };
-    assert_eq!(t(false, &cordoned).as_deref(), Some(ME), "held here: kept");
-    assert_eq!(
-        t(true, &cordoned).as_deref(),
-        Some("node-2"),
-        "not to cordoned node-1"
-    );
-    let all: BTreeSet<String> = ["node-1".to_string(), "node-2".to_string()].into();
-    assert_eq!(t(true, &all).as_deref(), Some(ME), "nowhere else: stays");
+    assert_eq!(t(false, &cordoned), Some(ME), "held here: kept");
+    assert_eq!(t(true, &cordoned), Some(n(2)), "not to cordoned node-1");
+    let all: BTreeSet<NodeId> = [n(1), n(2)].into();
+    assert_eq!(t(true, &all), Some(ME), "nowhere else: stays");
     // Pinned here by its node list: stays.
     let pinned = svc(&[ME]);
     assert_eq!(
-        service_target(&pinned, Some(ME), ME, &serving, &cordoned, true).as_deref(),
+        service_target(&pinned, Some(ME), ME, &serving, &cordoned, true),
         Some(ME)
     );
 }

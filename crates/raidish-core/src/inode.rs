@@ -337,6 +337,14 @@ impl LogRegion {
 
 pub use crate::types::{DatasetProps, Transport};
 
+/// The deepest a rename's destination is walked up looking for the moved
+/// directory (see `rename_at_locked`).
+#[cfg(not(test))]
+pub(crate) const MAX_DIR_DEPTH: usize = 4096;
+/// Shallower under test, so a tree past it is quick to build.
+#[cfg(test)]
+pub(crate) const MAX_DIR_DEPTH: usize = 64;
+
 /// An object table record: `DNODES_PER_LEAF` slots, length-prefixed (the
 /// record is zero-padded to its block size).
 fn encode_leaf(slots: &[Option<Dnode>]) -> Result<Vec<u8>, FileSystemError> {
@@ -350,7 +358,10 @@ fn encode_leaf(slots: &[Option<Dnode>]) -> Result<Vec<u8>, FileSystemError> {
 pub(crate) fn decode_leaf(buf: &[u8]) -> Result<Vec<Option<Dnode>>, FileSystemError> {
     let bad = || FileSystemError::InvalidArgument("malformed object table record".into());
     let len = u32::from_le_bytes(buf.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
-    let body = buf.get(4..4 + len).ok_or_else(bad)?;
+    // Checked: usize is 32 bits on wasm (H-9).
+    let body = buf
+        .get(4..len.checked_add(4).ok_or_else(bad)?)
+        .ok_or_else(bad)?;
     let mut slots: Vec<Option<Dnode>> = bincode::deserialize(body)?;
     slots.resize(DNODES_PER_LEAF as usize, None);
     Ok(slots)
@@ -678,9 +689,12 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         }
         check_name(&dst.name)?;
         if moved.kind == ObjType::Directory {
-            // Not into itself: walk up from the destination.
+            // Not into itself: walk up from the destination. A walk that
+            // doesn't reach the root within `MAX_DIR_DEPTH` is refused, not
+            // let through unchecked (H-9): the tree is that deep, or loops.
             let mut at = dst.parent_id;
-            for _ in 0..4096 {
+            let mut depth = 0;
+            loop {
                 if at == moved.id {
                     return Err(FileSystemError::InvalidArgument(format!(
                         "can't move '{}' inside itself",
@@ -689,6 +703,13 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                 }
                 if at == self.root_dir() {
                     break;
+                }
+                depth += 1;
+                if depth > MAX_DIR_DEPTH {
+                    return Err(FileSystemError::InvalidArgument(format!(
+                        "can't move '{}': its destination is more than {} directories deep",
+                        src.name, MAX_DIR_DEPTH
+                    )));
                 }
                 match self.read_dnode(at).await?.parent {
                     Some(p) => at = p,

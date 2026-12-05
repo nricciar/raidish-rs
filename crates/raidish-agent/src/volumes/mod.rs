@@ -112,8 +112,8 @@ impl Agent {
                     if self.peer.is_none() {
                         // No peer I/O: no handoff, a stop instead.
                         self.stop_volume(&name);
-                    } else if let Err(e) = self.hand_off(&name, &to) {
-                        eprintln!("agent: handing '{}' to {}: {}", name, to, e);
+                    } else if let Err(e) = self.hand_off(&name, to) {
+                        tracing::warn!("agent: handing '{}' to {}: {}", name, to, e);
                     }
                 }
                 plan::VolumeAction::Stop(name) => self.stop_volume(&name),
@@ -128,7 +128,7 @@ impl Agent {
                     if let Err(e) = self.start(v, transport, attach).await {
                         let e = match e {
                             StartError::Busy(e) => {
-                                eprintln!("agent: starting volume '{}': {}", name, e);
+                                tracing::warn!("agent: starting volume '{}': {}", name, e);
                                 continue;
                             }
                             StartError::Failed(e) => e,
@@ -150,7 +150,7 @@ impl Agent {
                         continue;
                     };
                     if let Err(e) = self.add_proxy(v, transport, attach).await {
-                        eprintln!("agent: proxying volume '{}': {}", name, e);
+                        tracing::warn!("agent: proxying volume '{}': {}", name, e);
                     }
                 }
                 plan::VolumeAction::RemoveProxy(name) => self.remove_proxy(&name).await,
@@ -161,7 +161,7 @@ impl Agent {
     /// What the background work needs of the agent.
     pub(crate) fn ctx(&self) -> background::Ctx {
         background::Ctx {
-            node: self.node.clone(),
+            node: self.node,
             shared: self.shared.clone(),
             attacher: self.attacher.clone(),
             events: self.events.clone(),
@@ -178,7 +178,7 @@ impl Agent {
         let Some((v, marker)) = self.shared.volumes.begin_stop(name, parts.wgen) else {
             return;
         };
-        println!("agent: stopping volume '{}' here", name);
+        tracing::info!("agent: stopping volume '{}' here", name);
         let wgen = parts.wgen;
         let f = background::stop_clean(self.ctx(), parts, lost, name.clone(), v, marker);
         self.bg.spawn(name, wgen, Work::Stop, f);
@@ -186,7 +186,7 @@ impl Agent {
 
     /// Hand volume `name`, written here, to node `to`, in the background
     /// (see `handoff`). Err: it couldn't start (still run here).
-    fn hand_off(&mut self, name: &DatasetName, to: &str) -> Result<(), String> {
+    fn hand_off(&mut self, name: &DatasetName, to: crate::types::NodeId) -> Result<(), String> {
         let p = self.peer.as_ref().ok_or("no peer I/O")?;
         let (connector, port) = (p.connector.clone(), p.port);
         let addr = self.peer_addr(to)?;
@@ -199,9 +199,9 @@ impl Agent {
             addr,
             port,
             name: name.clone(),
-            to: to.to_string(),
+            to,
         };
-        let work = Work::HandOff { to: to.to_string() };
+        let work = Work::HandOff { to };
         self.bg.spawn(name, w.wgen, work, h.run());
         Ok(())
     }
@@ -215,8 +215,10 @@ impl Agent {
                 continue;
             };
             match work {
-                Work::HandOff { to } => eprintln!("agent: handing '{}' to {}: {}", name, to, e),
-                Work::Stop => eprintln!("agent: stopping '{}': {}", name, e),
+                Work::HandOff { to } => {
+                    tracing::warn!("agent: handing '{}' to {}: {}", name, to, e)
+                }
+                Work::Stop => tracing::warn!("agent: stopping '{}': {}", name, e),
             }
         }
     }
@@ -316,7 +318,7 @@ impl Agent {
         let vol = Owned {
             lease,
             lost,
-            handed_from: None,
+            handed_from: Default::default(),
             export,
             attach: prior_attach.unwrap_or_default(),
             attach_tried: std::time::Instant::now(),
@@ -362,13 +364,13 @@ impl Agent {
             );
         }
         // Moved here on request: done, clear the request.
-        if v.props.move_to.as_deref() == Some(&self.node) {
+        if v.props.move_to == Some(self.node) {
             let props = DatasetProps {
                 move_to: None,
                 ..v.props.clone()
             };
             if let Err(e) = self.committer.set_props(&v.name, &props).await {
-                eprintln!("agent: clearing the move of '{}': {}", v.name, e);
+                tracing::warn!("agent: clearing the move of '{}': {}", v.name, e);
             }
         }
         Ok(())
@@ -381,7 +383,7 @@ impl Agent {
         for (name, t) in self.shared.volumes.attach_due(ATTACH_RETRY) {
             let attach = Attach::of(self.attacher.attach(&name, t).await);
             if attach.error().is_none() {
-                println!("agent: attached volume '{}'{}", name, attach.on());
+                tracing::info!("agent: attached volume '{}'{}", name, attach.on());
             }
             self.shared.volumes.set_attach(&name, attach);
         }
@@ -399,7 +401,7 @@ impl Agent {
 
     /// Where node `node`'s peer I/O is: the host of its disk URLs (the
     /// name its certificate is issued for).
-    pub(crate) fn peer_addr(&self, node: &str) -> Result<String, String> {
+    pub(crate) fn peer_addr(&self, node: crate::types::NodeId) -> Result<String, String> {
         peer_host(&self.cluster.members.peers, node)
             .ok_or_else(|| format!("{} isn't a known peer", node))
     }
@@ -408,17 +410,17 @@ impl Agent {
     pub(crate) fn locator(&self, name: &DatasetName, port: u16) -> Arc<dyn crate::peer_io::Locate> {
         let cluster = self.cluster.clone();
         let resource = dataset_resource(name);
-        let me = self.node.clone();
+        let me = self.node;
         let peers = self.cluster.members.peers.clone();
         Arc::new(move || {
             let state = cluster.status().state;
             let now = crate::cluster::now_ms();
             let l = state.live_lease(&resource, now)?;
-            let node = l.holder.node.clone()?;
+            let node = l.holder.node?;
             if node == me {
                 return None; // written here: nothing to proxy to
             }
-            Some((peer_host(&peers, &node)?, port, l.epoch))
+            Some((peer_host(&peers, node)?, port, l.epoch))
         })
     }
 
@@ -436,14 +438,14 @@ impl Agent {
                 format!("Volume '{}' was handed over to {}", name, self.node),
             );
             if let Some(v) = p.volume(&name)
-                && v.props.move_to.as_deref() == Some(&self.node)
+                && v.props.move_to == Some(self.node)
             {
                 let props = DatasetProps {
                     move_to: None,
                     ..v.props.clone()
                 };
                 if let Err(e) = self.committer.set_props(&name, &props).await {
-                    eprintln!("agent: clearing the move of '{}': {}", name, e);
+                    tracing::warn!("agent: clearing the move of '{}': {}", name, e);
                 }
             }
         }
@@ -496,9 +498,10 @@ impl Agent {
             self.take_down_proxy(&v.name, proxy).await;
             return Err("taken meanwhile".into());
         }
-        println!(
+        tracing::info!(
             "agent: exporting volume '{}' here ({}), proxied to its writer",
-            v.name, t
+            v.name,
+            t
         );
         Ok(())
     }
@@ -509,7 +512,7 @@ impl Agent {
             return;
         };
         self.take_down_proxy(name, proxy).await;
-        println!("agent: no longer exporting proxied volume '{}' here", name);
+        tracing::info!("agent: no longer exporting proxied volume '{}' here", name);
     }
 
     /// Stop serving `proxy` (out of `Volumes` already): its device, then
@@ -522,7 +525,7 @@ impl Agent {
         if proxy.attach.device().is_some()
             && let Err(e) = self.attacher.detach(name, proxy.export.transport).await
         {
-            eprintln!("agent: detaching proxied '{}': {}", name, e);
+            tracing::warn!("agent: detaching proxied '{}': {}", name, e);
         }
         proxy.take_down(name).await;
     }
@@ -550,7 +553,7 @@ pub(crate) async fn wind_down(
     if v.attach.device().is_some()
         && let Err(e) = attacher.detach(name, v.export.transport).await
     {
-        eprintln!("agent: detaching '{}': {}", name, e);
+        tracing::warn!("agent: detaching '{}': {}", name, e);
     }
     if !clean {
         v.export.abort().await;
@@ -559,11 +562,11 @@ pub(crate) async fn wind_down(
     let removed = v.export.close().await;
     if let Some(w) = w {
         if let Err(e) = removed {
-            eprintln!("agent: unexporting '{}': {}", name, e);
+            tracing::warn!("agent: unexporting '{}': {}", name, e);
         }
         if let Err(e) = w.fs.detach_dataset(name).await {
             // Its intent log is replayed once the lease is released.
-            eprintln!("agent: last sync of '{}': {}", name, e);
+            tracing::warn!("agent: last sync of '{}': {}", name, e);
             w.fs.abandon_dataset(name);
         }
     }

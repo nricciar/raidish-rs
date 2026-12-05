@@ -50,7 +50,7 @@ use tokio::io::AsyncReadExt;
 pub use crate::agent::WriterSlot;
 
 pub struct FilesState {
-    pub node: String,
+    pub node: crate::types::NodeId,
     pub writer: WriterSlot,
     /// For reads before this node has a writer (no committer yet).
     pub read_only: Option<Arc<ReadOnlyFs<Arc<Pool>>>>,
@@ -158,7 +158,7 @@ impl IntoResponse for FileBody {
         // sent, instead of ending it as if the file ended there.
         let body = Body::from_stream(self.stream.map(|r| {
             r.map(axum::body::Bytes::from).map_err(|e| {
-                eprintln!("files: reading records: {}", e);
+                tracing::warn!("files: reading records: {}", e);
                 std::io::Error::other(e.to_string())
             })
         }));
@@ -380,7 +380,7 @@ async fn put_file(
         .leases
         .take(
             object_resource(id),
-            Holder::new(HolderRole::Files, Some(&st.node))
+            Holder::new(HolderRole::Files, Some(st.node))
                 .with_detail(format!("upload {}", path.display())),
         )
         .await
@@ -398,7 +398,7 @@ async fn put_file(
             && now.as_ref() == Some(&made)
             && let Err(e) = fs.delete_leased(&path, Some(guard.lease())).await
         {
-            eprintln!("files: removing {}: {}", path.display(), e);
+            tracing::warn!("files: removing {}: {}", path.display(), e);
         }
     }
     guard.release().await;
@@ -470,7 +470,7 @@ async fn patch_file(
         .leases
         .take(
             object_resource(id),
-            Holder::new(HolderRole::Files, Some(&st.node))
+            Holder::new(HolderRole::Files, Some(st.node))
                 .with_detail(format!("write {}", path.display())),
         )
         .await

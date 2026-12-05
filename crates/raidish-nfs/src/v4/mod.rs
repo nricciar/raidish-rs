@@ -38,6 +38,7 @@ use crate::backend::{Backend, NfsStat, status as s3};
 use crate::disk::{FileId, PoolDevice};
 use crate::inode::{ObjType, SetAttrs};
 use crate::rpc::{Call, Cred, Reply};
+use crate::types::NodeId;
 use crate::xdr::{Reader, Writer, XdrError, XdrResult};
 use raidish_core::role::Mutable;
 use state::{Exchanged, Locker, Range, Sequenced, StateTable, Stateid};
@@ -111,8 +112,8 @@ pub enum V4Forwarded {
 #[async_trait::async_trait]
 pub trait V4Cluster: Send + Sync {
     /// The node (by name) that owns the state now, if any.
-    fn owner(&self) -> Option<String>;
-    async fn forward(&self, node: &str, req: &V4Forward) -> Result<V4Forwarded, String>;
+    fn owner(&self) -> Option<NodeId>;
+    async fn forward(&self, node: NodeId, req: &V4Forward) -> Result<V4Forwarded, String>;
     /// Record (or forget) that the client with owner string `client`
     /// holds state that it may reclaim after a failover.
     async fn record(&self, client: &[u8], present: bool) -> Result<(), String>;
@@ -132,8 +133,7 @@ pub trait V4Cluster: Send + Sync {
 pub struct Device {
     /// The node's id (its device id is made from it).
     pub id: u64,
-    /// Its name (`node-<id>`).
-    pub node: String,
+    pub node: NodeId,
     /// An IP address clients reach its NFS server at, and the port.
     pub addr: String,
     pub port: u16,
@@ -279,7 +279,7 @@ impl Ctx {
     }
     /// A stateid argument, with "the current stateid" resolved.
     fn stateid(&self, s: Stateid) -> Result<Stateid, NfsStat> {
-        if s == Stateid::CURRENT {
+        if s == Stateid::Current {
             return self.cur.ok_or(err::BAD_STATEID);
         }
         Ok(s)
@@ -292,11 +292,12 @@ type OpResult = Result<NfsStat, XdrError>;
 fn read_stateid(r: &mut Reader<'_>) -> XdrResult<Stateid> {
     let seqid = r.u32()?;
     let other = r.fixed(12)?.try_into().unwrap();
-    Ok(Stateid { seqid, other })
+    Ok(Stateid::from_wire(seqid, other))
 }
 
 fn write_stateid(w: &mut Writer, s: &Stateid) {
-    w.u32(s.seqid).fixed(&s.other);
+    let (seqid, other) = s.to_wire();
+    w.u32(seqid).fixed(&other);
 }
 
 /// `component4`: a name in a directory.
@@ -396,7 +397,7 @@ fn skip_cb_sec(r: &mut Reader<'_>) -> XdrResult<()> {
 
 pub struct Server<D: PoolDevice, R: Mutable> {
     backend: Arc<Backend<D, R>>,
-    node: String,
+    node: NodeId,
     state: parking_lot::RwLock<Arc<StateTable>>,
     cluster: Option<Arc<dyn V4Cluster>>,
     /// Whether this node owns the state (always, without a cluster).
@@ -405,14 +406,14 @@ pub struct Server<D: PoolDevice, R: Mutable> {
 
 impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
     /// A server that owns its state (a pool only this node serves).
-    pub fn new(backend: Arc<Backend<D, R>>, node: &str) -> Self {
+    pub fn new(backend: Arc<Backend<D, R>>, node: NodeId) -> Self {
         Self::make(backend, node, None, true)
     }
 
     /// A server on a cluster node: a follower until `become_owner`.
     pub fn with_cluster(
         backend: Arc<Backend<D, R>>,
-        node: &str,
+        node: NodeId,
         cluster: Arc<dyn V4Cluster>,
     ) -> Self {
         Self::make(backend, node, Some(cluster), false)
@@ -420,13 +421,13 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
 
     fn make(
         backend: Arc<Backend<D, R>>,
-        node: &str,
+        node: NodeId,
         cluster: Option<Arc<dyn V4Cluster>>,
         owning: bool,
     ) -> Self {
         Server {
             backend,
-            node: node.to_string(),
+            node,
             state: parking_lot::RwLock::new(Arc::new(StateTable::new())),
             cluster,
             owning: AtomicBool::new(owning),
@@ -459,7 +460,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
         if let Some(c) = &self.cluster
             && let Err(e) = c.record(client, present).await
         {
-            eprintln!("nfs: recording an NFSv4 client: {}", e);
+            tracing::warn!("nfs: recording an NFSv4 client: {}", e);
         }
     }
 
@@ -472,14 +473,14 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
         let st = self.st();
         let expired = st.expire();
         if !expired.is_empty() {
-            eprintln!(
+            tracing::info!(
                 "nfs: {} NFSv4 client(s) let their lease expire",
                 expired.len()
             );
         }
         let missed = st.grace_over().unwrap_or_default();
         if !missed.is_empty() {
-            eprintln!(
+            tracing::info!(
                 "nfs: grace period over; {} client(s) didn't reclaim",
                 missed.len()
             );
@@ -553,7 +554,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
                 seqid,
                 stateids,
             };
-            return match cl.forward(&owner, &req).await {
+            return match cl.forward(owner, &req).await {
                 Ok(V4Forwarded::Sequenced(Ok(pre))) => {
                     match self
                         .compound(call, &mut Reader::new(&args), Some(pre))
@@ -571,7 +572,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
             args: args.clone(),
             cred: call.cred.clone(),
         };
-        match cl.forward(&owner, &req).await {
+        match cl.forward(owner, &req).await {
             Ok(V4Forwarded::Reply(bytes)) => Reply::Success(Writer { buf: bytes }),
             _ => delay_reply(&args),
         }
@@ -954,7 +955,7 @@ fn pure_data(args: &[u8]) -> Option<([u8; 16], u32, u32, Vec<Stateid>)> {
     let mut stateids = Vec::new();
     let mut skip_stateid = |r: &mut Reader<'_>| {
         let sid = read_stateid(r)?;
-        if sid.is_special() {
+        if !matches!(sid, Stateid::Issued(_)) {
             return Err(XdrError("special stateid"));
         }
         if !stateids.contains(&sid) {

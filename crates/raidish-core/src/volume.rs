@@ -156,14 +156,16 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         let mut tx = self.begin_tx().await;
         let tx = &mut tx;
         let levels = levels_for(size_bytes.div_ceil(volblocksize as u64));
-        let file_id = self
+        let r = self
             .create_dataset_locked(
                 tx,
                 name,
                 DatasetFormat::Block,
                 Dnode::volume(volblocksize, size_bytes, levels),
             )
-            .await?;
+            .await;
+        // Undone here on an error, not left to the tx's drop (H-9).
+        let file_id = tx.check(r).await?;
         self.commit_locked(tx).await?;
         Ok(file_id)
     }
@@ -204,7 +206,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
             let need = 2 * n as u64 * record_blocks;
             if self.allocatable_blocks().await < need {
                 if n == 1 {
-                    eprintln!("defrag: stopping, not enough free space");
+                    tracing::warn!("defrag: stopping, not enough free space");
                     break;
                 }
                 batch = n / 2;

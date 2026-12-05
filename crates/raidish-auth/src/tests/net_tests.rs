@@ -108,3 +108,85 @@ async fn try_each_asks_in_turn_until_one_answers() {
         "no cluster endpoints"
     );
 }
+
+/// A node answering every request with `status` and `body`, counting them.
+#[cfg(feature = "http")]
+async fn node(status: u16, body: &'static str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let app = axum::Router::new().fallback(move || {
+        let h = h.clone();
+        async move {
+            h.fetch_add(1, Ordering::SeqCst);
+            (axum::http::StatusCode::from_u16(status).unwrap(), body)
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, hits)
+}
+
+/// H-32: one multi-node client for every caller. A 5xx or no answer goes
+/// to the next node; a 4xx is the answer every node would give, so the
+/// rest aren't asked; nor are they after a 2xx that can't be read (the
+/// node did it: a POST isn't sent twice); extra accepted statuses are
+/// answers.
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn h32_cluster_http_asks_the_next_node_only_when_another_might_answer() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let (sealed, sealed_hits) = node(503, "sealed").await;
+    let (broken, _) = node(500, "oops").await;
+    let (garbled, _) = node(200, "not json").await;
+    let (good, good_hits) = node(200, "[1,2]").await;
+    let (refusing, _) = node(403, "no").await;
+    let get = |c: &reqwest::Client, ep: &str| c.get(format!("{}/x", ep));
+    let http = |eps: Vec<&String>| ClusterHttp::new(reqwest::Client::new(), eps);
+
+    let v: Vec<u32> = http(vec![&closed, &sealed, &broken, &good])
+        .json(get)
+        .await
+        .unwrap();
+    assert_eq!(v, vec![1, 2]);
+    assert_eq!((sealed_hits.load(SeqCst), good_hits.load(SeqCst)), (1, 1));
+
+    let e = http(vec![&garbled, &good])
+        .json::<Vec<u32>>(get)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Tried::Refused(m) if m.contains("200") && m.contains("unreadable")),
+        "{}",
+        e
+    );
+    assert_eq!(good_hits.load(SeqCst), 1, "answered: the rest not asked");
+
+    let e = http(vec![&refusing, &good]).ok(get).await.unwrap_err();
+    assert!(
+        matches!(&e, Tried::Refused(m) if m.contains("403") && m.contains("no")),
+        "{}",
+        e
+    );
+    assert_eq!(good_hits.load(SeqCst), 1, "refused: the rest not asked");
+
+    let e = http(vec![&closed, &sealed]).ok(get).await.unwrap_err();
+    let Tried::Nobody(why) = &e else {
+        panic!("{}", e)
+    };
+    assert_eq!(why.len(), 2);
+    assert!(why[1].contains("sealed"), "{:?}", why);
+    assert!(matches!(http(vec![]).ok(get).await, Err(Tried::Nobody(w)) if w.is_empty()));
+
+    let (missing, _) = node(404, "none").await;
+    let got = http(vec![&missing])
+        .ask(&[404], get, |r| async move { Ok(r.status().as_u16()) })
+        .await
+        .unwrap();
+    assert_eq!(got, 404);
+}

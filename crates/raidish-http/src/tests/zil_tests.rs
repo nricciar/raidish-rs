@@ -70,8 +70,16 @@ async fn setup() -> Setup {
     let auth = Arc::new(LocalAuthority::default());
     let epoch = lease(&auth, &POOL, "c").await;
     let fs = Arc::new(pool.load().await);
-    let committer =
-        Arc::new(Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await);
+    let committer = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     Setup {
         pool,
         auth,
@@ -93,7 +101,7 @@ impl Writer {
         drop(self.fs);
         release(
             &s.auth,
-            &dataset_resource("a"),
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
             &self.ds_owner,
             self.ds_epoch,
         )
@@ -120,7 +128,12 @@ async fn writer(s: &Setup, id: &str, fresh: Option<crate::writer::LeaseCheck>) -
         .await
         .unwrap();
     let ds_owner = format!("o{}", id);
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), &ds_owner).await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        &ds_owner,
+    )
+    .await;
     fs.attach_dataset_leased(
         &dsn("a"),
         Holding::new(ds_owner.clone(), ds_epoch),
@@ -360,7 +373,12 @@ async fn no_acknowledgement_without_a_fresh_lease() {
 /// Make the `ds/a` lease look as if it expired `ago_ms` ago.
 fn expire_volume_lease(s: &Setup, ago_ms: u64) {
     let mut state = s.auth.0.lock();
-    let l = state.leases.get_mut(&dataset_resource("a")).unwrap();
+    let l = state
+        .leases
+        .get_mut(&dataset_resource(&crate::types::DatasetName::from_static(
+            "a",
+        )))
+        .unwrap();
     l.expires_ms = crate::cluster::now_ms() - ago_ms;
 }
 
@@ -395,13 +413,18 @@ async fn a_lapsed_lease_is_taken_over_before_its_log_is_replayed() {
     // The partition heals: the old holder can't renew its lease and go on
     // acknowledging flushes into a log nobody will replay.
     let renew = LeaseOp::Renew {
-        resource: dataset_resource("a"),
+        resource: dataset_resource(&crate::types::DatasetName::from_static("a")),
         holder: Holding::new(w.ds_owner.clone(), w.ds_epoch),
         ttl_ms: 10_000,
     };
     assert_eq!(s.auth.propose(renew).await.unwrap(), Response::Lost);
     // And the committer let go of it again: the next node can have it.
-    let next = lease(&s.auth, &dataset_resource("a"), "o2").await;
+    let next = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o2",
+    )
+    .await;
     assert!(next > w.ds_epoch);
     assert_clean(&s).await;
 }
@@ -456,7 +479,12 @@ async fn a_flush_some_disk_missed_commits_and_reports_the_miss() {
     let fs = FileSystem::load_writer(s.pool.dev_without(&[1, 3]).await, sink)
         .await
         .unwrap();
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -485,7 +513,13 @@ async fn a_flush_some_disk_missed_commits_and_reports_the_miss() {
     assert_eq!(read(&fresh, 0, data.len()).await, data);
     drop(fresh);
     drop(fs);
-    release(&s.auth, &dataset_resource("a"), "o1", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
     release(&s.auth, "writer/1", "1", epoch).await;
     s.committer.reclaim().await;
     assert!(s.committer.fs().dataset_logs().await.unwrap().is_empty());
@@ -571,7 +605,12 @@ async fn flushes_carry_on_while_a_commit_waits_for_the_committer() {
             .await
             .unwrap(),
     );
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -619,7 +658,13 @@ async fn flushes_carry_on_while_a_commit_waits_for_the_committer() {
     // The writer dies before committing C: replay finds it in the old
     // region's tail.
     drop(fs);
-    release(&s.auth, &dataset_resource("a"), "o1", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
     release(&s.auth, "writer/1", "1", epoch).await;
     s.committer.reclaim().await;
     let fresh = s.pool.load().await;
@@ -694,7 +739,12 @@ async fn a_writer_heals_what_a_disk_missed_in_its_lent_space() {
     let a = FileSystem::load_writer(s.pool.dev_without(&[1]).await, sink())
         .await
         .unwrap();
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     a.attach_dataset(&dsn("a"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -731,7 +781,12 @@ async fn a_failed_disk_flush_leaves_no_gap_before_later_records() {
     });
     let (dev, switch) = FaultyDev::new(s.pool.dev().await);
     let fs = FileSystem::load_writer(dev, sink).await.unwrap();
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset_leased(&dsn("a"), Holding::new("o1", ds_epoch), None, None)
         .await
         .unwrap();
@@ -769,7 +824,13 @@ async fn a_failed_disk_flush_leaves_no_gap_before_later_records() {
 
     // ...and survives the writer dying, gap or not.
     drop(fs);
-    release(&s.auth, &dataset_resource("a"), "o1", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
     release(&s.auth, "writer/1", "1", epoch).await;
     s.committer.reclaim().await;
     let mut want = pattern(300_000, 1);
@@ -878,7 +939,12 @@ async fn a_patch_written_during_a_stuck_commit_applies_over_what_it_synced() {
             .await
             .unwrap(),
     );
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -915,7 +981,13 @@ async fn a_patch_written_during_a_stuck_commit_applies_over_what_it_synced() {
     // The writer dies with C only in the log: replay patches it onto the
     // committed record (which has B).
     drop(fs);
-    release(&s.auth, &dataset_resource("a"), "o1", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
     release(&s.auth, "writer/1", "1", epoch).await;
     s.committer.reclaim().await;
     let fresh = s.pool.load().await;
@@ -965,7 +1037,12 @@ async fn a_filling_log_is_folded_early_by_the_sync_loop() {
             .await
             .unwrap(),
     );
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -1013,7 +1090,13 @@ async fn a_filling_log_is_folded_early_by_the_sync_loop() {
     fs.detach_dataset(&dsn("a")).await.unwrap();
     fs.return_metaslabs().await;
     drop(fs);
-    release(&s.auth, &dataset_resource("a"), "o1", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
     release(&s.auth, "writer/1", "1", epoch).await;
     assert_clean(&s).await;
 }
@@ -1032,8 +1115,16 @@ async fn setup_kv() -> Setup {
     let auth = Arc::new(LocalAuthority::default());
     let epoch = lease(&auth, &POOL, "c").await;
     let fs = Arc::new(pool.load().await);
-    let committer =
-        Arc::new(Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await);
+    let committer = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     Setup {
         pool,
         auth,
@@ -1077,7 +1168,12 @@ async fn kv_flushes_log_operations_and_replay_after_a_crash() {
     let fs = FileSystem::load_writer(s.pool.dev().await, sink)
         .await
         .unwrap();
-    let ds_epoch = lease(&s.auth, &dataset_resource("k"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("k")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset(&dsn("k"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -1137,7 +1233,13 @@ async fn kv_flushes_log_operations_and_replay_after_a_crash() {
 
     // The writer dies: the tree doesn't have the acknowledged operations...
     drop(fs);
-    release(&s.auth, &dataset_resource("k"), "o1", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("k")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
     release(&s.auth, "writer/1", id, wepoch).await;
     let fresh = s.pool.load().await;
     assert_ne!(kv_all(&fresh).await, model_vec(&model));
@@ -1171,7 +1273,12 @@ async fn kv_operations_a_stuck_fold_took_replay_again_harmlessly() {
             .await
             .unwrap(),
     );
-    let ds_epoch = lease(&s.auth, &dataset_resource("k"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("k")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset(&dsn("k"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -1228,7 +1335,13 @@ async fn kv_operations_a_stuck_fold_took_replay_again_harmlessly() {
 
     // The writer dies with C only in the log (after B again).
     drop(fs);
-    release(&s.auth, &dataset_resource("k"), "o1", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("k")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
     release(&s.auth, "writer/1", "1", epoch).await;
     s.committer.reclaim().await;
     let fresh = s.pool.load().await;
@@ -1268,7 +1381,12 @@ async fn misses_no_commit_carried_are_reported_on_their_own() {
     let fs = FileSystem::load_writer(s.pool.dev_without(&[2]).await, sink)
         .await
         .unwrap();
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o1", ds_epoch))
         .await
         .unwrap();
@@ -1315,7 +1433,12 @@ async fn kv_the_next_writer_carries_on_after_a_replay() {
         let fs = FileSystem::load_writer(s.pool.dev().await, sink)
             .await
             .unwrap();
-        let ds_epoch = lease(&s.auth, &dataset_resource("k"), "o1").await;
+        let ds_epoch = lease(
+            &s.auth,
+            &dataset_resource(&crate::types::DatasetName::from_static("k")),
+            "o1",
+        )
+        .await;
         fs.attach_dataset(&dsn("k"), Holding::new("o1", ds_epoch))
             .await
             .unwrap();
@@ -1335,7 +1458,13 @@ async fn kv_the_next_writer_carries_on_after_a_replay() {
             fs.flush().await.unwrap();
         }
         drop(fs);
-        release(&s.auth, &dataset_resource("k"), "o1", ds_epoch).await;
+        release(
+            &s.auth,
+            &dataset_resource(&crate::types::DatasetName::from_static("k")),
+            "o1",
+            ds_epoch,
+        )
+        .await;
         release(&s.auth, "writer/1", "1", wepoch).await;
     }
 
@@ -1351,7 +1480,12 @@ async fn kv_the_next_writer_carries_on_after_a_replay() {
     s.committer.reclaim().await;
     assert!(s.committer.fs().dataset_logs().await.unwrap().is_empty());
 
-    let ds_epoch = lease(&s.auth, &dataset_resource("k"), "o2").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("k")),
+        "o2",
+    )
+    .await;
     fs.attach_dataset(&dsn("k"), Holding::new("o2", ds_epoch))
         .await
         .unwrap();

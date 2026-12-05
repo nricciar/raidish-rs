@@ -188,7 +188,7 @@ fn installed() -> Option<Arc<PkiState>> {
 /// as an unsealed node makes it.
 fn run(pki: &mut Option<Arc<PkiState>>, op: PkiOp, now: u64) -> Result<(), String> {
     let epoch = pki.as_deref().map_or(0, |p| p.seal.epoch);
-    apply(pki, &op.at_epoch(epoch), now, &checker())
+    apply(pki, &op.at_epoch(epoch), now, &checker()).map_err(|e| e.to_string())
 }
 
 fn seal() -> PkiOp {
@@ -752,12 +752,12 @@ fn what_the_dek_made_carries_the_epoch_it_was_made_at() {
     };
     // Bare: refused.
     let e = apply(&mut pki, &cert(), T0, &checker()).unwrap_err();
-    assert!(e.contains("seal epoch"), "{}", e);
+    assert!(e.message().contains("seal epoch"), "{}", e);
     // Made before a `Seal` it hadn't applied: refused.
     run(&mut pki, seal(), T0).unwrap();
     let stale = cert().at_epoch(0);
     let e = apply(&mut pki, &stale, T0, &checker()).unwrap_err();
-    assert!(e.contains("was sealed"), "{}", e);
+    assert!(e.message().contains("was sealed"), "{}", e);
     // At the CA's epoch: recorded.
     apply(&mut pki, &cert().at_epoch(1), T0, &checker()).unwrap();
     // What doesn't take the DEK isn't wrapped, and can't be.
@@ -1315,6 +1315,7 @@ fn a_rekey_replaces_what_the_dek_sealed_and_every_slot() {
     assert!(
         apply(&mut pki, &PkiOp::Rekey(Box::new(r)), T0, &checker())
             .unwrap_err()
+            .message()
             .contains("seal epoch")
     );
 }
@@ -1400,6 +1401,7 @@ fn a_consume_made_before_a_seal_leaves_the_token_and_the_member_alone() {
     assert!(
         apply(&mut pki, &at_old, T0, &checker())
             .unwrap_err()
+            .message()
             .contains("seal epoch")
     );
     assert_eq!(pki, before, "the token's left, the old cert unrevoked");
@@ -1591,4 +1593,50 @@ fn h25_a_revoked_token_signer_is_on_its_issuers_crl() {
         vec![signer, Serial::from_be_bytes(&[50])]
     );
     assert!(listed(IssuerId(2)).is_empty());
+}
+
+/// H-31: a rekey made from a CA that has changed since (here, a join token
+/// made meanwhile) is refused as stale, typed, so the rekeying node makes
+/// it again without reading the message; one that's wrong whatever the CA
+/// is invalid. As nodes send it: at its seal epoch, through Raft.
+#[test]
+fn h31_a_rekey_made_from_an_older_ca_is_refused_as_stale() {
+    use crate::cluster_state::{ClusterState, LeaseOp, Response};
+    let mut pki = installed();
+    enroll(&mut pki, 1, node_enrollment(Some(1), false, 1));
+    let old = rekey_of(&pki);
+    enroll(&mut pki, 2, node_enrollment(Some(2), false, 1));
+    let epoch = pki.as_deref().unwrap().seal.epoch;
+    let at = |r: Rekey| PkiOp::Rekey(Box::new(r)).at_epoch(epoch);
+    match apply(&mut pki, &at(old.clone()), T0, &checker()) {
+        Err(PkiRefusal::Stale(m)) => assert!(m.contains("join tokens"), "{}", m),
+        other => panic!("{:?}", other),
+    }
+    let mut bad = rekey_of(&pki);
+    bad.seal.cluster_id = [8; 16];
+    assert!(matches!(
+        apply(&mut pki, &at(bad), T0, &checker()),
+        Err(PkiRefusal::Invalid(_))
+    ));
+
+    let mut state = ClusterState {
+        pki: pki.clone(),
+        ..Default::default()
+    };
+    let req = |r: Rekey| LeaseOp::Pki(at(r)).stamp(T0);
+    assert!(matches!(
+        state.apply_with(&req(old), &checker()),
+        Response::Stale(_)
+    ));
+    let mut bad = rekey_of(&pki);
+    bad.seal.slots.clear();
+    assert!(matches!(
+        state.apply_with(&req(bad), &checker()),
+        Response::Refused(_)
+    ));
+    // Made again from the CA as it is: recorded.
+    assert_eq!(
+        state.apply_with(&req(rekey_of(&pki)), &checker()),
+        Response::Recorded
+    );
 }

@@ -66,7 +66,7 @@ mod imp {
     impl Drop for Span {
         fn drop(&mut self) {
             if let Some(i) = &self.0 {
-                eprintln!(
+                tracing::info!(
                     "trace {} {:.2}ms{}",
                     i.what,
                     i.start.elapsed().as_secs_f64() * 1e3,

@@ -2,13 +2,9 @@
 //! cluster CA's token signer (`rdt2`). `rdt1` tokens, from before the CA,
 //! are still verified (`token inspect`, and every node) but no longer made.
 
+use crate::cli::fail;
 use crate::pki::Role;
 use clap::Subcommand;
-
-fn fail(msg: impl std::fmt::Display) -> ! {
-    eprintln!("Error: {}", msg);
-    std::process::exit(1);
-}
 
 #[derive(Subcommand)]
 pub enum TokenCommands {
@@ -81,29 +77,10 @@ pub async fn s3_key(command: &TokenCommands, config: &crate::config::Config) {
     });
     let http = crate::tls::http_client(Some(std::time::Duration::from_secs(15)))
         .unwrap_or_else(|e| fail(e));
-    use crate::net::{Answer, try_each};
-    let r = try_each(endpoints.iter().map(String::as_str), |ep| {
-        let sent = http
-            .post(format!("{}/api/v1/services/keys", ep))
-            .json(&req)
-            .send();
-        async move {
-            match sent.await {
-                Ok(r) if r.status().is_success() => Answer::Got(r),
-                Ok(r) => {
-                    let status = r.status();
-                    Answer::Refused(format!(
-                        "{}: {}",
-                        status,
-                        r.text().await.unwrap_or_default()
-                    ))
-                }
-                Err(e) => Answer::Unreachable(e.to_string()),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|e| fail(e));
+    let r = crate::net::ClusterHttp::new(http, &endpoints)
+        .response(|c, ep| c.post(format!("{}/api/v1/services/keys", ep)).json(&req))
+        .await
+        .unwrap_or_else(|e| fail(e));
     let k: crate::frontend::routes::KeyResponse = r.json().await.unwrap_or_else(|e| fail(e));
     eprintln!(
         "access key for {} ({}), expires {}; revoked with id {}",

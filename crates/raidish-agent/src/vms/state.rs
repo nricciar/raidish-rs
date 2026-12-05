@@ -24,7 +24,7 @@
 
 use super::migrate::{Failure, Migrated, Migration, Unsettled, Whereabouts};
 use crate::cluster::state::MigrationRecord;
-use crate::types::DatasetName;
+use crate::types::{DatasetName, NodeId};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -57,12 +57,12 @@ pub(crate) struct Stopping {
     /// It couldn't move live to this node (it was checked, or tried and
     /// it failed), so it moves there cold: it isn't tried live again while
     /// its anchor is asked to move there ([`keep_cold_to`]).
-    pub(crate) cold_to: Option<String>,
+    pub(crate) cold_to: Option<NodeId>,
 }
 
 impl Stopping {
     /// Moving cold to `to`: nothing sent yet.
-    pub(crate) fn cold(to: String) -> Self {
+    pub(crate) fn cold(to: NodeId) -> Self {
         Stopping {
             shutdown_sent: None,
             cold_to: Some(to),
@@ -98,13 +98,13 @@ pub(crate) fn stop_step(sent: Option<Instant>, now: Instant, timeout: Duration) 
 
 /// `cold_to`, while the anchor is still asked to move there (`move_to`):
 /// once it's asked to move somewhere else, or nowhere, live is tried again.
-pub(crate) fn keep_cold_to(cold_to: Option<String>, move_to: Option<&str>) -> Option<String> {
-    cold_to.filter(|to| move_to == Some(to.as_str()))
+pub(crate) fn keep_cold_to(cold_to: Option<NodeId>, move_to: Option<NodeId>) -> Option<NodeId> {
+    cold_to.filter(|to| move_to == Some(*to))
 }
 
 /// A migration to `to` (of `volumes`) finished with `result`.
 pub(crate) fn finished(
-    to: String,
+    to: NodeId,
     volumes: Vec<DatasetName>,
     result: Result<(), Failure>,
 ) -> VmState {
@@ -160,8 +160,8 @@ pub(crate) enum Recovery {
 /// are attached to both before the guest moves).
 pub(crate) fn recovery(
     rec: &MigrationRecord,
-    me: &str,
-    live: &BTreeSet<String>,
+    me: NodeId,
+    live: &BTreeSet<NodeId>,
     has_state: bool,
 ) -> Recovery {
     if rec.from == me {
@@ -181,7 +181,7 @@ pub(crate) fn recovery(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StandInStep {
     /// Detach these volumes from `node`.
-    Detach(String, Vec<DatasetName>),
+    Detach(NodeId, Vec<DatasetName>),
     /// The source's `ds/` leases are still live: wait for them to lapse.
     Wait,
     /// Detached from both: end the record.
@@ -196,31 +196,27 @@ pub(crate) enum StandInStep {
 /// it.
 pub(crate) fn stand_in_step(
     rec: &MigrationRecord,
-    me: &str,
-    attached: impl Fn(&DatasetName) -> Vec<String>,
-    writer: impl Fn(&DatasetName) -> Option<String>,
+    me: NodeId,
+    attached: impl Fn(&DatasetName) -> Vec<NodeId>,
+    writer: impl Fn(&DatasetName) -> Option<NodeId>,
 ) -> StandInStep {
-    let on = |node: &str| -> Vec<DatasetName> {
+    let on = |node: NodeId| -> Vec<DatasetName> {
         rec.volumes
             .iter()
-            .filter(|v| attached(v).iter().any(|n| n == node))
+            .filter(|v| attached(v).contains(&node))
             .cloned()
             .collect()
     };
-    let from = on(&rec.from);
+    let from = on(rec.from);
     if !from.is_empty() {
-        return StandInStep::Detach(rec.from.clone(), from);
+        return StandInStep::Detach(rec.from, from);
     }
-    if rec
-        .volumes
-        .iter()
-        .any(|v| writer(v).as_deref() == Some(rec.from.as_str()))
-    {
+    if rec.volumes.iter().any(|v| writer(v) == Some(rec.from)) {
         return StandInStep::Wait;
     }
     let mine = on(me);
     if !mine.is_empty() {
-        return StandInStep::Detach(me.to_string(), mine);
+        return StandInStep::Detach(me, mine);
     }
     StandInStep::End
 }

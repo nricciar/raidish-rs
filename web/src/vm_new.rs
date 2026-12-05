@@ -226,7 +226,13 @@ impl NewVmDialog {
         let disk = api::parse_size(&self.disk)
             .filter(|b| *b >= 1 << 20)
             .ok_or("disk: a size like 20G")?;
-        let network = self.network.trim();
+        let network = match self.network.trim() {
+            "" => None,
+            n => Some(
+                raidish_types::types::NetworkName::try_from(n)
+                    .map_err(|_| "network: letters, digits, '-', '_' and '.'")?,
+            ),
+        };
         Ok((
             NewVm {
                 disk: raidish_types::vm_def::disk_volume(&name),
@@ -234,7 +240,7 @@ impl NewVmDialog {
                 vcpus,
                 memory: raidish_types::types::Bytes::new(memory),
                 iso,
-                network: (!network.is_empty()).then(|| network.to_string()),
+                network,
             },
             disk,
         ))

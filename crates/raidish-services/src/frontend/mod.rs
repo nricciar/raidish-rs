@@ -142,22 +142,18 @@ impl ServicesConfig {
         self.region.clone().unwrap_or_else(|| "us-east-1".into())
     }
     /// This node's address, as others reach it.
-    pub fn advertised(&self, node: &str) -> String {
+    pub fn advertised(&self, node: crate::types::NodeId) -> String {
         if let Some(a) = &self.advertise {
             return a.clone();
         }
-        std::fs::read_to_string("/etc/hostname")
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| node.to_string())
+        raidish_util::host::hostname().unwrap_or_else(|| node.name())
     }
 }
 
 /// Who runs a dataset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
-    pub node: String,
+    pub node: crate::types::NodeId,
     /// Its advertised address.
     pub addr: String,
 }
@@ -233,13 +229,13 @@ impl<R: Mutable> Local<R> {
 #[derive(Default)]
 struct Routing {
     routes: BTreeMap<String, Route>,
-    /// The live nodes serving: name → address.
-    nodes: BTreeMap<String, String>,
+    /// The live nodes serving: node → address.
+    nodes: BTreeMap<crate::types::NodeId, String>,
 }
 
 /// This node's front ends.
 pub struct Frontend<R: Mutable = Writer> {
-    node: String,
+    node: crate::types::NodeId,
     config: ServicesConfig,
     tls: ServiceTls,
     /// Checks S3/SQS requests' access keys (see [`keys`]).
@@ -252,10 +248,10 @@ pub struct Frontend<R: Mutable = Writer> {
     changed: tokio::sync::Notify,
 }
 
-/// An etcd member id for a node.
-pub fn member_id(node: &str) -> u64 {
+/// An etcd member id for a node (from its name, as it always was).
+pub fn member_id(node: crate::types::NodeId) -> u64 {
     u64::from_le_bytes(
-        blake3::hash(node.as_bytes()).as_bytes()[..8]
+        blake3::hash(node.name().as_bytes()).as_bytes()[..8]
             .try_into()
             .unwrap(),
     )
@@ -282,7 +278,7 @@ impl<R: Mutable> Frontend<R> {
     }
 
     pub fn new(
-        node: String,
+        node: crate::types::NodeId,
         config: ServicesConfig,
         auth: keys::ServiceAuth,
         tls: ServiceTls,
@@ -303,7 +299,7 @@ impl<R: Mutable> Frontend<R> {
 
     /// This node's address.
     pub fn addr(&self) -> String {
-        self.config.advertised(&self.node)
+        self.config.advertised(self.node)
     }
 
     /// Start the S3 and SQS listeners.
@@ -311,12 +307,12 @@ impl<R: Mutable> Frontend<R> {
         let bind = self.config.bind();
         if let Some(port) = self.config.s3_port() {
             let l = TcpListener::bind((bind.as_str(), port)).await?;
-            println!("s3: serving on {}", l.local_addr()?);
+            tracing::info!("s3: serving on {}", l.local_addr()?);
             tokio::spawn(crate::s3::http::serve(self.clone(), l));
         }
         if let Some(port) = self.config.sqs_port() {
             let l = TcpListener::bind((bind.as_str(), port)).await?;
-            println!("sqs: serving on {}", l.local_addr()?);
+            tracing::info!("sqs: serving on {}", l.local_addr()?);
             tokio::spawn(crate::sqs::http::serve(self.clone(), l));
         }
         Ok(())
@@ -326,7 +322,7 @@ impl<R: Mutable> Frontend<R> {
     pub fn set_routes(
         self: &Arc<Self>,
         routes: BTreeMap<String, Route>,
-        nodes: BTreeMap<String, String>,
+        nodes: BTreeMap<crate::types::NodeId, String>,
     ) {
         let ports: Vec<u16> = routes
             .values()
@@ -353,7 +349,7 @@ impl<R: Mutable> Frontend<R> {
         self.routing.read().routes.clone()
     }
 
-    pub fn nodes(&self) -> BTreeMap<String, String> {
+    pub fn nodes(&self) -> BTreeMap<crate::types::NodeId, String> {
         self.routing.read().nodes.clone()
     }
 
@@ -404,7 +400,7 @@ impl<R: Mutable> Frontend<R> {
                 tokio::spawn(async move {
                     let bind = fe.config.bind();
                     let listener = crate::net::bind_retrying(&bind, port, "etcd").await;
-                    println!("etcd: listening on {}:{}", bind, port);
+                    tracing::info!("etcd: listening on {}:{}", bind, port);
                     crate::net::accept_loop(listener, "etcd", move |sock, _| {
                         let fe = fe.clone();
                         async move { fe.etcd_conn(port, sock).await }
@@ -488,7 +484,7 @@ impl<R: Mutable> Frontend<R> {
     ) -> Result<(), FileSystemError> {
         let local = match format {
             DatasetFormat::Etcd => {
-                let store = EtcdStore::open(fs, name, member_id(&self.node), epoch.get())
+                let store = EtcdStore::open(fs, name, member_id(self.node), epoch.get())
                     .await
                     .map_err(|e| FileSystemError::Unavailable(e.to_string()))?;
                 let port = self.route(name).and_then(|r| r.port).unwrap_or(0);
@@ -500,7 +496,8 @@ impl<R: Mutable> Frontend<R> {
                 let (tx, rx) = mpsc::channel(64);
                 let router = crate::etcd::server::EtcdServer {
                     store: store.clone(),
-                    node: self.node.clone(),
+                    // etcd's member name.
+                    node: self.node.name(),
                     client_urls: urls,
                 }
                 .router();
@@ -520,7 +517,7 @@ impl<R: Mutable> Frontend<R> {
                         )
                         .await;
                     if let Err(e) = r {
-                        eprintln!("etcd '{}': {}", label, e);
+                        tracing::warn!("etcd '{}': {}", label, e);
                     }
                 });
                 Local::Etcd { store, conns: tx }
@@ -635,13 +632,13 @@ impl Drop for Reenable {
             return;
         };
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            eprintln!("services: '{}' left disabled (no runtime)", self.name);
+            tracing::info!("services: '{}' left disabled (no runtime)", self.name);
             return;
         };
         let (committer, name) = (self.committer.clone(), self.name.clone());
         rt.spawn(async move {
             if let Err(e) = committer.set_props(&name, &props).await {
-                eprintln!("services: enabling '{}' again: {}", name, e);
+                tracing::warn!("services: enabling '{}' again: {}", name, e);
             }
         });
     }
@@ -730,7 +727,7 @@ async fn read_preamble<S: AsyncRead + Unpin>(
         if buf.starts_with(b"RAIDISH-FWD") {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!(
+                tracing::warn!(
                     "services: refusing a forwarded connection that starts {:?}: this node \
                      speaks {:?} (every node must run the same raidish)",
                     String::from_utf8_lossy(&buf),
@@ -826,7 +823,7 @@ pub mod testing {
                 Arc::new(move || Some(k.clone())),
             );
             Frontend::new(
-                "n1".into(),
+                crate::types::NodeId::from_raw(1),
                 config,
                 auth,
                 ServiceTls::new(&self.tls).unwrap(),

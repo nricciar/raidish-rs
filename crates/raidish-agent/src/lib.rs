@@ -149,8 +149,10 @@ impl std::fmt::Display for StartError {
     }
 }
 
+impl std::error::Error for StartError {}
+
 pub struct Agent {
-    node: String,
+    node: crate::types::NodeId,
     cluster: Arc<Cluster>,
     leases: LeaseClient,
     committer: crate::committer::Admin,
@@ -203,7 +205,7 @@ struct PeerConf {
 
 impl Agent {
     pub fn new(
-        node: String,
+        node: crate::types::NodeId,
         cluster: Arc<Cluster>,
         committer: crate::committer::Admin,
         access: PoolAccess,
@@ -213,13 +215,13 @@ impl Agent {
     ) -> Self {
         // Leases and writers' commits go to the same nodes.
         let endpoints = committer.client.endpoints().to_vec();
-        state.write().node = node.clone();
-        let events = EventSink::new(&node);
+        state.write().node = node;
+        let events = EventSink::new(node);
         let leases = LeaseClient::new(endpoints.clone());
         let attacher = Arc::new(attach::Helper::new(&config));
         let shared = Arc::new(volumes::handoff::Shared::new(leases.clone()));
         let sup = NodeSupervisor::new(supervisor::WriterConf {
-            node: node.clone(),
+            node,
             leases: leases.clone(),
             endpoints,
             access,
@@ -314,7 +316,7 @@ impl Agent {
 
     /// What `desc` is: worked out once everything is configured.
     fn holder(&self) -> Holder {
-        let h = Holder::new(HolderRole::Agent, Some(&self.node));
+        let h = Holder::new(HolderRole::Agent, Some(self.node));
         match &self.frontend {
             Some(fe) => h.with_addr(fe.addr()),
             None => h,
@@ -334,14 +336,16 @@ impl Agent {
             let addr = (self.config.peer_bind(), p.port);
             match tokio::net::TcpListener::bind((addr.0.as_str(), addr.1)).await {
                 Ok(l) => {
-                    println!("agent: peer I/O on {}:{}", addr.0, addr.1);
+                    tracing::info!("agent: peer I/O on {}:{}", addr.0, addr.1);
                     let (acceptor, shared) = (p.acceptor.clone(), self.shared.clone());
                     tokio::spawn(crate::peer_io::serve(l, acceptor, shared, p.conns.clone()));
                 }
                 Err(e) => {
-                    eprintln!(
+                    tracing::warn!(
                         "agent: peer I/O on {}:{}: {} (no proxied exports or handoffs)",
-                        addr.0, addr.1, e
+                        addr.0,
+                        addr.1,
+                        e
                     );
                     self.peer = None;
                 }
@@ -431,8 +435,8 @@ impl Agent {
             .drain
             .as_ref()
             .map(|d| crate::api_types::DrainProgress {
-                moving: d.moving.iter().map(|n| n.to_string()).collect(),
-                stuck: d.stuck.iter().map(|n| n.to_string()).collect(),
+                moving: d.moving.clone(),
+                stuck: d.stuck.clone(),
                 done: self.drained(),
             });
     }
@@ -451,7 +455,7 @@ impl Agent {
         // The file API writes through this node's writer: have one whether
         // or not a volume runs here.
         if let Err(e) = self.sup.ensure_writer().await {
-            eprintln!("agent: opening the pool as a writer: {}", e);
+            tracing::warn!("agent: opening the pool as a writer: {}", e);
         }
         self.refresh_vms().await;
         let mut place = self.placement(volumes);
@@ -461,7 +465,7 @@ impl Agent {
         }
         // What was handed to this node since the last tick.
         self.adopt_handed_over(&place).await;
-        let cordon = place.state.cordon(&self.node);
+        let cordon = place.state.cordon(self.node);
         if self.cordon_seen.is_some_and(|c| c != cordon)
             || (self.cordon_seen.is_none() && cordon.is_some())
         {
@@ -472,7 +476,7 @@ impl Agent {
             self.note(
                 Level::Info,
                 EventKind::NodeMaintenance,
-                Subject::node(&self.node),
+                Subject::node(self.node),
                 message,
             );
         }
@@ -488,7 +492,7 @@ impl Agent {
             self.note(
                 Level::Info,
                 EventKind::NodeDrained,
-                Subject::node(&self.node),
+                Subject::node(self.node),
                 format!("{} is drained", self.node),
             );
         }
@@ -542,7 +546,7 @@ impl Agent {
         self.note(
             Level::Error,
             EventKind::NodeWriterLost,
-            Subject::node(&self.node),
+            Subject::node(self.node),
             format!(
                 "{} lost its writer lease: everything it ran was stopped",
                 self.node
@@ -614,8 +618,8 @@ pub(crate) fn note_once(
 /// `message` in this process's log, by `level`.
 fn log(level: Level, message: &str) {
     match level {
-        Level::Info => println!("agent: {}", message),
-        Level::Warn | Level::Error => eprintln!("agent: {}", message),
+        Level::Info => tracing::info!("agent: {}", message),
+        Level::Warn | Level::Error => tracing::info!("agent: {}", message),
     }
 }
 
@@ -651,17 +655,20 @@ pub use vms::migrate::ask_live as migrate_ask_live;
 
 /// Node `node`'s API base URL among `peers` (`https://node1:8881`; by id:
 /// `node-<id>`).
-fn peer_url(peers: &BTreeMap<crate::types::NodeId, String>, node: &str) -> Option<String> {
-    let id: crate::types::NodeId = node.parse().ok()?;
-    Some(peers.get(&id)?.trim_end_matches('/').to_string())
+fn peer_url(
+    peers: &BTreeMap<crate::types::NodeId, String>,
+    node: crate::types::NodeId,
+) -> Option<String> {
+    Some(peers.get(&node)?.trim_end_matches('/').to_string())
 }
 
 /// The host of node `node`'s base URL among `peers` (the name its
 /// certificate is issued for).
-fn peer_host(peers: &BTreeMap<crate::types::NodeId, String>, node: &str) -> Option<String> {
-    let id: crate::types::NodeId = node.parse().ok()?;
-    let url = reqwest::Url::parse(peers.get(&id)?).ok()?;
-
+fn peer_host(
+    peers: &BTreeMap<crate::types::NodeId, String>,
+    node: crate::types::NodeId,
+) -> Option<String> {
+    let url = reqwest::Url::parse(peers.get(&node)?).ok()?;
     Some(url.host_str()?.trim_matches(['[', ']']).to_string())
 }
 
@@ -673,7 +680,7 @@ fn hold(lease: &Arc<HeldLease>, cancel: Option<Arc<AtomicBool>>, wake: &Arc<Noti
     let flag = lost.clone();
     let wake = wake.clone();
     lease.hold(move |msg| {
-        eprintln!("agent: {}", msg);
+        tracing::info!("agent: {}", msg);
         if let Some(c) = cancel {
             c.store(true, Ordering::SeqCst);
         }

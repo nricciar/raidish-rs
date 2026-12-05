@@ -37,10 +37,10 @@ async fn run(ca: Weak<CaService>, wake: Arc<tokio::sync::Notify>) {
             // The token signer first: making one is a change the CRL
             // then covers.
             if let Err(e) = ca.refresh_token_signer().await {
-                eprintln!("ca: the token signer: {}", e);
+                tracing::warn!("ca: the token signer: {}", e);
             }
             if let Err(e) = ca.refresh_crl().await {
-                eprintln!("ca: re-signing the CRL: {}", e);
+                tracing::warn!("ca: re-signing the CRL: {}", e);
             }
             ca.check_unsealed_none().await;
         }
@@ -141,13 +141,13 @@ impl CaService {
             .await
         {
             Ok(Response::Recorded) => {
-                println!("ca: CRL {} signed ({} revoked)", number, revoked.len());
+                tracing::info!("ca: CRL {} signed ({} revoked)", number, revoked.len());
                 Ok(true)
             }
             // Another node's went in first.
             Ok(Response::Refused(_)) => Ok(false),
             Ok(other) => Err(CaError::new(500, format!("unexpected answer {:?}", other))),
-            Err(e) => Err(CaError::new(503, e)),
+            Err(e) => Err(e.into()),
         }
     }
 }

@@ -24,6 +24,9 @@ impl std::fmt::Display for JoinError {
 }
 
 #[cfg(target_arch = "wasm32")]
+impl std::error::Error for JoinError {}
+
+#[cfg(target_arch = "wasm32")]
 pub async fn spawn_blocking<T, F>(f: F) -> Result<T, JoinError>
 where
     F: FnOnce() -> T + Send + 'static,

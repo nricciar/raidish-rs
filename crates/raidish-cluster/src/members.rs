@@ -13,8 +13,8 @@
 //! Membership records no addresses. Each node knows the others from its own
 //! config, and nobody has to know its own address as the others see it.
 
-use crate::net::disk_server_base;
-use crate::types::NodeId;
+use raidish_auth::net::disk_server_base;
+use raidish_types::types::NodeId;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +47,8 @@ impl Members {
 
     /// The base URL (no trailing `/`) of peer `node` (by name); None: not
     /// a peer (this node, or unknown).
-    pub fn peer_url(&self, node: &str) -> Option<&str> {
-        let id: NodeId = node.parse().ok()?;
-        self.peers.get(&id).map(|u| u.trim_end_matches('/'))
+    pub fn peer_url(&self, node: NodeId) -> Option<&str> {
+        self.peers.get(&node).map(|u| u.trim_end_matches('/'))
     }
 }
 

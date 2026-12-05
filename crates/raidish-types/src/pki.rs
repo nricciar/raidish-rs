@@ -992,7 +992,63 @@ impl PkiState {
     }
 
     /// [`PkiOp::Rekey`]: all or nothing.
+    /// Why rekey `r` no longer fits this CA, made as it was from an
+    /// earlier one (its issuers, token signer or join tokens changed
+    /// since): it's to be made again from this one. None: it fits.
+    fn rekey_is_stale(&self, r: &Rekey) -> Option<String> {
+        if !r.issuer_keys.keys().eq(self.issuers.keys()) {
+            return Some(
+                "the issuers changed since the rekey was made (or it misses some): make it again"
+                    .into(),
+            );
+        }
+        match (&self.token_signer, &r.token_signer_key) {
+            (None, None) => {}
+            (Some(t), Some((serial, _))) if t.serial == *serial => {}
+            _ => {
+                return Some(
+                    "the token signer changed since the rekey was made: make it again".into(),
+                );
+            }
+        }
+        // Each outstanding enrollment exactly once: MACed anew, or dropped.
+        let mut covered: Vec<&TokenId> = r
+            .enrollment_macs
+            .keys()
+            .chain(r.drop_enrollments.iter())
+            .collect();
+        covered.sort();
+        let distinct = covered.windows(2).all(|w| w[0] != w[1]);
+        if !distinct || !covered.into_iter().eq(self.enrollments.keys()) {
+            return Some("the join tokens changed since the rekey was made: make it again".into());
+        }
+        None
+    }
+
     fn rekey(&mut self, r: &Rekey) -> Result<(), String> {
+        self.rekey_shape(r)?;
+        if let Some(why) = self.rekey_is_stale(r) {
+            return Err(why);
+        }
+        for (id, blob) in &r.issuer_keys {
+            self.issuers.get_mut(id).unwrap().sealed_key = blob.clone();
+        }
+        if let (Some(t), Some((_, blob))) = (self.token_signer.as_mut(), &r.token_signer_key) {
+            t.sealed_key = blob.clone();
+        }
+        for (id, mac) in &r.enrollment_macs {
+            self.enrollments.get_mut(id).unwrap().mac = mac.0;
+        }
+        for id in &r.drop_enrollments {
+            self.enrollments.remove(id);
+        }
+        self.seal = r.seal.clone();
+        Ok(())
+    }
+
+    /// Whether rekey `r` is one at all: the same cluster, the next seal
+    /// epoch, and exactly one slot, a recovery key.
+    fn rekey_shape(&self, r: &Rekey) -> Result<(), String> {
         if r.seal.cluster_id != self.seal.cluster_id {
             return Err("a rekey keeps the cluster id".into());
         }
@@ -1011,45 +1067,6 @@ impl PkiState {
             }
             _ => return Err("a rekey leaves exactly one slot, a recovery key".into()),
         }
-        if !r.issuer_keys.keys().eq(self.issuers.keys()) {
-            return Err(
-                "the issuers changed since the rekey was made (or it misses some): make it again"
-                    .into(),
-            );
-        }
-        match (&self.token_signer, &r.token_signer_key) {
-            (None, None) => {}
-            (Some(t), Some((serial, _))) if t.serial == *serial => {}
-            _ => {
-                return Err(
-                    "the token signer changed since the rekey was made: make it again".into(),
-                );
-            }
-        }
-        // Each outstanding enrollment exactly once: MACed anew, or dropped.
-        let mut covered: Vec<&TokenId> = r
-            .enrollment_macs
-            .keys()
-            .chain(r.drop_enrollments.iter())
-            .collect();
-        covered.sort();
-        let distinct = covered.windows(2).all(|w| w[0] != w[1]);
-        if !distinct || !covered.into_iter().eq(self.enrollments.keys()) {
-            return Err("the join tokens changed since the rekey was made: make it again".into());
-        }
-        for (id, blob) in &r.issuer_keys {
-            self.issuers.get_mut(id).unwrap().sealed_key = blob.clone();
-        }
-        if let (Some(t), Some((_, blob))) = (self.token_signer.as_mut(), &r.token_signer_key) {
-            t.sealed_key = blob.clone();
-        }
-        for (id, mac) in &r.enrollment_macs {
-            self.enrollments.get_mut(id).unwrap().mac = mac.0;
-        }
-        for id in &r.drop_enrollments {
-            self.enrollments.remove(id);
-        }
-        self.seal = r.seal.clone();
         Ok(())
     }
 
@@ -1141,8 +1158,21 @@ impl PkiState {
         op: &PkiOp,
         now_ms: u64,
         checker: &dyn CertChecker,
-    ) -> Result<(), String> {
-        let op = match op {
+    ) -> Result<(), PkiRefusal> {
+        let op = self.unwrap_epoch(op)?;
+        if let PkiOp::Rekey(r) = op {
+            self.rekey_shape(r)?;
+            if let Some(why) = self.rekey_is_stale(r) {
+                return Err(PkiRefusal::Stale(why));
+            }
+        }
+        Ok(self.apply_unwrapped(op, now_ms, checker)?)
+    }
+
+    /// `op` without its seal epoch, once that's this CA's: an op made with
+    /// the DEK carries the epoch it was made at (see `PkiOp::at_epoch`).
+    fn unwrap_epoch<'a>(&self, op: &'a PkiOp) -> Result<&'a PkiOp, String> {
+        Ok(match op {
             PkiOp::AtEpoch { seal_epoch, op } => {
                 if !op.needs_seal_epoch() {
                     return Err("only an op made with the DEK carries a seal epoch".into());
@@ -1159,7 +1189,15 @@ impl PkiState {
                 return Err("made with the DEK, so it must carry its seal epoch".into());
             }
             op => op,
-        };
+        })
+    }
+
+    fn apply_unwrapped(
+        &mut self,
+        op: &PkiOp,
+        now_ms: u64,
+        checker: &dyn CertChecker,
+    ) -> Result<(), String> {
         match op {
             PkiOp::Bootstrap(_) => return Err("the CA is already set up".into()),
             PkiOp::AtEpoch { .. } => unreachable!("unwrapped above"),
@@ -1352,7 +1390,8 @@ impl PkiState {
                     .at_epoch(epoch),
                     now_ms,
                     checker,
-                )?;
+                )
+                .map_err(|e| e.to_string())?;
                 self.apply_op(
                     &PkiOp::RecordIssued {
                         serial: serial.clone(),
@@ -1361,7 +1400,8 @@ impl PkiState {
                     .at_epoch(epoch),
                     now_ms,
                     checker,
-                )?;
+                )
+                .map_err(|e| e.to_string())?;
             }
             PkiOp::ConsumeEnrollment {
                 id,
@@ -1709,6 +1749,44 @@ fn check_token_signer(
     Ok(())
 }
 
+/// Why an op on the CA was refused.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum PkiRefusal {
+    /// It's wrong, or not allowed, whatever the CA's state.
+    Invalid(String),
+    /// It was made from an earlier state of the CA, which has changed
+    /// since: made again from the CA as it is now, it may go through.
+    Stale(String),
+}
+
+impl PkiRefusal {
+    pub fn message(&self) -> &str {
+        match self {
+            PkiRefusal::Invalid(m) | PkiRefusal::Stale(m) => m,
+        }
+    }
+}
+
+impl From<String> for PkiRefusal {
+    fn from(m: String) -> Self {
+        PkiRefusal::Invalid(m)
+    }
+}
+
+impl From<&str> for PkiRefusal {
+    fn from(m: &str) -> Self {
+        PkiRefusal::Invalid(m.into())
+    }
+}
+
+impl std::fmt::Display for PkiRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for PkiRefusal {}
+
 /// Apply `op` to the CA state at the cluster's time `now_ms`: all or
 /// nothing (a refused op changes nothing), then prune.
 pub fn apply(
@@ -1716,7 +1794,7 @@ pub fn apply(
     op: &PkiOp,
     now_ms: u64,
     checker: &dyn CertChecker,
-) -> Result<(), String> {
+) -> Result<(), PkiRefusal> {
     let mut next = match (op, pki.as_deref()) {
         (PkiOp::Bootstrap(_), Some(_)) => return Err("the CA is already set up".into()),
         (PkiOp::Bootstrap(state), None) => {

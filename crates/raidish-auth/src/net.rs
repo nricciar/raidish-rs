@@ -140,7 +140,7 @@ where
             // next is fine.
             Err(e) if per_connection(&e) => {}
             Err(e) => {
-                eprintln!("{}: accept: {} (pausing {:?})", label, e, pause);
+                tracing::warn!("{}: accept: {} (pausing {:?})", label, e, pause);
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(MAX_PAUSE);
             }
@@ -175,7 +175,7 @@ pub async fn bind_retrying(bind: &str, port: u16, label: &str) -> TcpListener {
         match TcpListener::bind((bind, port)).await {
             Ok(l) => return l,
             Err(e) => {
-                eprintln!("{}: listening on {}:{}: {}", label, bind, port, e);
+                tracing::warn!("{}: listening on {}:{}: {}", label, bind, port, e);
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }
@@ -282,6 +282,110 @@ where
         }
     }
     Err(Tried::Nobody(why))
+}
+
+/// A cluster's HTTP API asked through whichever of its nodes answers
+/// (H-32: the one copy of what every multi-endpoint caller did its own
+/// way). A 2xx is an answer; another 4xx a refusal every node would give,
+/// so the rest aren't asked; a 5xx or no answer sends it to the next node.
+/// A 2xx that can't be read is an error too, not asked again elsewhere:
+/// the node did what was asked (a POST isn't to be done twice), and the
+/// others would answer in the same form.
+#[cfg(feature = "http")]
+#[derive(Clone)]
+pub struct ClusterHttp {
+    client: reqwest::Client,
+    endpoints: Vec<String>,
+}
+
+#[cfg(feature = "http")]
+impl ClusterHttp {
+    /// The nodes at `endpoints` (base URLs; a trailing `/` is dropped).
+    pub fn new(
+        client: reqwest::Client,
+        endpoints: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        ClusterHttp {
+            client,
+            endpoints: endpoints
+                .into_iter()
+                .map(|e| e.as_ref().trim_end_matches('/').to_string())
+                .collect(),
+        }
+    }
+
+    pub fn endpoints(&self) -> &[String] {
+        &self.endpoints
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// The first answer to `req` (built against a node's base URL), read
+    /// by `read`. Statuses in `accept` are answers too (a 404 that means
+    /// "none", say).
+    pub async fn ask<T, Fut>(
+        &self,
+        accept: &[u16],
+        req: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+        read: impl Fn(reqwest::Response) -> Fut,
+    ) -> Result<T, Tried<String>>
+    where
+        Fut: Future<Output = Result<T, String>>,
+    {
+        let read = &read;
+        try_each(self.endpoints.iter().map(String::as_str), |ep| {
+            let sent = req(&self.client, ep).send();
+            async move {
+                let r = match sent.await {
+                    Err(e) => return Answer::Unreachable(e.to_string()),
+                    Ok(r) => r,
+                };
+                let status = r.status();
+                if status.is_success() || accept.contains(&status.as_u16()) {
+                    return match read(r).await {
+                        Ok(v) => Answer::Got(v),
+                        Err(e) => Answer::Refused(format!("{}: unreadable answer: {}", status, e)),
+                    };
+                }
+                let body = r.text().await.unwrap_or_default();
+                let why = format!("{}: {}", status, body.trim());
+                match status.is_client_error() {
+                    true => Answer::Refused(why),
+                    false => Answer::Unreachable(why),
+                }
+            }
+        })
+        .await
+    }
+
+    /// The first answer, as JSON.
+    pub async fn json<T: serde::de::DeserializeOwned>(
+        &self,
+        req: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    ) -> Result<T, Tried<String>> {
+        self.ask(&[], req, |r| async move {
+            r.json::<T>().await.map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    /// The first answer, its body unread.
+    pub async fn response(
+        &self,
+        req: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Tried<String>> {
+        self.ask(&[], req, |r| async move { Ok(r) }).await
+    }
+
+    /// The first node to say yes (the body, if any, ignored).
+    pub async fn ok(
+        &self,
+        req: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    ) -> Result<(), Tried<String>> {
+        self.ask(&[], req, |_| async move { Ok(()) }).await
+    }
 }
 
 /// A stream that fails (reads and writes) once its peer is revoked: what

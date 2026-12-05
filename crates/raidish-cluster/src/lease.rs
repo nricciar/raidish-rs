@@ -9,7 +9,8 @@
 
 use super::LeaseOp;
 use super::state::Response;
-use crate::types::{Epoch, Holder, Holding, LeaseRef, LeaseResource};
+use crate::ClusterError;
+use raidish_types::types::{Epoch, Holder, Holding, LeaseRef, LeaseResource};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -28,8 +29,8 @@ const RENEW_ATTEMPT: Duration = Duration::from_millis(2500);
 /// (`HttpLeases`, to any `listen` node).
 #[async_trait::async_trait]
 pub trait LeaseAuthority: Send + Sync {
-    async fn call(&self, op: &LeaseOp) -> Result<Response, String>;
-    async fn status(&self) -> Result<super::Status, String>;
+    async fn call(&self, op: &LeaseOp) -> Result<Response, ClusterError>;
+    async fn status(&self) -> Result<super::Status, ClusterError>;
 }
 
 /// Longest one call is waited on, in process as over HTTP (the HTTP
@@ -38,12 +39,12 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[async_trait::async_trait]
 impl LeaseAuthority for super::Cluster {
-    async fn call(&self, op: &LeaseOp) -> Result<Response, String> {
+    async fn call(&self, op: &LeaseOp) -> Result<Response, ClusterError> {
         tokio::time::timeout(CALL_TIMEOUT, self.lease(op, false))
             .await
-            .unwrap_or_else(|_| Err(format!("no answer in {:?}", CALL_TIMEOUT)))
+            .unwrap_or_else(|_| Err(ClusterError::timeout(CALL_TIMEOUT)))
     }
-    async fn status(&self) -> Result<super::Status, String> {
+    async fn status(&self) -> Result<super::Status, ClusterError> {
         Ok(super::Cluster::status(self))
     }
 }
@@ -69,11 +70,11 @@ impl LeaseClient {
         LeaseClient(authority)
     }
 
-    pub async fn call(&self, op: &LeaseOp) -> Result<Response, String> {
+    pub async fn call(&self, op: &LeaseOp) -> Result<Response, ClusterError> {
         self.0.call(op).await
     }
 
-    pub async fn status(&self) -> Result<super::Status, String> {
+    pub async fn status(&self) -> Result<super::Status, ClusterError> {
         self.0.status().await
     }
 }
@@ -98,23 +99,25 @@ impl HttpLeases {
                 .into_iter()
                 .map(|e| e.trim_end_matches('/').to_string())
                 .collect(),
-            http: crate::tls::http_client(Some(CALL_TIMEOUT)).expect("http client"),
+            http: raidish_auth::tls::http_client(Some(CALL_TIMEOUT)).expect("http client"),
             preferred: AtomicUsize::new(0),
         }
     }
 
     /// `op` sent to endpoint `i`.
-    async fn ask(&self, i: usize, op: &LeaseOp) -> (usize, Result<Response, String>) {
+    async fn ask(&self, i: usize, op: &LeaseOp) -> (usize, Result<Response, ClusterError>) {
         let ep = &self.endpoints[i];
         let url = format!("{}/api/v1/cluster/lease", ep);
+        let unreachable =
+            |e: &dyn std::fmt::Display| ClusterError::Unreachable(format!("{}: {}", ep, e));
         let r = match self.http.post(&url).json(op).send().await {
-            Ok(resp) => match resp.json::<Result<Response, String>>().await {
+            Ok(resp) => match resp.json::<Result<Response, ClusterError>>().await {
                 Ok(r) => r,
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(unreachable(&e)),
             },
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(unreachable(&e)),
         };
-        (i, r.map_err(|e| format!("{}: {}", ep, e)))
+        (i, r)
     }
 }
 
@@ -129,11 +132,11 @@ impl LeaseAuthority for HttpLeases {
     /// a copy to the leader: every op applied up to once per node. Each op
     /// is idempotent (a renewal, an acquire by the same owner, a release),
     /// so the duplicates a hedge can still cause are harmless.
-    async fn call(&self, op: &LeaseOp) -> Result<Response, String> {
+    async fn call(&self, op: &LeaseOp) -> Result<Response, ClusterError> {
         use futures::stream::{FuturesUnordered, StreamExt};
         let n = self.endpoints.len();
         if n == 0 {
-            return Err("no cluster endpoints".into());
+            return Err(ClusterError::NoEndpoints);
         }
         let first = self.preferred.load(Ordering::Relaxed) % n;
         let mut pending = FuturesUnordered::new();
@@ -157,7 +160,7 @@ impl LeaseAuthority for HttpLeases {
                             pending.extend(others.by_ref().map(|i| self.ask(i, op)));
                         }
                         if pending.is_empty() {
-                            return Err(errors.join("; "));
+                            return Err(ClusterError::of_all(errors));
                         }
                     }
                 },
@@ -170,20 +173,11 @@ impl LeaseAuthority for HttpLeases {
     }
 
     /// Fetch `/api/v1/cluster/status` from the first node that answers.
-    async fn status(&self) -> Result<super::Status, String> {
-        use crate::net::{Answer, try_each};
-        try_each(self.endpoints.iter().map(String::as_str), |ep| async move {
-            let url = format!("{}/api/v1/cluster/status", ep);
-            match self.http.get(&url).send().await {
-                Ok(resp) => match resp.json().await {
-                    Ok(s) => Answer::Got(s),
-                    Err(e) => Answer::Unreachable(e.to_string()),
-                },
-                Err(e) => Answer::Unreachable(e.to_string()),
-            }
-        })
-        .await
-        .map_err(|e: crate::net::Tried<String>| e.to_string())
+    async fn status(&self) -> Result<super::Status, ClusterError> {
+        raidish_auth::net::ClusterHttp::new(self.http.clone(), &self.endpoints)
+            .json(|c, ep| c.get(format!("{}/api/v1/cluster/status", ep)))
+            .await
+            .map_err(|e| ClusterError::Unreachable(e.to_string()))
     }
 }
 
@@ -194,19 +188,14 @@ impl LeaseAuthority for HttpLeases {
 pub fn owner_id() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let host = std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "unknown".into());
+    let host = raidish_util::host::hostname().unwrap_or_else(|| "unknown".into());
     format!(
         "{}:{}:{}.{}.{:016x}",
         host,
         std::process::id(),
         super::now_ms(),
         n,
-        crate::types::process_seed()
+        raidish_types::types::process_seed()
     )
 }
 
@@ -295,6 +284,8 @@ impl std::fmt::Display for TransferError {
     }
 }
 
+impl std::error::Error for TransferError {}
+
 impl HeldLease {
     /// This lease, as its holder: what a request made under it carries.
     pub fn holding(&self) -> Holding {
@@ -320,7 +311,7 @@ impl HeldLease {
             holder,
             ttl_ms: LEASE_TTL.as_millis() as u64,
         };
-        match client.call(&op).await? {
+        match client.call(&op).await.map_err(|e| e.to_string())? {
             Response::Granted { epoch, .. } => {
                 Ok(HeldLease::adopt(client, resource, &owner, epoch, sent))
             }
@@ -389,7 +380,7 @@ impl HeldLease {
             let attempt = left.min(RENEW_ATTEMPT);
             let result = match tokio::time::timeout(attempt, client.call(&op)).await {
                 Ok(r) => r,
-                Err(_) => Err("timed out".to_string()),
+                Err(_) => Err(ClusterError::timeout(attempt)),
             };
             match result {
                 Ok(Response::Granted { epoch: got, .. }) if got == epoch => {
@@ -465,7 +456,7 @@ impl HeldLease {
                     Ok(other) => {
                         TransferError::NoAnswer(format!("unexpected lease reply: {:?}", other))
                     }
-                    Err(e) => TransferError::NoAnswer(e),
+                    Err(e) => TransferError::NoAnswer(e.to_string()),
                 })
             }
         }
@@ -507,7 +498,7 @@ impl HeldLease {
                         holder: Holding::new(owner, epoch),
                     };
                     if let Err(e) = client.call(&op).await {
-                        eprintln!("lease: release failed (it will expire): {}", e);
+                        tracing::warn!("lease: release failed (it will expire): {}", e);
                     }
                     return;
                 };
@@ -528,7 +519,7 @@ impl HeldLease {
                 let attempt = left.min(RENEW_ATTEMPT);
                 let result = match tokio::time::timeout(attempt, me.client.call(&op)).await {
                     Ok(r) => r,
-                    Err(_) => Err("timed out".to_string()),
+                    Err(_) => Err(ClusterError::timeout(attempt)),
                 };
                 match result {
                     Ok(Response::Granted { epoch, .. }) if epoch == me.epoch => {
@@ -568,7 +559,7 @@ impl HeldLease {
                         // Most likely the leader has just gone and the
                         // others are electing a new one: keep asking, often,
                         // so the renewal lands as soon as there is one.
-                        eprintln!("lease: renew failed (will retry): {}", e);
+                        tracing::warn!("lease: renew failed (will retry): {}", e);
                         pause = RETRY_PAUSE;
                     }
                 }
@@ -593,7 +584,7 @@ impl HeldLease {
             holder: Holding::new(self.owner.clone(), self.epoch),
         };
         if let Err(e) = self.client.call(&op).await {
-            eprintln!("lease: release failed (it will expire): {}", e);
+            tracing::warn!("lease: release failed (it will expire): {}", e);
         }
     }
 }

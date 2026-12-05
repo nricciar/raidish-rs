@@ -24,6 +24,7 @@ use crate::inode::{Dnode, ObjType, SetAttrs};
 use crate::object::{ObjTree, Sizing};
 use crate::object_lease::{ObjectGuard, ObjectLeases};
 use crate::open_file::OpenFile;
+use crate::types::NodeId;
 use raidish_core::role::Mutable;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -203,9 +204,9 @@ pub enum Forwarded {
 #[async_trait::async_trait]
 pub trait Peers: Send + Sync {
     /// The node (by name) holding object `id`'s write lease for NFS, if any.
-    fn holder(&self, id: FileId) -> Option<String>;
+    fn holder(&self, id: FileId) -> Option<NodeId>;
     /// Have `node` do `req`.
-    async fn forward(&self, node: &str, req: &Forward) -> Result<Forwarded, String>;
+    async fn forward(&self, node: NodeId, req: &Forward) -> Result<Forwarded, String>;
 }
 
 /// A directory entry, as `readdir` lists it.
@@ -232,22 +233,88 @@ struct Held {
     dirty_since: Option<Instant>,
 }
 
+/// One file this node writes, or is about to (H-18): each file has its own,
+/// so a lease taken, a sync or a close on one never waits on another.
+#[derive(Default)]
+struct Slot {
+    /// The file while this node writes it.
+    held: parking_lot::Mutex<Option<Held>>,
+    /// Held while opening the file here (`writable`: one open at a time,
+    /// lease first), by `remove` / `rename`, which use the lease an open in
+    /// progress is taking, and while `tidy` closes it. Taken before `gate`.
+    opening: tokio::sync::Mutex<()>,
+    /// Held for writing while `tidy` closes the file (from leaving `held`
+    /// to a failed close's new verifier); for reading by `commit_local`,
+    /// so a COMMIT never finds the file gone and the verifier not yet
+    /// changed, and answers with the old one for writes that were lost
+    /// (audit N1), and by `remove` / `rename` while they use its lease.
+    gate: tokio::sync::RwLock<()>,
+}
+
+/// The files this node writes, each in its own [`Slot`]. The map's lock is
+/// never held across an `.await`; a slot is dropped from it once nothing
+/// is held in it and nobody else has it.
+#[derive(Default)]
+struct Files(parking_lot::Mutex<HashMap<FileId, Arc<Slot>>>);
+
+impl Files {
+    /// File `id`'s slot, made if it has none.
+    fn slot(&self, id: FileId) -> Arc<Slot> {
+        self.0.lock().entry(id).or_default().clone()
+    }
+
+    /// File `id`'s slot, if it has one.
+    fn get(&self, id: FileId) -> Option<Arc<Slot>> {
+        self.0.lock().get(&id).cloned()
+    }
+
+    /// Done with `slot` (file `id`'s): it goes once it holds nothing and
+    /// nobody else has it (they'd have had to get it from the map, which
+    /// is locked meanwhile).
+    fn done(&self, id: FileId, slot: Arc<Slot>) {
+        let mut map = self.0.lock();
+        drop(slot);
+        if map
+            .get(&id)
+            .is_some_and(|s| Arc::strong_count(s) == 1 && s.held.lock().is_none())
+        {
+            map.remove(&id);
+        }
+    }
+
+    /// `f` of file `id`'s `Held`, if this node writes it.
+    fn with<T>(&self, id: FileId, f: impl FnOnce(&mut Held) -> T) -> Option<T> {
+        let slot = self.get(id)?;
+        let mut held = slot.held.lock();
+        held.as_mut().map(f)
+    }
+
+    fn contains(&self, id: FileId) -> bool {
+        self.with(id, |_| ()).is_some()
+    }
+
+    /// The slots of every file this node writes.
+    fn all(&self) -> Vec<(FileId, Arc<Slot>)> {
+        self.0
+            .lock()
+            .iter()
+            .map(|(id, s)| (*id, s.clone()))
+            .collect()
+    }
+}
+
 /// Where the pool is (on a `listen` node: its writer, once it has one).
 pub type FsSource<D, R> = Arc<dyn Fn() -> Option<Arc<FileSystem<D, R>>> + Send + Sync>;
 
 pub struct Backend<D: PoolDevice, R: Mutable> {
     source: FsSource<D, R>,
     leases: Option<Arc<dyn ObjectLeases>>,
-    node: String,
+    node: NodeId,
     /// This node's write verifier: changed whenever unstable writes
     /// acknowledged here may have been lost, so clients resend them.
     verifier: parking_lot::Mutex<[u8; 8]>,
-    held: tokio::sync::Mutex<HashMap<FileId, Held>>,
-    /// Held for writing while `tidy` closes a file (from leaving `held` to
-    /// a failed close's new verifier), for reading by `commit_local`: a
-    /// COMMIT never finds the file gone and the verifier not yet changed,
-    /// and answers with the old one for writes that were lost (audit N1).
-    closing: tokio::sync::RwLock<()>,
+    /// The files this node writes, each locked on its own (H-18).
+    files: Files,
     last_refresh: parking_lot::Mutex<Option<Instant>>,
     close_after: Duration,
     peers: Option<Arc<dyn Peers>>,
@@ -259,7 +326,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     pub fn new(
         source: FsSource<D, R>,
         leases: Option<Arc<dyn ObjectLeases>>,
-        node: String,
+        node: NodeId,
     ) -> Self {
         Backend {
             source,
@@ -268,8 +335,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
                 crate::fs::new_guid(std::process::id() as u64).to_be_bytes(),
             ),
             node,
-            held: Default::default(),
-            closing: Default::default(),
+            files: Default::default(),
             last_refresh: Default::default(),
             close_after: CLOSE_AFTER,
             peers: None,
@@ -282,32 +348,31 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         self
     }
 
-    /// The node (by name) writing object `id` over NFS, if any (this one
-    /// included).
-    pub async fn writer_of(&self, id: FileId) -> Option<String> {
-        if self.held.lock().await.contains_key(&id) {
-            return Some(self.node.clone());
+    /// The node writing object `id` over NFS, if any (this one included).
+    pub async fn writer_of(&self, id: FileId) -> Option<NodeId> {
+        if self.files.contains(id) {
+            return Some(self.node);
         }
         self.peers.as_ref()?.holder(id)
     }
 
     /// The other node writing object `id`, if one is.
-    async fn remote(&self, id: FileId) -> Option<String> {
+    async fn remote(&self, id: FileId) -> Option<NodeId> {
         let peers = self.peers.as_ref()?;
-        if self.held.lock().await.contains_key(&id) {
+        if self.files.contains(id) {
             return None;
         }
         peers.holder(id).filter(|n| *n != self.node)
     }
 
     /// Have `node` do `req`. A node that can't be reached is a "later".
-    async fn forward(&self, node: &str, req: Forward) -> NfsResult<Forwarded> {
+    async fn forward(&self, node: NodeId, req: Forward) -> NfsResult<Forwarded> {
         let peers = self.peers.as_ref().ok_or(status::SERVERFAULT)?;
         match peers.forward(node, &req).await {
             Ok(Forwarded::Err(st)) => Err(st),
             Ok(r) => Ok(r),
             Err(e) => {
-                eprintln!("nfs: forwarding to {}: {}", node, e);
+                tracing::warn!("nfs: forwarding to {}: {}", node, e);
                 Err(status::JUKEBOX)
             }
         }
@@ -357,9 +422,9 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         self
     }
 
-    /// This node's name.
-    pub fn node(&self) -> &str {
-        &self.node
+    /// This node.
+    pub fn node(&self) -> NodeId {
+        self.node
     }
 
     /// This node's current write verifier.
@@ -375,7 +440,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         let mut v = self.verifier.lock();
         let old = u64::from_be_bytes(*v);
         *v = crate::fs::new_guid(old ^ id.get()).to_be_bytes();
-        eprintln!("nfs: object {}: {}; new write verifier", id, why);
+        tracing::warn!("nfs: object {}: {}; new write verifier", id, why);
     }
 
     /// Whether `f` is still the file the pool has open as `id` (writes to
@@ -494,7 +559,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
 
     pub async fn getattr(&self, id: FileId) -> NfsResult<Attr> {
         if let Some(node) = self.remote(id).await {
-            return match self.forward(&node, Forward::Getattr { id }).await? {
+            return match self.forward(node, Forward::Getattr { id }).await? {
                 Forwarded::Attr(a) => Ok(a),
                 _ => Err(status::SERVERFAULT),
             };
@@ -553,7 +618,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     pub async fn read(&self, id: FileId, offset: u64, count: u32) -> NfsResult<(Vec<u8>, bool)> {
         if let Some(node) = self.remote(id).await {
             return match self
-                .forward(&node, Forward::Read { id, offset, count })
+                .forward(node, Forward::Read { id, offset, count })
                 .await?
             {
                 Forwarded::Read { data, eof } => Ok((data, eof)),
@@ -619,19 +684,25 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
 
     /// File `id` open for writing here, taking its lease first if need be.
     async fn writable(&self, fs: &FileSystem<D, R>, id: FileId) -> NfsResult<Arc<OpenFile>> {
-        let mut held = self.held.lock().await;
-        if let Some(h) = held.get_mut(&id) {
-            if Self::still_open(fs, id, &h.file) {
-                h.last_write = Instant::now();
-                return Ok(h.file.clone());
-            }
-            // The pool dropped it (a conflict): open it afresh.
-            if let Some(h) = held.remove(&id) {
-                self.lost_writes(id, "the file was dropped");
-                if let Some(g) = h.guard {
-                    g.release().await;
-                }
-            }
+        let slot = self.files.slot(id);
+        let r = self.writable_in(fs, id, &slot).await;
+        self.files.done(id, slot);
+        r
+    }
+
+    async fn writable_in(
+        &self,
+        fs: &FileSystem<D, R>,
+        id: FileId,
+        slot: &Slot,
+    ) -> NfsResult<Arc<OpenFile>> {
+        if let Some(f) = self.reuse(fs, id, slot).await {
+            return Ok(f);
+        }
+        // Opening it: one at a time.
+        let _opening = slot.opening.lock().await;
+        if let Some(f) = self.reuse(fs, id, slot).await {
+            return Ok(f);
         }
         let d = self.dnode(fs, id).await?;
         if !d.is_file() {
@@ -641,7 +712,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
             Some(l) => Some(
                 l.take(
                     object_resource(id),
-                    crate::types::Holder::new(crate::types::HolderRole::Nfs, Some(&self.node)),
+                    crate::types::Holder::new(crate::types::HolderRole::Nfs, Some(self.node)),
                 )
                 .await
                 .map_err(|_| status::JUKEBOX)?,
@@ -657,16 +728,34 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
                 return Err(err(e));
             }
         };
-        held.insert(
-            id,
-            Held {
-                file: file.clone(),
-                guard,
-                last_write: Instant::now(),
-                dirty_since: None,
-            },
-        );
+        *slot.held.lock() = Some(Held {
+            file: file.clone(),
+            guard,
+            last_write: Instant::now(),
+            dirty_since: None,
+        });
         Ok(file)
+    }
+
+    /// The file `slot` holds, if the pool still has it open (it's being
+    /// written to now). One the pool dropped (a conflict) is let go.
+    async fn reuse(&self, fs: &FileSystem<D, R>, id: FileId, slot: &Slot) -> Option<Arc<OpenFile>> {
+        let dropped = {
+            let mut held = slot.held.lock();
+            let h = held.as_mut()?;
+            if Self::still_open(fs, id, &h.file) {
+                h.last_write = Instant::now();
+                return Some(h.file.clone());
+            }
+            held.take()
+        };
+        if let Some(h) = dropped {
+            self.lost_writes(id, "the file was dropped");
+            if let Some(g) = h.guard {
+                g.release().await;
+            }
+        }
+        None
     }
 
     /// Write `data` at `offset`; with `stable`, committed before returning.
@@ -686,7 +775,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
                 data: data.to_vec(),
                 stable,
             };
-            return match self.forward(&node, req).await? {
+            return match self.forward(node, req).await? {
                 Forwarded::Write { attr, verifier } => Ok((attr, verifier)),
                 _ => Err(status::SERVERFAULT),
             };
@@ -720,8 +809,10 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
                 }
                 Err(e) => return Err(err(e)),
             }
-        } else if let Some(h) = self.held.lock().await.get_mut(&id) {
-            h.dirty_since.get_or_insert_with(Instant::now);
+        } else {
+            self.files.with(id, |h| {
+                h.dirty_since.get_or_insert_with(Instant::now);
+            });
         }
         if !Self::still_open(&fs, id, &f) {
             // Closed (or dropped) while this wrote to it.
@@ -735,7 +826,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     /// of the node that had the data.
     pub async fn commit(&self, id: FileId) -> NfsResult<[u8; 8]> {
         if let Some(node) = self.remote(id).await {
-            return match self.forward(&node, Forward::Commit { id }).await? {
+            return match self.forward(node, Forward::Commit { id }).await? {
                 Forwarded::Commit { verifier } => Ok(verifier),
                 _ => Err(status::SERVERFAULT),
             };
@@ -745,10 +836,22 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
 
     async fn commit_local(&self, id: FileId) -> NfsResult<[u8; 8]> {
         let fs = self.fs().await?;
-        let _closing = self.closing.read().await;
+        let slot = self.files.slot(id);
+        let r = self.commit_in(&fs, id, &slot).await;
+        self.files.done(id, slot);
+        r
+    }
+
+    async fn commit_in(
+        &self,
+        fs: &FileSystem<D, R>,
+        id: FileId,
+        slot: &Slot,
+    ) -> NfsResult<[u8; 8]> {
+        let _gate = slot.gate.read().await;
         // The file this node writes through, even if the pool already
         // dropped it (a conflict): its sync then reports what was lost.
-        let held = self.held.lock().await.get(&id).map(|h| h.file.clone());
+        let held = slot.held.lock().as_ref().map(|h| h.file.clone());
         if let Some(f) = held.or_else(|| fs.opened(id)) {
             match fs.file_sync(&f).await {
                 Ok(()) => {}
@@ -758,7 +861,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
                 }
                 Err(e) => return Err(err(e)),
             }
-            if let Some(h) = self.held.lock().await.get_mut(&id) {
+            if let Some(h) = slot.held.lock().as_mut() {
                 h.dirty_since = None;
             }
         }
@@ -772,7 +875,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     pub async fn seek(&self, id: FileId, offset: u64, data: bool) -> NfsResult<(u64, bool)> {
         if let Some(node) = self.remote(id).await {
             return match self
-                .forward(&node, Forward::Seek { id, offset, data })
+                .forward(node, Forward::Seek { id, offset, data })
                 .await?
             {
                 Forwarded::Seek { offset, eof } => Ok((offset, eof)),
@@ -818,7 +921,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     /// whole records, committed before returning.
     pub async fn deallocate(&self, id: FileId, offset: u64, len: u64) -> NfsResult<()> {
         if let Some(node) = self.remote(id).await {
-            self.forward(&node, Forward::Deallocate { id, offset, len })
+            self.forward(node, Forward::Deallocate { id, offset, len })
                 .await?;
             return Ok(());
         }
@@ -847,7 +950,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         if let Some(size) = size {
             match self.remote(id).await {
                 Some(node) => {
-                    self.forward(&node, Forward::Truncate { id, size }).await?;
+                    self.forward(node, Forward::Truncate { id, size }).await?;
                 }
                 None => self.truncate_local(id, size).await?,
             }
@@ -909,12 +1012,19 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         // a remove made under none while anyone holds it, us included. It
         // goes only once the file has (I-33): dropped first, a remove that
         // then failed left the file, and our dirty copy of it, unleased.
-        // Holding `closing` keeps `tidy` from letting it go meanwhile.
-        let _closing = self.closing.read().await;
-        let lease = self.lease_of(id).await;
-        fs.remove_at_leased(dir, name, lease).await.map_err(err)?;
-        self.forget(id).await;
-        Ok(())
+        // Holding its gate keeps `tidy` from letting it go meanwhile.
+        let slot = self.files.slot(id);
+        let r = async {
+            let _opening = slot.opening.lock().await;
+            let _gate = slot.gate.read().await;
+            let lease = Self::lease_in(&slot);
+            fs.remove_at_leased(dir, name, lease).await.map_err(err)?;
+            Self::forget_in(&slot).await;
+            Ok(())
+        }
+        .await;
+        self.files.done(id, slot);
+        r
     }
 
     pub async fn rename(
@@ -949,32 +1059,40 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         // As for `remove`: under our lease on the file it replaces, which
         // goes only once it's replaced. The moved file stays open here if
         // it is: its number doesn't change.
-        let _closing = self.closing.read().await;
-        let lease = match replaced {
-            Some(tid) => self.lease_of(tid).await,
-            None => None,
-        };
-        fs.rename_at_leased(from_dir, from, to_dir, to, lease)
-            .await
-            .map_err(err)?;
-        if let Some(tid) = replaced {
-            self.forget(tid).await;
+        let slot = replaced.map(|tid| (tid, self.files.slot(tid)));
+        let r = async {
+            let _gates = match &slot {
+                Some((_, s)) => Some((s.opening.lock().await, s.gate.read().await)),
+                None => None,
+            };
+            let lease = slot.as_ref().and_then(|(_, s)| Self::lease_in(s));
+            fs.rename_at_leased(from_dir, from, to_dir, to, lease)
+                .await
+                .map_err(err)?;
+            if let Some((_, s)) = &slot {
+                Self::forget_in(s).await;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        if let Some((tid, s)) = slot {
+            self.files.done(tid, s);
+        }
+        r
     }
 
-    /// The `obj/<id>` lease this node holds on `id`, if any.
-    async fn lease_of(&self, id: FileId) -> Option<raidish_core::writer::ObjLease> {
-        self.held
+    /// The `obj/<id>` lease this node holds on the file in `slot`, if any.
+    fn lease_in(slot: &Slot) -> Option<raidish_core::writer::ObjLease> {
+        slot.held
             .lock()
-            .await
-            .get(&id)
+            .as_ref()
             .and_then(|h| h.guard.as_ref().map(|g| g.lease()))
     }
 
-    /// Drop file `id` from what this node writes, without committing.
-    async fn forget(&self, id: FileId) {
-        let h = self.held.lock().await.remove(&id);
+    /// Drop the file in `slot` from what this node writes, without
+    /// committing.
+    async fn forget_in(slot: &Slot) {
+        let h = slot.held.lock().take();
         if let Some(h) = h
             && let Some(g) = h.guard
         {
@@ -989,11 +1107,10 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         let now = Instant::now();
         let mut to_close = Vec::new();
         let mut to_sync = Vec::new();
-        {
-            let mut held = self.held.lock().await;
-            for (id, h) in held.iter_mut() {
+        for (id, slot) in self.files.all() {
+            if let Some(h) = slot.held.lock().as_mut() {
                 if now.duration_since(h.last_write) >= self.close_after {
-                    to_close.push(*id);
+                    to_close.push(id);
                 } else if h
                     .dirty_since
                     .is_some_and(|t| now.duration_since(t) >= SYNC_AFTER)
@@ -1002,6 +1119,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
                     to_sync.push(h.file.clone());
                 }
             }
+            self.files.done(id, slot);
         }
         for f in to_sync {
             match fs.file_sync(&f).await {
@@ -1010,30 +1128,45 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
                 Err(FileSystemError::Conflict(m)) => {
                     self.lost_writes(f.id, &format!("unsynced writes dropped: {}", m));
                 }
-                Err(e) => eprintln!("nfs: committing object {}: {}", f.id, e),
+                Err(e) => tracing::warn!("nfs: committing object {}: {}", f.id, e),
             }
         }
         for id in to_close {
-            let _closing = self.closing.write().await;
-            let h = {
-                let mut held = self.held.lock().await;
-                // Written to since we looked: keep it.
-                match held.get(&id) {
-                    Some(h) if Instant::now().duration_since(h.last_write) >= self.close_after => {
-                        held.remove(&id)
-                    }
-                    _ => None,
-                }
+            let Some(slot) = self.files.get(id) else {
+                continue;
             };
-            let Some(h) = h else { continue };
-            if let Err(e) = fs.close_file(&h.file).await {
-                // Closed anyway: whatever it didn't commit is gone.
-                eprintln!("nfs: closing object {}: {}", id, e);
-                self.lost_writes(id, "closing it failed");
+            self.close_in(&fs, id, &slot).await;
+            self.files.done(id, slot);
+        }
+    }
+
+    /// Close the file in `slot` (`id`) if it's still idle, letting its
+    /// lease go: under its gate, so a COMMIT waits for a failed close's
+    /// new verifier (N1), and holding `opening`, so a write meanwhile
+    /// waits for the close and opens it afresh: without a lease to refuse
+    /// it, it would reopen the very file being closed and write to it
+    /// after the close's last sync. Other files go on meanwhile.
+    async fn close_in(&self, fs: &FileSystem<D, R>, id: FileId, slot: &Slot) {
+        let _opening = slot.opening.lock().await;
+        let _gate = slot.gate.write().await;
+        let h = {
+            let mut held = slot.held.lock();
+            // Written to since we looked: keep it.
+            match held.as_ref() {
+                Some(h) if Instant::now().duration_since(h.last_write) >= self.close_after => {
+                    held.take()
+                }
+                _ => None,
             }
-            if let Some(g) = h.guard {
-                g.release().await;
-            }
+        };
+        let Some(h) = h else { return };
+        if let Err(e) = fs.close_file(&h.file).await {
+            // Closed anyway: whatever it didn't commit is gone.
+            tracing::warn!("nfs: closing object {}: {}", id, e);
+            self.lost_writes(id, "closing it failed");
+        }
+        if let Some(g) = h.guard {
+            g.release().await;
         }
     }
 
@@ -1042,10 +1175,15 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
     #[cfg(test)]
     pub async fn close_all(&self) {
         let Some(fs) = (self.source)() else { return };
-        let all: Vec<Held> = self.held.lock().await.drain().map(|(_, h)| h).collect();
+        let mut all = Vec::new();
+        for (id, slot) in self.files.all() {
+            let h = slot.held.lock().take();
+            self.files.done(id, slot);
+            all.extend(h);
+        }
         for h in all {
             if let Err(e) = fs.close_file(&h.file).await {
-                eprintln!("nfs: closing object {}: {}", h.file.id, e);
+                tracing::warn!("nfs: closing object {}: {}", h.file.id, e);
             }
             if let Some(g) = h.guard {
                 g.release().await;
@@ -1053,9 +1191,23 @@ impl<D: PoolDevice + 'static, R: Mutable> Backend<D, R> {
         }
     }
 
+    /// Whether no file has a slot (none is written, or about to be).
+    #[cfg(test)]
+    pub fn files_is_empty(&self) -> bool {
+        self.files.0.lock().is_empty()
+    }
+
     /// Files this node is writing now.
     #[cfg(test)]
     pub async fn writing(&self) -> Vec<FileId> {
-        self.held.lock().await.keys().copied().collect()
+        let mut ids: Vec<FileId> = self
+            .files
+            .all()
+            .into_iter()
+            .filter(|(_, s)| s.held.lock().is_some())
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        ids
     }
 }

@@ -120,8 +120,8 @@ fn lease_resources_round_trip() {
     for r in [
         LeaseResource::Pool,
         LeaseResource::Nfs4,
-        LeaseResource::dataset("vol-1"),
-        LeaseResource::node("node-2"),
+        LeaseResource::dataset(&DatasetName::from_static("vol-1")),
+        LeaseResource::node(NodeId::from_raw(2)),
         LeaseResource::writer("node-2"),
         LeaseResource::Object(FileId::from_raw(42)),
     ] {
@@ -135,7 +135,9 @@ fn lease_resources_round_trip() {
     }
     // As map keys too (the cluster state's lease table).
     let m: std::collections::BTreeMap<LeaseResource, u8> =
-        [(LeaseResource::dataset("a"), 1)].into_iter().collect();
+        [(LeaseResource::dataset(&DatasetName::from_static("a")), 1)]
+            .into_iter()
+            .collect();
     let j = serde_json::to_string(&m).unwrap();
     assert_eq!(j, r#"{"ds/a":1}"#);
     assert_eq!(
@@ -146,8 +148,53 @@ fn lease_resources_round_trip() {
 
 #[test]
 fn holders_describe_themselves() {
-    let h = Holder::new(HolderRole::Agent, Some("node-1")).with_addr("10.0.0.1:443");
+    let h = Holder::new(HolderRole::Agent, Some(NodeId::from_raw(1))).with_addr("10.0.0.1:443");
     assert_eq!(h.to_string(), "agent node-1 @10.0.0.1:443");
-    assert_eq!(h.node_as(HolderRole::Agent), Some("node-1"));
+    assert_eq!(h.node_as(HolderRole::Agent), Some(NodeId::from_raw(1)));
     assert_eq!(h.node_as(HolderRole::Nfs), None);
+    // H-29: typed, but written as before (the node by name).
+    let j = serde_json::to_value(&h).unwrap();
+    assert_eq!(j["node"], "node-1");
+    assert_eq!(serde_json::from_value::<Holder>(j).unwrap(), h);
+    assert!(serde_json::from_str::<Holder>(r#"{"role":"agent","node":"bob"}"#).is_err());
+}
+
+/// H-29: a network for the new-VM template is a `NetworkName`, whose
+/// characters need no escaping in the template's attribute.
+#[test]
+fn h29_a_network_name_is_plain() {
+    for ok in ["default", "br0", "vm_net-1.lan", "_x"] {
+        assert!(NetworkName::try_from(ok).is_ok(), "{}", ok);
+    }
+    for bad in ["", "a'b", "a\"b", "a<b", "a b", "-x", ".x", &"n".repeat(65)] {
+        assert!(NetworkName::try_from(bad).is_err(), "{:?}", bad);
+    }
+    // In the JSON it's a plain string, refused there too.
+    let n: NetworkName = serde_json::from_str("\"default\"").unwrap();
+    assert_eq!(n, "default");
+    assert!(serde_json::from_str::<NetworkName>("\"x' onload='y\"").is_err());
+}
+
+/// H-29: fields that name nodes are `NodeId`s, written by name as before;
+/// a snapshot's name is a `SnapshotRef`.
+#[test]
+fn h29_typed_fields_keep_their_json() {
+    let old = r#"{"nodes":["node-2","node-0"],"automount":null,"enabled":true,"move_to":"node-1","port":null}"#;
+    let p: DatasetProps = serde_json::from_str(old).unwrap();
+    assert_eq!(p.nodes, vec![NodeId::from_raw(2), NodeId::from_raw(0)]);
+    assert_eq!(p.move_to, Some(NodeId::from_raw(1)));
+    assert_eq!(serde_json::to_string(&p).unwrap(), old);
+    assert!(
+        serde_json::from_str::<DatasetProps>(
+            r#"{"nodes":["x"],"automount":null,"enabled":true,"move_to":null}"#
+        )
+        .is_err()
+    );
+
+    let s = r#"{"name":"vol@s1","txg":3,"guid":1,"created_ns":0,"unique_bytes":0,"clones":["c"]}"#;
+    let info: SnapshotInfo = serde_json::from_str(s).unwrap();
+    assert_eq!(info.short(), "s1");
+    assert_eq!(info.name.volume, "vol");
+    assert_eq!(serde_json::to_string(&info).unwrap(), s);
+    assert!(serde_json::from_str::<SnapshotInfo>(&s.replace("vol@s1", "vol")).is_err());
 }

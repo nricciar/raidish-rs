@@ -450,3 +450,36 @@ async fn a_deferred_unallocate_skips_a_metaslab_given_back() {
         );
     }
 }
+
+/// H-9: the indirect cache stays within its bound whichever way entries
+/// come in (written ones as well as read ones).
+#[test]
+fn h9_the_indirect_cache_is_bounded() {
+    let root = TreeRoot {
+        ptr: None,
+        levels: 0,
+    };
+    let obj = ObjTree::new(4096, Sizing::Fixed, 0, root);
+    for i in 0..3 * INDIRECT_CACHE_ENTRIES as u64 {
+        obj.cache_indirect((PoolLba::new(i), Txg::from_raw(1)), Arc::new(Vec::new()));
+        assert!(obj.cached_indirects() <= INDIRECT_CACHE_ENTRIES);
+    }
+}
+
+/// H-9: an indirect block is exactly `INDIRECT_FANOUT` slots; a short (or
+/// long) one is malformed, not indexed past its end.
+#[test]
+fn h9_indirect_blocks_are_shape_checked() {
+    let full: Indirect = vec![None; INDIRECT_FANOUT as usize];
+    assert!(decode_indirect(&bincode::serialize(&full).unwrap()).is_ok());
+    for n in [
+        0,
+        1,
+        INDIRECT_FANOUT as usize - 1,
+        INDIRECT_FANOUT as usize + 1,
+    ] {
+        let ind: Indirect = vec![None; n];
+        let e = decode_indirect(&bincode::serialize(&ind).unwrap()).unwrap_err();
+        assert!(e.to_string().contains("malformed indirect"), "{}: {}", n, e);
+    }
+}

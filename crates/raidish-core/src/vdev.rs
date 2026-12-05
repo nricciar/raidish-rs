@@ -57,8 +57,13 @@ pub fn subsets<T: Clone>(items: &[T], max: usize) -> Vec<Vec<T>> {
     out
 }
 
+/// Least common multiple; 0 when either is (H-9: `lcm(0, 0)` divided by
+/// zero).
 pub fn lcm(a: u64, b: u64) -> u64 {
-    a / gcd(a, b) * b
+    match (a, b) {
+        (0, _) | (_, 0) => 0,
+        _ => a / gcd(a, b) * b,
+    }
 }
 
 /// The shape of a pool, with leaf disks as indices into its `DiskSet`.

@@ -50,7 +50,7 @@ pub(crate) use raidish_cluster as cluster;
 pub(crate) use raidish_committer as committer;
 pub(crate) use raidish_core::{inode, volume, writer};
 pub(crate) use raidish_types::{api_types, types};
-pub(crate) use raidish_vm::proc;
+pub(crate) use raidish_util::proc;
 
 pub mod pb {
     #![allow(clippy::all, dead_code)]
@@ -60,6 +60,7 @@ pub mod pb {
 use crate::committer::CommitClient;
 use crate::committer::PoolAdmin;
 use crate::inode::Transport;
+use crate::types::NodeId;
 use crate::writer::CommitError;
 use pb::controller_server::{Controller, ControllerServer};
 use pb::identity_server::{Identity, IdentityServer};
@@ -91,8 +92,8 @@ type Rpc<T> = Result<Response<T>, Status>;
 
 #[derive(Clone)]
 struct Driver {
-    /// This node's name in the cluster (`node-0`): the CSI node id.
-    node: String,
+    /// This node: its name (`node-0`) is the CSI node id.
+    node: NodeId,
     /// Every `listen` node (the committer and lease endpoints).
     endpoints: Vec<String>,
     committer: CommitClient,
@@ -157,13 +158,13 @@ struct Unpublish {
 
 fn unpublish_plan(
     props: &crate::inode::DatasetProps,
-    attached: &[String],
-    node: &str,
+    attached: &[NodeId],
+    node: Option<NodeId>,
 ) -> Unpublish {
-    let shared = attached.iter().any(|n| n == node);
+    let shared = node.is_some_and(|n| attached.contains(&n));
     let last = match shared {
         true => attached.len() == 1,
-        false => attached.is_empty() && (node.is_empty() || props.nodes == [node]),
+        false => attached.is_empty() && node.is_none_or(|n| props.nodes == [n]),
     };
     Unpublish {
         shared,
@@ -178,7 +179,7 @@ fn umount_args(path: &str) -> [&str; 2] {
 
 /// Whether node `node`'s agent still has volume `name` (written or proxied
 /// there), from the agents' statuses; None: no status from that node.
-fn still_on(statuses: &[crate::api_types::AgentStatus], node: &str, name: &str) -> Option<bool> {
+fn still_on(statuses: &[crate::api_types::AgentStatus], node: NodeId, name: &str) -> Option<bool> {
     statuses
         .iter()
         .find(|s| s.node == node)
@@ -217,6 +218,13 @@ fn commit_status(e: CommitError) -> Status {
 
 /// The same rule as everywhere else (`crate::types::DatasetName`), so a
 /// volume made any other way can be used here too.
+/// A CSI node id: a node's name (`node-<id>`), as `NodeGetInfo` gives it.
+#[allow(clippy::result_large_err)] // tonic's Status, as everywhere here
+fn node_id(id: &str) -> Result<NodeId, Status> {
+    id.parse()
+        .map_err(|e: crate::types::NameError| Status::invalid_argument(e.to_string()))
+}
+
 fn valid_name(name: &str) -> Result<crate::types::DatasetName, Status> {
     crate::types::DatasetName::user(name).map_err(|e| Status::invalid_argument(e.to_string()))
 }
@@ -302,39 +310,45 @@ async fn unmount(path: &str) -> Result<(), Status> {
     Ok(())
 }
 
+/// The gRPC status for a failure to ask the cluster: `UNAVAILABLE` (the
+/// CO retries) only when it may go through later.
+fn cluster_status(e: crate::cluster::ClusterError) -> Status {
+    use crate::cluster::ClusterError as E;
+    match &e {
+        _ if e.is_transient() => Status::unavailable(e.to_string()),
+        E::Forbidden(_) => Status::permission_denied(e.to_string()),
+        _ => Status::internal(e.to_string()),
+    }
+}
+
 impl Driver {
     fn leases(&self) -> crate::cluster::lease::LeaseClient {
         crate::cluster::lease::LeaseClient::new(self.endpoints.clone())
     }
 
     /// The nodes `name` is attached to (see `ClusterState::attached`).
-    async fn attached(&self, name: &crate::types::DatasetName) -> Result<Vec<String>, Status> {
-        let status = self.leases().status().await.map_err(Status::unavailable)?;
-        Ok(status
-            .state
-            .attached
-            .get(name.as_str())
-            .cloned()
-            .unwrap_or_default())
+    async fn attached(&self, name: &crate::types::DatasetName) -> Result<Vec<NodeId>, Status> {
+        let status = self.leases().status().await.map_err(cluster_status)?;
+        Ok(status.state.attached.get(name).cloned().unwrap_or_default())
     }
 
     /// Attach `name` to `node` too, or no longer.
     async fn attach(
         &self,
         name: &crate::types::DatasetName,
-        node: &str,
+        node: NodeId,
         on: bool,
     ) -> Result<(), Status> {
         let op = crate::cluster::LeaseOp::Attach {
-            volume: name.to_string(),
-            node: node.to_string(),
+            volume: name.clone(),
+            node,
             on,
         };
         self.leases()
             .call(&op)
             .await
             .map(|_| ())
-            .map_err(Status::unavailable)
+            .map_err(cluster_status)
     }
 
     /// Publish `v` to `node` as well as wherever else it's published: a
@@ -345,7 +359,7 @@ impl Driver {
     async fn publish_shared(
         &self,
         v: &crate::volume::VolumeInfo,
-        node: &str,
+        node: NodeId,
     ) -> Result<(), Status> {
         let attached = self.attached(&v.name).await?;
         let mut props = v.props.clone();
@@ -354,23 +368,23 @@ impl Driver {
         // node stays first, its writer.
         if attached.is_empty()
             && running
-            && let Some(first) = props.nodes.first()
+            && let Some(&first) = props.nodes.first()
             && first != node
         {
             self.attach(&v.name, first, true).await?;
         }
-        if !attached.iter().any(|n| n == node) {
-            println!("csi: attaching volume '{}' to {} too", v.name, node);
+        if !attached.contains(&node) {
+            tracing::info!("csi: attaching volume '{}' to {} too", v.name, node);
             self.attach(&v.name, node, true).await?;
         }
         if !running || props.automount != Some(Transport::Nvme) {
             if !running {
-                props.nodes = vec![node.to_string()];
+                props.nodes = vec![node];
             }
             props.automount = Some(Transport::Nvme);
             props.enabled = true;
             props.move_to = None;
-            println!("csi: publishing volume '{}' to {}", v.name, node);
+            tracing::info!("csi: publishing volume '{}' to {}", v.name, node);
             return self
                 .committer
                 .set_props_if(&valid_name(&v.name)?, &v.props, &props)
@@ -386,7 +400,7 @@ impl Driver {
     /// Whether node `node` still has volume `name` exported (written or
     /// proxied), by its agent's status. A node that isn't live has nothing
     /// running; one that is but whose agent doesn't answer still might.
-    async fn exported_on(&self, name: &crate::types::DatasetName, node: &str) -> bool {
+    async fn exported_on(&self, name: &crate::types::DatasetName, node: NodeId) -> bool {
         let Ok(status) = self.leases().status().await else {
             return true;
         };
@@ -424,13 +438,13 @@ impl Driver {
     }
 
     /// Who runs `name` now (its live `ds/` lease's node), if anyone.
-    async fn holder(&self, name: &crate::types::DatasetName) -> Result<Option<String>, Status> {
+    async fn holder(&self, name: &crate::types::DatasetName) -> Result<Option<NodeId>, Status> {
         let status = crate::cluster::lease::LeaseClient::new(self.endpoints.clone())
             .status()
             .await
-            .map_err(Status::unavailable)?;
+            .map_err(cluster_status)?;
         let now = crate::cluster::now_ms();
-        Ok(status.state.dataset_node(name, now).map(str::to_string))
+        Ok(status.state.dataset_node(name, now))
     }
 
     /// The kernel device this node's agent attached `name` on, or why
@@ -482,23 +496,24 @@ impl Driver {
         &self,
         req: &pb::ControllerPublishVolumeRequest,
         volume: &crate::types::DatasetName,
+        node: NodeId,
     ) -> Result<(), Status> {
         let Some(v) = self.volume(volume).await? else {
             return Err(Status::not_found(format!("no volume '{}'", req.volume_id)));
         };
         if req.volume_capability.as_ref().is_some_and(multi_node) {
-            return self.publish_shared(&v, &req.node_id).await;
+            return self.publish_shared(&v, node).await;
         }
         let attached = self.attached(volume).await?;
-        if !attached.is_empty() && attached != [req.node_id.clone()] {
+        if !attached.is_empty() && attached != [node] {
             return Err(Status::failed_precondition(format!(
                 "volume '{}' is published to {}",
                 req.volume_id,
-                attached.join(",")
+                NodeId::join(&attached)
             )));
         }
         let mut props = v.props.clone();
-        let want = vec![req.node_id.clone()];
+        let want = vec![node];
         if props.enabled && props.automount == Some(Transport::Nvme) && props.nodes == want {
             return Ok(()); // already
         }
@@ -510,16 +525,17 @@ impl Driver {
             return Err(Status::failed_precondition(format!(
                 "volume '{}' is published to {}",
                 req.volume_id,
-                props.nodes.join(",")
+                NodeId::join(&props.nodes)
             )));
         }
         props.nodes = want;
         props.automount = Some(Transport::Nvme);
         props.enabled = true;
         props.move_to = None;
-        println!(
+        tracing::info!(
             "csi: publishing volume '{}' to {}",
-            req.volume_id, req.node_id
+            req.volume_id,
+            req.node_id
         );
         self.committer
             .set_props_if(volume, &v.props, &props)
@@ -611,7 +627,7 @@ impl Controller for Driver {
                 )));
             }
             None => {
-                println!("csi: creating volume '{}' ({} bytes)", req.name, size);
+                tracing::info!("csi: creating volume '{}' ({} bytes)", req.name, size);
                 self.committer
                     .create_volume(&name, size)
                     .await
@@ -634,7 +650,7 @@ impl Controller for Driver {
         let id = req.into_inner().volume_id;
         let name = valid_name(&id)?;
         if self.volume(&name).await?.is_some() {
-            println!("csi: deleting volume '{}'", id);
+            tracing::info!("csi: deleting volume '{}'", id);
             self.committer
                 .delete_volume(&name)
                 .await
@@ -652,12 +668,13 @@ impl Controller for Driver {
         if req.node_id.is_empty() {
             return Err(Status::invalid_argument("no node id"));
         }
+        let node = node_id(&req.node_id)?;
         if let Some(cap) = &req.volume_capability {
             supported(cap).map_err(Status::invalid_argument)?;
         }
         // Read, decide, write only if nothing changed meanwhile; else again.
         for _ in 0..CAS_TRIES {
-            match self.publish(&req, &volume).await {
+            match self.publish(&req, &volume, node).await {
                 Err(e) if e.code() == tonic::Code::Aborted => continue,
                 r => return r.map(|()| Response::new(Default::default())),
             }
@@ -674,6 +691,11 @@ impl Controller for Driver {
     ) -> Rpc<pb::ControllerUnpublishVolumeResponse> {
         let req = req.into_inner();
         let volume = valid_name(&req.volume_id)?;
+        // Empty: any node (see `Unpublish::disable`).
+        let node = match req.node_id.is_empty() {
+            true => None,
+            false => Some(node_id(&req.node_id)?),
+        };
         // Read, decide, swap only if nothing changed meanwhile; else read
         // and decide again (a publish to another node may have come in:
         // then this isn't its last node any more, and it stays enabled).
@@ -683,7 +705,7 @@ impl Controller for Driver {
                 return Ok(Response::new(Default::default())); // gone: nothing to undo
             };
             let attached = self.attached(&volume).await?;
-            let plan = unpublish_plan(&v.props, &attached, &req.node_id);
+            let plan = unpublish_plan(&v.props, &attached, node);
             if !plan.disable {
                 decided = Some(plan);
                 break;
@@ -691,9 +713,10 @@ impl Controller for Driver {
             // Stopped before it's detached from its last node: detached
             // first, it would fall back to its own placement and start
             // somewhere. Only `enabled` changes.
-            println!(
+            tracing::info!(
                 "csi: unpublishing volume '{}' from {}",
-                req.volume_id, req.node_id
+                req.volume_id,
+                req.node_id
             );
             let props = crate::inode::DatasetProps {
                 enabled: false,
@@ -717,11 +740,14 @@ impl Controller for Driver {
         // Still published elsewhere: if this node writes it, it hands it to
         // one of them.
         if shared {
-            println!(
+            tracing::info!(
                 "csi: detaching volume '{}' from {}",
-                req.volume_id, req.node_id
+                req.volume_id,
+                req.node_id
             );
-            self.attach(&volume, &req.node_id, false).await?;
+            if let Some(n) = node {
+                self.attach(&volume, n, false).await?;
+            }
         }
         // Done once nobody (or not that node) runs it any more, and once
         // that node no longer exports it either (its proxy and device taken
@@ -732,17 +758,15 @@ impl Controller for Driver {
         loop {
             let runs = match self.holder(&volume).await? {
                 None => None,
-                Some(h) if !req.node_id.is_empty() && h != req.node_id => None,
+                Some(h) if node.is_some_and(|n| h != n) => None,
                 Some(h) => Some(h),
             };
-            let left = match &runs {
-                Some(h) => Some(format!("still runs on {}", h)),
-                None if !req.node_id.is_empty()
-                    && self.exported_on(&volume, &req.node_id).await =>
-                {
-                    Some(format!("still exported on {}", req.node_id))
+            let left = match (&runs, node) {
+                (Some(h), _) => Some(format!("still runs on {}", h)),
+                (None, Some(n)) if self.exported_on(&volume, n).await => {
+                    Some(format!("still exported on {}", n))
                 }
-                None => None,
+                (None, _) => None,
             };
             let Some(left) = left else {
                 break;
@@ -912,7 +936,7 @@ impl Node for Driver {
         blkid.args(["-p", "-s", "TYPE", "-o", "value", &dev]);
         match crate::proc::ran(blkid).await {
             Ok(o) if o.code == Some(2) => {
-                println!("csi: formatting '{}' ({}) as {}", req.volume_id, dev, fs);
+                tracing::info!("csi: formatting '{}' ({}) as {}", req.volume_id, dev, fs);
                 let mkfs = format!("mkfs.{}", fs);
                 let args: &[&str] = match fs {
                     "ext4" => &["-q", "-F", "-E", "nodiscard", &dev],
@@ -944,7 +968,7 @@ impl Node for Driver {
                     let out = crate::proc::ran(e2fsck).await.map_err(Status::internal)?;
                     match out.code {
                         Some(0) => {}
-                        Some(1 | 2) => println!(
+                        Some(1 | 2) => tracing::info!(
                             "csi: e2fsck repaired '{}': {}",
                             req.volume_id,
                             out.stdout.trim()
@@ -974,7 +998,7 @@ impl Node for Driver {
         run("mount", &mount_args(Some(fs), &opts, &dev, target))
             .await
             .map_err(Status::internal)?;
-        println!("csi: staged '{}' ({}) at {}", req.volume_id, dev, target);
+        tracing::info!("csi: staged '{}' ({}) at {}", req.volume_id, dev, target);
         Ok(Response::new(pb::NodeStageVolumeResponse {}))
     }
 
@@ -985,7 +1009,7 @@ impl Node for Driver {
         let req = req.into_inner();
         let _staging = self.stage.lock(&req.volume_id).await;
         unmount(&req.staging_target_path).await?;
-        println!("csi: unstaged '{}'", req.volume_id);
+        tracing::info!("csi: unstaged '{}'", req.volume_id);
         Ok(Response::new(pb::NodeUnstageVolumeResponse {}))
     }
 
@@ -1033,7 +1057,7 @@ impl Node for Driver {
         run("mount", &mount_args(None, opts, &source, target))
             .await
             .map_err(Status::internal)?;
-        println!("csi: published '{}' at {}", req.volume_id, target);
+        tracing::info!("csi: published '{}' at {}", req.volume_id, target);
         Ok(Response::new(pb::NodePublishVolumeResponse {}))
     }
 
@@ -1050,7 +1074,7 @@ impl Node for Driver {
         } else {
             std::fs::remove_file(p)
         };
-        println!("csi: unpublished '{}' from {}", req.volume_id, target);
+        tracing::info!("csi: unpublished '{}' from {}", req.volume_id, target);
         Ok(Response::new(pb::NodeUnpublishVolumeResponse {}))
     }
 
@@ -1156,7 +1180,7 @@ impl Node for Driver {
         _: Request<pb::NodeGetInfoRequest>,
     ) -> Rpc<pb::NodeGetInfoResponse> {
         Ok(Response::new(pb::NodeGetInfoResponse {
-            node_id: self.node.clone(),
+            node_id: self.node.name(),
             ..Default::default()
         }))
     }
@@ -1165,7 +1189,7 @@ impl Node for Driver {
 /// Serve the driver on the unix socket `endpoint` (`unix:///path` or a path).
 pub async fn serve(
     endpoint: &str,
-    node: String,
+    node: NodeId,
     agent: Option<String>,
     endpoints: Vec<String>,
 ) -> Result<(), String> {
@@ -1179,7 +1203,7 @@ pub async fn serve(
     let _ = std::fs::remove_file(path);
     let uds = bind_socket(path)?;
     let driver = Driver {
-        node: node.clone(),
+        node,
         committer: CommitClient::new(endpoints.clone()),
         endpoints,
         agent: agent
@@ -1189,7 +1213,7 @@ pub async fn serve(
         http: crate::tls::http_client(Some(Duration::from_secs(10)))?,
         stage: VolumeLocks::default(),
     };
-    println!("csi: {} on {} as {}", DRIVER_NAME, path, node);
+    tracing::info!("csi: {} on {} as {}", DRIVER_NAME, path, node);
     tonic::transport::Server::builder()
         .add_service(IdentityServer::new(driver.clone()))
         .add_service(ControllerServer::new(driver.clone()))

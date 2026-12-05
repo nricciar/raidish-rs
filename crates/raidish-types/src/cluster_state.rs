@@ -25,6 +25,32 @@ pub const NFS4: LeaseResource = LeaseResource::Nfs4;
 
 pub use crate::types::Domain;
 
+/// `attached`'s nodes as their names (see `crate::types::node_name`).
+mod attached_names {
+    use crate::types::{DatasetName, NodeId, node_name::Named};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(
+        m: &BTreeMap<DatasetName, Vec<NodeId>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_map(
+            m.iter()
+                .map(|(k, v)| (k, v.iter().map(|n| Named(*n)).collect::<Vec<_>>())),
+        )
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<DatasetName, Vec<NodeId>>, D::Error> {
+        Ok(BTreeMap::<DatasetName, Vec<Named>>::deserialize(d)?
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().map(|n| n.0).collect()))
+            .collect())
+    }
+}
+
 /// Who may write a metaslab's data, and since which epoch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum MetaslabGrant {
@@ -162,20 +188,25 @@ pub enum LeaseOp {
     /// Whether VM `name` should be running (see `crate::vm`). Only the
     /// intent: what actually runs is whatever libvirt says on the node that
     /// holds the VM's disk.
-    SetVm { name: String, running: bool },
+    SetVm { name: VmName, running: bool },
     /// The key S3/SQS access keys are derived with (see
     /// `crate::frontend::keys`): set once, by whichever node asks first.
     SetServiceKey { key: String },
     /// The nodes volume `volume` is attached to (exported on), most
     /// preferred writer first; empty: back to its own placement. Only
     /// intent: who writes it is still its `ds/` lease (see `crate::agent`).
-    SetAttached { volume: String, nodes: Vec<String> },
+    SetAttached {
+        volume: DatasetName,
+        #[serde(with = "crate::types::node_name::vec")]
+        nodes: Vec<NodeId>,
+    },
     /// Attach `volume` to `node` too (last in its list), or (`on: false`)
     /// no longer: one node at a time, so callers attaching different nodes
     /// at once (a CSI attacher) don't undo each other.
     Attach {
-        volume: String,
-        node: String,
+        volume: DatasetName,
+        #[serde(with = "crate::types::node_name")]
+        node: NodeId,
         on: bool,
     },
     /// A live migration of VM `vm` from node `from` to `to` begins: its
@@ -185,8 +216,10 @@ pub enum LeaseOp {
     /// VM is recorded; the same one again is answered as the first time.
     BeginMigration {
         vm: VmName,
-        from: String,
-        to: String,
+        #[serde(with = "crate::types::node_name")]
+        from: NodeId,
+        #[serde(with = "crate::types::node_name")]
+        to: NodeId,
         volumes: Vec<DatasetName>,
     },
     /// VM `vm`'s migration from `from` to `to` is over (its volumes
@@ -194,8 +227,10 @@ pub enum LeaseOp {
     /// recorded one is another; none recorded: already over.
     EndMigration {
         vm: VmName,
-        from: String,
-        to: String,
+        #[serde(with = "crate::types::node_name")]
+        from: NodeId,
+        #[serde(with = "crate::types::node_name")]
+        to: NodeId,
     },
     /// A change to the cluster CA (see `crate::pki`). Proposed only by the
     /// CA service in-process; `/api/v1/cluster/lease` refuses it from
@@ -204,7 +239,8 @@ pub enum LeaseOp {
     /// Put node `node` in maintenance (`Some`: see [`Cordon`]) or take it
     /// out (`None`). Only intent: the agents act on it (MAINT-2).
     Cordon {
-        node: String,
+        #[serde(with = "crate::types::node_name")]
+        node: NodeId,
         cordon: Option<Cordon>,
     },
 }
@@ -262,8 +298,10 @@ pub struct Request {
 pub struct MigrationRecord {
     /// The node it migrates from (which writes the record and attaches
     /// the volumes to both).
-    pub from: String,
-    pub to: String,
+    #[serde(with = "crate::types::node_name")]
+    pub from: NodeId,
+    #[serde(with = "crate::types::node_name")]
+    pub to: NodeId,
     pub volumes: Vec<DatasetName>,
     /// When it began.
     pub since_ms: u64,
@@ -292,6 +330,10 @@ pub enum Response {
     },
     /// A lend/return was refused (not the committer, writer not live, ...).
     Refused(String),
+    /// Refused because it was made from an earlier state, which changed
+    /// since (a CA rekey: `PkiRefusal::Stale`): made again, it may go
+    /// through.
+    Stale(String),
     /// An NFSv4 client record was written.
     Recorded,
     /// Raft-internal entries (blank, membership).
@@ -315,8 +357,43 @@ impl Lease {
     }
 }
 
+/// The replicated cluster state: what any reader may see
+/// ([`ClusterStateView`], which it derefs to), and its secrets.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterState {
+    /// Everything but the secrets (stored flattened: the JSON is one object).
+    #[serde(flatten)]
+    pub view: ClusterStateView,
+    /// The key S3/SQS secrets are derived with (hex), once some node made
+    /// one.
+    #[serde(default)]
+    pub service_key: Option<String>,
+    /// The cluster CA, once `raidish ca init`'s state is committed (see
+    /// `crate::pki`). Sealed keys only, but still not for every reader:
+    /// `Status` carries a `PkiView` instead. In an `Arc`, so cloning the
+    /// state (every agent tick) stays cheap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pki: Option<std::sync::Arc<crate::pki::PkiState>>,
+}
+
+impl std::ops::Deref for ClusterState {
+    type Target = ClusterStateView;
+    fn deref(&self) -> &ClusterStateView {
+        &self.view
+    }
+}
+
+impl std::ops::DerefMut for ClusterState {
+    fn deref_mut(&mut self) -> &mut ClusterStateView {
+        &mut self.view
+    }
+}
+
+/// The cluster state without its secrets (the service key, the CA's
+/// sealed keys): what `Status` carries to any reader. A separate type, so
+/// a secret can't reach the wire by a caller forgetting to clear it.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterStateView {
     /// The newest epoch handed out (none yet: `Epoch::NONE`).
     pub epoch: Epoch,
     /// The newest leader time applied: the state machine's clock. It never
@@ -339,33 +416,27 @@ pub struct ClusterState {
     /// VMs that should be running: name → when that was asked. Absent:
     /// stopped (see `crate::vm`).
     #[serde(default)]
-    pub vms: BTreeMap<String, u64>,
-    /// The key S3/SQS secrets are derived with (hex), once some node made
-    /// one. Secret: `crate::cluster::Cluster::status` leaves it out.
-    #[serde(default)]
-    pub service_key: Option<String>,
+    pub vms: BTreeMap<VmName, u64>,
     /// Volumes attached to several nodes at once (a live migration, a
     /// multi-node block volume): name → nodes. Absent: placed as usual.
-    #[serde(default)]
-    pub attached: BTreeMap<String, Vec<String>>,
+    #[serde(default, with = "attached_names")]
+    pub attached: BTreeMap<DatasetName, Vec<NodeId>>,
     /// Live migrations under way, by VM: recorded before their volumes
     /// are attached to both nodes, cleared once they're detached again
     /// (structural triage I-29: a source that restarts mid-way must not
     /// leave them attached to both for ever).
     #[serde(default)]
     pub migrations: BTreeMap<VmName, MigrationRecord>,
-    /// The cluster CA, once `raidish ca init`'s state is committed (see
-    /// `crate::pki`). Sealed keys only, but still not for every reader:
-    /// `Status` carries a `PkiView` instead. In an `Arc`, so cloning the
-    /// state (every agent tick) stays cheap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pki: Option<std::sync::Arc<crate::pki::PkiState>>,
     /// Nodes in maintenance (MAINT-2): node name → how. Absent: in use.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub cordoned: BTreeMap<String, Cordon>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::types::node_name::keys"
+    )]
+    pub cordoned: BTreeMap<NodeId, Cordon>,
 }
 
-impl ClusterState {
+impl ClusterStateView {
     /// Epoch of the newest `pool` grant: block writes older than this are stale.
     pub fn pool_epoch(&self) -> Epoch {
         self.leases.get(&POOL).map_or(Epoch::NONE, |l| l.epoch)
@@ -398,24 +469,24 @@ impl ClusterState {
     }
 
     /// The node whose lease `resource` is (live), if a node's.
-    pub fn holder_node(&self, resource: &LeaseResource, now_ms: u64) -> Option<&str> {
-        self.live_lease(resource, now_ms)?.holder.node.as_deref()
+    pub fn holder_node(&self, resource: &LeaseResource, now_ms: u64) -> Option<NodeId> {
+        self.live_lease(resource, now_ms)?.holder.node
     }
 
     /// The node running dataset `name` (its agent holding its live `ds/`
     /// lease). Not the committer replaying a gone writer's log: that holds
     /// the lease, but runs nothing (see [`Self::dataset_held`]).
-    pub fn dataset_node(&self, name: &str, now_ms: u64) -> Option<&str> {
+    pub fn dataset_node(&self, name: &DatasetName, now_ms: u64) -> Option<NodeId> {
         let l = self.live_lease(&LeaseResource::dataset(name), now_ms)?;
         match l.holder.role {
-            HolderRole::Agent => l.holder.node.as_deref(),
+            HolderRole::Agent => l.holder.node,
             _ => None,
         }
     }
 
     /// Whether anyone (an agent, or the committer replaying) holds dataset
     /// `name`'s live `ds/` lease: who'd run it must wait for them.
-    pub fn dataset_held(&self, name: &str, now_ms: u64) -> bool {
+    pub fn dataset_held(&self, name: &DatasetName, now_ms: u64) -> bool {
         self.live_lease(&LeaseResource::dataset(name), now_ms)
             .is_some()
     }
@@ -423,14 +494,14 @@ impl ClusterState {
     /// The nodes whose agents are running (hold their live `node/` lease),
     /// with their leases.
     /// How node `node` is in maintenance, if it is (MAINT-2).
-    pub fn cordon(&self, node: &str) -> Option<Cordon> {
-        self.cordoned.get(node).copied()
+    pub fn cordon(&self, node: NodeId) -> Option<Cordon> {
+        self.cordoned.get(&node).copied()
     }
 
-    pub fn live_nodes(&self, now_ms: u64) -> impl Iterator<Item = (&str, &Lease)> {
+    pub fn live_nodes(&self, now_ms: u64) -> impl Iterator<Item = (NodeId, &Lease)> {
         let now_ms = now_ms.max(self.clock_ms);
         self.leases.iter().filter_map(move |(r, l)| match r {
-            LeaseResource::Node(n) if l.is_live(now_ms) => Some((n.as_str(), l)),
+            LeaseResource::Node(n) if l.is_live(now_ms) => Some((*n, l)),
             _ => None,
         })
     }
@@ -446,7 +517,9 @@ impl ClusterState {
         self.live_lease(&lease.resource, now_ms)
             .is_some_and(|l| l.epoch == lease.epoch)
     }
+}
 
+impl ClusterState {
     /// Apply `req` where no CA certificates can be checked: CA ops that
     /// need one are refused (see [`Self::apply_with`]).
     pub fn apply(&mut self, req: &Request) -> Response {
@@ -456,8 +529,8 @@ impl ClusterState {
     /// Apply `req`, checking CA certificates with `checker` (every Raft
     /// replica uses the same one, so they all agree).
     pub fn apply_with(&mut self, req: &Request, checker: &dyn crate::pki::CertChecker) -> Response {
-        self.clock_ms = self.clock_ms.max(req.now_ms);
-        let now_ms = self.clock_ms;
+        self.view.clock_ms = self.view.clock_ms.max(req.now_ms);
+        let now_ms = self.view.clock_ms;
         match &req.op {
             LeaseOp::Lend {
                 idx,
@@ -468,7 +541,7 @@ impl ClusterState {
                 if !self.holds(&POOL, pool, now_ms) {
                     return Response::Refused("not the committer".into());
                 }
-                let current = self.metaslabs.get(idx);
+                let current = self.view.metaslabs.get(idx);
                 if let Some(MetaslabGrant::Lent {
                     writer: w,
                     epoch,
@@ -494,23 +567,25 @@ impl ClusterState {
                 if !self.is_live(writer, now_ms) {
                     return Response::Refused(format!("{} is not live", writer));
                 }
-                self.epoch = self.epoch.next();
-                self.metaslabs.insert(
+                self.view.epoch = self.view.epoch.next();
+                self.view.metaslabs.insert(
                     *idx,
                     MetaslabGrant::Lent {
                         writer: writer.clone(),
-                        epoch: self.epoch,
+                        epoch: self.view.epoch,
                         from: *after,
                     },
                 );
-                Response::Fenced { epoch: self.epoch }
+                Response::Fenced {
+                    epoch: self.view.epoch,
+                }
             }
             LeaseOp::Return { idx, pool, lend } | LeaseOp::Reclaim { idx, pool, lend } => {
                 if !self.holds(&POOL, pool, now_ms) {
                     return Response::Refused("not the committer".into());
                 }
                 let reclaim = matches!(req.op, LeaseOp::Reclaim { .. });
-                match self.metaslabs.get(idx) {
+                match self.view.metaslabs.get(idx) {
                     // Its exact lease: expired, released, or superseded
                     // (a writer restarted at a new epoch) all count as gone.
                     Some(MetaslabGrant::Lent { epoch, writer, .. })
@@ -533,15 +608,17 @@ impl ClusterState {
                         ));
                     }
                 }
-                self.epoch = self.epoch.next();
-                self.metaslabs.insert(
+                self.view.epoch = self.view.epoch.next();
+                self.view.metaslabs.insert(
                     *idx,
                     MetaslabGrant::Returned {
-                        epoch: self.epoch,
+                        epoch: self.view.epoch,
                         from: *lend,
                     },
                 );
-                Response::Fenced { epoch: self.epoch }
+                Response::Fenced {
+                    epoch: self.view.epoch,
+                }
             }
             LeaseOp::Acquire {
                 resource,
@@ -550,7 +627,7 @@ impl ClusterState {
                 ttl_ms,
             } => {
                 let expires_ms = lease_expiry(now_ms, *ttl_ms);
-                match self.leases.get_mut(resource) {
+                match self.view.leases.get_mut(resource) {
                     Some(l) if l.is_live(now_ms) && l.owner != *owner => Response::Held {
                         owner: l.owner.clone(),
                         holder: l.holder.clone(),
@@ -565,19 +642,19 @@ impl ClusterState {
                         }
                     }
                     _ => {
-                        self.epoch = self.epoch.next();
-                        self.leases.insert(
+                        self.view.epoch = self.view.epoch.next();
+                        self.view.leases.insert(
                             resource.clone(),
                             Lease {
                                 owner: owner.clone(),
                                 holder: holder.clone(),
-                                epoch: self.epoch,
+                                epoch: self.view.epoch,
                                 expires_ms,
                                 released: false,
                             },
                         );
                         Response::Granted {
-                            epoch: self.epoch,
+                            epoch: self.view.epoch,
                             expires_ms,
                         }
                     }
@@ -587,7 +664,7 @@ impl ClusterState {
                 resource,
                 holder,
                 ttl_ms,
-            } => match self.leases.get_mut(resource) {
+            } => match self.view.leases.get_mut(resource) {
                 // Renewing after expiry is fine as long as nobody took the
                 // lease in between: the epoch is unchanged, so nobody else
                 // can have written.
@@ -600,7 +677,7 @@ impl ClusterState {
                 }
                 _ => Response::Lost,
             },
-            LeaseOp::Release { resource, holder } => match self.leases.get_mut(resource) {
+            LeaseOp::Release { resource, holder } => match self.view.leases.get_mut(resource) {
                 Some(l) if l.owner == holder.owner && l.epoch == holder.epoch => {
                     l.released = true;
                     Response::Released
@@ -618,24 +695,24 @@ impl ClusterState {
                     return Response::Refused("no new owner to transfer to".into());
                 }
                 if self.holds(resource, from, now_ms) {
-                    self.epoch = self.epoch.next();
+                    self.view.epoch = self.view.epoch.next();
                     let expires_ms = lease_expiry(now_ms, *ttl_ms);
-                    self.leases.insert(
+                    self.view.leases.insert(
                         resource.clone(),
                         Lease {
                             owner: to_owner.clone(),
                             holder: to_holder.clone(),
-                            epoch: self.epoch,
+                            epoch: self.view.epoch,
                             expires_ms,
                             released: false,
                         },
                     );
                     return Response::Granted {
-                        epoch: self.epoch,
+                        epoch: self.view.epoch,
                         expires_ms,
                     };
                 }
-                match self.leases.get(resource) {
+                match self.view.leases.get(resource) {
                     // The same transfer again (clients send every request to
                     // every node, see `LeaseClient::call`): it went through.
                     Some(l)
@@ -658,43 +735,43 @@ impl ClusterState {
                     return Response::Refused("not the NFSv4 state owner".into());
                 }
                 if *present {
-                    self.nfs_clients.insert(client.clone(), now_ms);
+                    self.view.nfs_clients.insert(client.clone(), now_ms);
                 } else {
-                    self.nfs_clients.remove(client);
+                    self.view.nfs_clients.remove(client);
                 }
                 Response::Recorded
             }
             LeaseOp::SetVm { name, running } => {
                 if *running {
-                    self.vms.insert(name.clone(), now_ms);
+                    self.view.vms.insert(name.clone(), now_ms);
                 } else {
-                    self.vms.remove(name);
+                    self.view.vms.remove(name);
                 }
                 Response::Recorded
             }
             LeaseOp::SetAttached { volume, nodes } => {
                 if nodes.is_empty() {
-                    self.attached.remove(volume);
+                    self.view.attached.remove(volume);
                 } else {
                     let mut seen = Vec::new();
                     for n in nodes {
                         if !seen.contains(n) {
-                            seen.push(n.clone());
+                            seen.push(*n);
                         }
                     }
-                    self.attached.insert(volume.clone(), seen);
+                    self.view.attached.insert(volume.clone(), seen);
                 }
                 Response::Recorded
             }
             LeaseOp::Attach { volume, node, on } => {
-                let nodes = self.attached.entry(volume.clone()).or_default();
+                let nodes = self.view.attached.entry(volume.clone()).or_default();
                 match on {
-                    true if !nodes.contains(node) => nodes.push(node.clone()),
+                    true if !nodes.contains(node) => nodes.push(*node),
                     true => {}
                     false => nodes.retain(|n| n != node),
                 }
                 if nodes.is_empty() {
-                    self.attached.remove(volume);
+                    self.view.attached.remove(volume);
                 }
                 Response::Recorded
             }
@@ -703,7 +780,7 @@ impl ClusterState {
                 from,
                 to,
                 volumes,
-            } => match self.migrations.get(vm) {
+            } => match self.view.migrations.get(vm) {
                 Some(m) if m.from == *from && m.to == *to && m.volumes == *volumes => {
                     Response::Recorded
                 }
@@ -712,11 +789,11 @@ impl ClusterState {
                     vm, m.from, m.to
                 )),
                 None => {
-                    self.migrations.insert(
+                    self.view.migrations.insert(
                         vm.clone(),
                         MigrationRecord {
-                            from: from.clone(),
-                            to: to.clone(),
+                            from: *from,
+                            to: *to,
                             volumes: volumes.clone(),
                             since_ms: now_ms,
                         },
@@ -724,9 +801,9 @@ impl ClusterState {
                     Response::Recorded
                 }
             },
-            LeaseOp::EndMigration { vm, from, to } => match self.migrations.get(vm) {
+            LeaseOp::EndMigration { vm, from, to } => match self.view.migrations.get(vm) {
                 Some(m) if m.from == *from && m.to == *to => {
-                    self.migrations.remove(vm);
+                    self.view.migrations.remove(vm);
                     Response::Recorded
                 }
                 Some(m) => Response::Refused(format!(
@@ -743,15 +820,16 @@ impl ClusterState {
             }
             LeaseOp::Pki(op) => match crate::pki::apply(&mut self.pki, op, now_ms, checker) {
                 Ok(()) => Response::Recorded,
-                Err(e) => Response::Refused(e),
+                Err(crate::pki::PkiRefusal::Stale(e)) => Response::Stale(e),
+                Err(crate::pki::PkiRefusal::Invalid(e)) => Response::Refused(e),
             },
             LeaseOp::Cordon { node, cordon } => {
                 match cordon {
                     Some(c) => {
-                        self.cordoned.insert(node.clone(), *c);
+                        self.view.cordoned.insert(*node, *c);
                     }
                     None => {
-                        self.cordoned.remove(node);
+                        self.view.cordoned.remove(node);
                     }
                 }
                 Response::Recorded
@@ -778,7 +856,8 @@ pub struct Status {
     pub term: u64,
     pub members: Vec<MemberView>,
     pub fingerprint: String,
-    pub state: ClusterState,
+    /// The state, without its secrets.
+    pub state: ClusterStateView,
     pub now_ms: u64,
     /// The answering node has Raft state (a log or a vote).
     #[serde(default)]

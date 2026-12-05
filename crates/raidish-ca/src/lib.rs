@@ -53,28 +53,11 @@ pub fn unseal_once_path(data_dir: &Path) -> PathBuf {
         .join("unseal-once")
 }
 
-/// Write `bytes` to `path` all at once (temp file and rename), with
-/// `mode`, making its directory if need be.
+/// Write `bytes` to `path` all at once and durably, with `mode`, making
+/// its directory if need be (see `raidish_util::fs::write_atomic`).
 pub fn write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let say = |e: std::io::Error| format!("{}: {}", path.display(), e);
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(say)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(say)?;
-    f.write_all(bytes).map_err(say)?;
-    f.sync_all().map_err(say)?;
-    drop(f);
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(say)?;
-    std::fs::rename(&tmp, path).map_err(say)
+    raidish_util::fs::write_atomic(path, bytes, mode)
+        .map_err(|e| format!("{}: {}", path.display(), e))
 }
 
 /// A certificate bundle as `tls.dir` holds it.

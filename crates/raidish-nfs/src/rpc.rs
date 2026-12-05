@@ -190,7 +190,7 @@ pub async fn serve(listener: TcpListener, dispatch: Arc<dyn Dispatch>) {
         let dispatch = dispatch.clone();
         async move {
             if let Err(e) = connection(sock, dispatch).await {
-                eprintln!("nfs: {}: {}", peer, e);
+                tracing::warn!("nfs: {}: {}", peer, e);
             }
         }
     })

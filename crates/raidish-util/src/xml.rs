@@ -27,6 +27,8 @@ impl std::fmt::Display for XmlError {
     }
 }
 
+impl std::error::Error for XmlError {}
+
 #[derive(Clone, Debug)]
 pub enum Node {
     El(El),
@@ -37,12 +39,12 @@ pub enum Node {
 #[derive(Clone, Debug, Default)]
 pub struct El {
     pub name: String,
-    pub(crate) attrs: Vec<(String, String)>,
-    pub(crate) kids: Vec<Node>,
+    pub attrs: Vec<(String, String)>,
+    pub kids: Vec<Node>,
 }
 
 impl El {
-    pub(crate) fn new(name: &str, attrs: &[(&str, &str)]) -> El {
+    pub fn new(name: &str, attrs: &[(&str, &str)]) -> El {
         El {
             name: name.into(),
             attrs: attrs
@@ -58,13 +60,13 @@ impl El {
             .find(|(n, _)| n == k)
             .map(|(_, v)| v.as_str())
     }
-    pub(crate) fn local(&self) -> &str {
+    pub fn local(&self) -> &str {
         self.name.rsplit(':').next().unwrap_or(&self.name)
     }
     pub fn child(&self, name: &str) -> Option<&El> {
         self.elements().find(|e| e.name == name)
     }
-    pub(crate) fn child_mut(&mut self, name: &str) -> Option<&mut El> {
+    pub fn child_mut(&mut self, name: &str) -> Option<&mut El> {
         self.kids.iter_mut().find_map(|k| match k {
             Node::El(e) if e.name == name => Some(e),
             _ => None,
@@ -90,14 +92,14 @@ impl El {
             _ => None,
         })
     }
-    pub(crate) fn remove(&mut self, name: &str) {
+    pub fn remove(&mut self, name: &str) {
         self.kids
             .retain(|k| !matches!(k, Node::El(e) if e.name == name));
     }
 
     /// The first child whose local name (without a namespace prefix) is
     /// `name`.
-    pub(crate) fn find(&self, name: &str) -> Option<&El> {
+    pub fn find(&self, name: &str) -> Option<&El> {
         self.elements().find(|e| e.local() == name)
     }
     /// Every child whose local name is `name`.
@@ -129,7 +131,7 @@ fn start_el(e: &BytesStart) -> Result<El, XmlError> {
 
 /// How deeply elements may nest (well past any domain XML or S3 body;
 /// the tree is walked recursively).
-pub(crate) const MAX_DEPTH: usize = 128;
+pub const MAX_DEPTH: usize = 128;
 
 /// The root element of `xml`: exactly one, nested at most [`MAX_DEPTH`]
 /// deep, with nothing but whitespace, comments and declarations around it,

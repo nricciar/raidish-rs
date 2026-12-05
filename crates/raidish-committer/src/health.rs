@@ -25,10 +25,10 @@ pub fn spawn_lent_healer<D: PoolDevice + 'static>(
             tokio::time::sleep(interval).await;
             match fs.heal_lent().await {
                 Ok(Some(r)) if r.repaired() > 0 || !r.is_clean() => {
-                    eprintln!("{}: lent space: {}", who, r);
+                    tracing::info!("{}: lent space: {}", who, r);
                 }
                 Ok(_) => {}
-                Err(e) => eprintln!("{}: healing lent space: {}", who, e),
+                Err(e) => tracing::warn!("{}: healing lent space: {}", who, e),
             }
         }
     })
@@ -70,7 +70,7 @@ pub fn spawn_health_monitor<D: PoolDevice + 'static>(
                 match fs.resilver().await {
                     Ok(report) => {
                         if report.since > Txg::ZERO || !report.cleared.is_empty() {
-                            eprintln!("{}", report);
+                            tracing::info!("{}", report);
                             if let Some(ev) = &events {
                                 ev.clear(&Subject::Pool);
                                 let line = report.summary();
@@ -99,7 +99,7 @@ pub fn spawn_health_monitor<D: PoolDevice + 'static>(
                         };
                     }
                     Err(e) => {
-                        eprintln!("resilver failed: {}", e);
+                        tracing::warn!("resilver failed: {}", e);
                         if let Some(ev) = &events {
                             ev.once(
                                 crate::events::Level::Error,

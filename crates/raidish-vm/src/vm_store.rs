@@ -117,13 +117,13 @@ impl<D: PoolDevice> VmStore<D> {
     /// What each node last reported about itself, by name.
     pub async fn nodes(
         &self,
-    ) -> Result<BTreeMap<String, crate::api_types::NodeFacts>, FileSystemError> {
+    ) -> Result<BTreeMap<crate::types::NodeId, crate::api_types::NodeFacts>, FileSystemError> {
         let _r = self.ds.ops.read().await;
         let t = Txn::begin(&self.fs, &self.ds.obj).await?;
         t.range(Bound::Included(b"N"), Bound::Excluded(b"O"), MAX_VMS)
             .await?
             .iter()
-            .map(|(_, v)| parse::<crate::api_types::NodeFacts>(v).map(|f| (f.node.clone(), f)))
+            .map(|(_, v)| parse::<crate::api_types::NodeFacts>(v).map(|f| (f.node, f)))
             .collect()
     }
 
@@ -132,11 +132,9 @@ impl<D: PoolDevice> VmStore<D> {
         &self,
         facts: &crate::api_types::NodeFacts,
     ) -> Result<(), FileSystemError> {
-        if facts.node.is_empty() || facts.node.len() > 64 {
-            return Err(bad(format!("bad node name '{}'", facts.node)));
-        }
+        // Keyed by the node's name, as always.
         let mut k = b"N".to_vec();
-        k.extend(facts.node.as_bytes());
+        k.extend(facts.node.name().as_bytes());
         let _one = self.write.lock().await;
         {
             let _w = self.ds.ops.write().await;

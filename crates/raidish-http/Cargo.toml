@@ -6,10 +6,11 @@ description = "RAIDish's node server (`raidish listen`): config, startup and the
 build = "build.rs"
 
 [dependencies]
+tracing = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
 raidish-vm = { workspace = true }
 raidish-cluster = { workspace = true }
 raidish-committer = { workspace = true }
@@ -29,14 +30,13 @@ tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
 tungstenite = { workspace = true }
 serde_yaml = { workspace = true }
 axum = { workspace = true, features = ["http1", "http2", "json", "ws", "tokio"] }
-openraft = { workspace = true, features = ["serde"] }
 time = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls-tls-manual-roots", "stream"] }
 
 [dev-dependencies]
 raidish-types = { workspace = true, features = ["testutil"] }
 raidish-core = { workspace = true, features = ["testutil"] }
-raidish-auth = { workspace = true, features = ["testutil"] }
+raidish-auth = { workspace = true, features = ["http", "testutil"] }
 raidish-vm = { workspace = true, features = ["testutil"] }
 raidish-cluster = { workspace = true, features = ["testutil"] }
 raidish-committer = { workspace = true, features = ["testutil"] }

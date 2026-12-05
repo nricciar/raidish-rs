@@ -144,7 +144,7 @@ fn peer_export_of(e: &dyn Exported) -> Option<PeerExport> {
         size: e.size(),
         io: e.io().clone(),
         session: e.life().join()?,
-        from: crate::types::Epoch::NONE,
+        from: Default::default(),
     })
 }
 
@@ -248,7 +248,7 @@ impl Drop for ExportHandle {
         };
         // No new connections from now on, and the current ones are told.
         e.export.life().shut();
-        eprintln!(
+        tracing::warn!(
             "{}: export dropped unclosed; draining it in the background",
             e.what
         );
@@ -257,7 +257,7 @@ impl Drop for ExportHandle {
                 rt.spawn(async move {
                     let what = e.what.clone();
                     if let Err(err) = e.close().await {
-                        eprintln!("{}: last sync: {}", what, err);
+                        tracing::warn!("{}: last sync: {}", what, err);
                     }
                 });
             }
@@ -340,7 +340,7 @@ impl ExportLife {
             .await
             .is_err()
         {
-            eprintln!("{}: connections did not close in {:?}", what, DRAIN_TIMEOUT);
+            tracing::info!("{}: connections did not close in {:?}", what, DRAIN_TIMEOUT);
         }
     }
 }

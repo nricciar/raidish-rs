@@ -64,6 +64,13 @@ async fn create_validates_arguments() {
         fs.create_block(&ds("v"), MB, DEFAULT_VOLBLOCKSIZE).await,
         Err(FileSystemError::AlreadyExists)
     ));
+    // H-9: a failed create is undone in place (`tx.check`): the pool is
+    // as it was, and the next create goes ahead.
+    assert!(fs.fsck().await.unwrap().is_clean());
+    fs.create_block(&ds("w"), MB, DEFAULT_VOLBLOCKSIZE)
+        .await
+        .unwrap();
+    assert!(fs.fsck().await.unwrap().is_clean());
 }
 
 #[tokio::test]
@@ -555,13 +562,13 @@ async fn h17_a_props_swap_loses_no_one_elses_change() {
         .unwrap();
     let read = DatasetProps::default();
     let mine = DatasetProps {
-        nodes: vec!["node-1".into()],
+        nodes: vec![crate::types::NodeId::from_raw(1)],
         automount: Some(Transport::Nvme),
         enabled: true,
         ..Default::default()
     };
     let theirs = DatasetProps {
-        nodes: vec!["node-2".into()],
+        nodes: vec![crate::types::NodeId::from_raw(2)],
         ..mine.clone()
     };
     // Both read the default; they land first.
@@ -602,7 +609,10 @@ async fn volume_props_persist_and_keep_data() {
     let before = allocated(&fs).await;
 
     let props = DatasetProps {
-        nodes: vec!["node-1".into(), "node-2".into()],
+        nodes: vec![
+            crate::types::NodeId::from_raw(1),
+            crate::types::NodeId::from_raw(2),
+        ],
         automount: Some(Transport::Nvme),
         enabled: true,
         move_to: None,

@@ -135,7 +135,7 @@ pub(crate) type Expanded = (Vec<Node>, Vec<(FileId, Dnode)>);
 /// that knows how records reference each other.
 pub(crate) fn expand(node: &Node, data: &[u8]) -> Result<Expanded, String> {
     if node.kind.level() > 0 {
-        let ind = bincode::deserialize::<Vec<Option<BlockPtr>>>(data)
+        let ind = crate::object::decode_indirect(data)
             .map_err(|e| format!("{} ({:?}): indirect block: {}", node.owner, node.kind, e))?;
         let children = ind
             .into_iter()
@@ -930,7 +930,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                     out.write_all_at(&data[..n as usize], offset).map_err(io)?;
                     continue;
                 }
-                match bincode::deserialize::<Vec<Option<BlockPtr>>>(&data) {
+                match crate::object::decode_indirect(&data) {
                     Ok(ind) => {
                         let child_span = span / INDIRECT_FANOUT;
                         for (slot, c) in ind.into_iter().enumerate() {
@@ -1012,6 +1012,21 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                 "tree incomplete ({} errors, e.g. {}); rebuilding would free live data",
                 walk.errors.len(),
                 walk.errors.first().map_or("", |s| s.as_str())
+            )));
+        }
+        // A lent metaslab's allocations are its writer's, and not all in
+        // the committed tree yet: rebuilding its map would free them under
+        // the writer (H-9). Refused until every lend is back.
+        let mut lent = Vec::new();
+        for (i, ms) in self.metaslabs.iter().enumerate() {
+            if ms.read().await.lent {
+                lent.push(i);
+            }
+        }
+        if !lent.is_empty() {
+            return Err(FileSystemError::Unavailable(format!(
+                "metaslab(s) {:?} lent to volume writers; rebuild once they're given back",
+                lent
             )));
         }
         let protected = self.protected_set(older).await;

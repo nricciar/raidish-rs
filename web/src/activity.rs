@@ -387,7 +387,7 @@ impl Activity {
             .filter(|e| {
                 needle.is_empty()
                     || e.message.to_lowercase().contains(&needle)
-                    || e.node.to_lowercase().contains(&needle)
+                    || e.node.name().contains(&needle)
                     || e.subject.to_string().to_lowercase().contains(&needle)
                     || e.by
                         .as_deref()
@@ -453,7 +453,7 @@ fn row(e: &Event) -> Html {
     };
     let object = match &e.subject {
         Subject::Vm(name) => html! {
-            <a href={Route::Vms(Some(name.clone())).href()}>{ format!("VM {}", name) }</a>
+            <a href={Route::Vms(Some(name.to_string())).href()}>{ format!("VM {}", name) }</a>
         },
         Subject::Node(n) => named("node", n),
         Subject::Disk(d) => named("disk", d),
@@ -468,7 +468,7 @@ fn row(e: &Event) -> Html {
             <td><span class={classes!("tag", level_class(e.level))}>{ level_name(e.level) }</span></td>
             <td>{ &e.message }</td>
             <td class="nowrap">{ object }</td>
-            <td class="nowrap muted">{ &e.node }</td>
+            <td class="nowrap muted">{ e.node.name() }</td>
             <td class="nowrap muted">{ e.by.clone().unwrap_or_default() }</td>
         </tr>
     }

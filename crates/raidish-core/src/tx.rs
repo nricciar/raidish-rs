@@ -239,7 +239,7 @@ impl Drop for Tx {
             Ok(h) => {
                 h.spawn(task);
             }
-            Err(_) => eprintln!("tx: dropped outside a runtime; its changes stay"),
+            Err(_) => tracing::warn!("tx: dropped outside a runtime; its changes stay"),
         }
     }
 }
@@ -313,7 +313,7 @@ impl Drop for Unwritten {
             Ok(h) => {
                 h.spawn(async move { ms.write().await.abandon(start, len, writer) });
             }
-            Err(_) => eprintln!("unwritten {{{}:{}}}: dropped outside a runtime", start, len),
+            Err(_) => tracing::warn!("unwritten {{{}:{}}}: dropped outside a runtime", start, len),
         }
     }
 }
@@ -345,7 +345,7 @@ async fn undo_to(
                 if let Some(m) = locked.as_mut()
                     && !m.unfree(start, len)
                 {
-                    eprintln!("tx: undoing free {{{}:{}}}: not pending", start, len);
+                    tracing::warn!("tx: undoing free {{{}:{}}}: not pending", start, len);
                 }
             }
             Undo::Allocated { start, len } => {

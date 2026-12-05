@@ -153,7 +153,9 @@ pub fn init(opts: &InitOptions) -> Result<InitOutput, String> {
     // make, through the same checks.
     let mut state: Option<Arc<PkiState>> = None;
     // At seal epoch 0, as the staged CA's signer makes them.
-    let mut apply = |op: PkiOp| pki::apply(&mut state, &op.at_epoch(0), now, &X509Checker);
+    let mut apply = |op: PkiOp| {
+        pki::apply(&mut state, &op.at_epoch(0), now, &X509Checker).map_err(|e| e.to_string())
+    };
     apply(PkiOp::Bootstrap(Box::new(base)))?;
     if let Some(days) = opts.node_days {
         let spec = ProfileKind::Node.spec();

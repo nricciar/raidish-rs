@@ -101,7 +101,7 @@ async fn h17_the_socket_is_owner_only() {
 fn h17_a_detached_node_is_done_once_its_agent_lets_go() {
     use crate::api_types::{AgentStatus, Attach, RunningVolume};
     let status = |node: &str, vols: &[(&str, bool)]| AgentStatus {
-        node: node.into(),
+        node: node.parse().unwrap(),
         volumes: vols
             .iter()
             .map(|(n, proxied)| RunningVolume {
@@ -119,10 +119,21 @@ fn h17_a_detached_node_is_done_once_its_agent_lets_go() {
         status("node-1", &[("disk", true)]),
         status("node-2", &[("other", false)]),
     ];
-    assert_eq!(still_on(&all, "node-1", "disk"), Some(true), "proxied");
-    assert_eq!(still_on(&all, "node-0", "disk"), Some(true), "written");
-    assert_eq!(still_on(&all, "node-2", "disk"), Some(false));
-    assert_eq!(still_on(&all, "node-3", "disk"), None);
+    assert_eq!(
+        still_on(&all, "node-1".parse().unwrap(), "disk"),
+        Some(true),
+        "proxied"
+    );
+    assert_eq!(
+        still_on(&all, "node-0".parse().unwrap(), "disk"),
+        Some(true),
+        "written"
+    );
+    assert_eq!(
+        still_on(&all, "node-2".parse().unwrap(), "disk"),
+        Some(false)
+    );
+    assert_eq!(still_on(&all, "node-3".parse().unwrap(), "disk"), None);
 }
 
 /// H-17 (review): unpublishing stops a volume only from its last node, as
@@ -132,14 +143,14 @@ fn h17_a_detached_node_is_done_once_its_agent_lets_go() {
 fn h17_unpublish_stops_a_volume_only_from_its_last_node() {
     use crate::inode::DatasetProps;
     let on = |nodes: &[&str]| DatasetProps {
-        nodes: nodes.iter().map(|n| n.to_string()).collect(),
+        nodes: nodes.iter().map(|n| n.parse().unwrap()).collect(),
         automount: Some(Transport::Nvme),
         enabled: true,
         ..Default::default()
     };
-    let att = |ns: &[&str]| ns.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-    let plan = |props: &DatasetProps, attached: &[String], node: &str| {
-        unpublish_plan(props, attached, node)
+    let att = |ns: &[&str]| ns.iter().map(|n| n.parse().unwrap()).collect::<Vec<_>>();
+    let plan = |props: &DatasetProps, attached: &[crate::types::NodeId], node: &str| {
+        unpublish_plan(props, attached, Some(node.parse().unwrap()))
     };
     // Its one node: stopped.
     assert_eq!(
@@ -170,6 +181,14 @@ fn h17_unpublish_stops_a_volume_only_from_its_last_node() {
         plan(&on(&["node-1"]), &att(&["node-1"]), "node-1"),
         Unpublish {
             shared: true,
+            disable: true
+        }
+    );
+    // From any node (no node id): stopped, not attached anywhere.
+    assert_eq!(
+        unpublish_plan(&on(&["node-1"]), &[], None),
+        Unpublish {
+            shared: false,
             disable: true
         }
     );

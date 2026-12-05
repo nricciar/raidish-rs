@@ -409,9 +409,13 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             let Some(h) = parse_header(&head, region.guid, seq) else {
                 break;
             };
-            let total = HEADER_BYTES + h.payload_len as usize;
+            // Checked: a header's length is only as good as its checksum,
+            // and usize is 32 bits on wasm (H-9). Too long ends the log.
+            let Some(total) = HEADER_BYTES.checked_add(h.payload_len as usize) else {
+                break;
+            };
             let blocks = self.align_blocks(total.div_ceil(BLOCK_SIZE) as u64);
-            if used + blocks > region.len {
+            if used.checked_add(blocks).is_none_or(|end| end > region.len) {
                 break;
             }
             if seq >= from_seq {
@@ -605,7 +609,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                     .update_dataset_dnode(tx, &vol, vol.obj.root_ptr())
                     .await
                 {
-                    eprintln!("volume '{}': restoring its log: {}", name, e);
+                    tracing::warn!("volume '{}': restoring its log: {}", name, e);
                 }
             }
             return Err(committed.err().unwrap_or_else(|| {
@@ -617,15 +621,17 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         }
         if let Err(e) = committed {
             // This volume's part is durable; another dataset failed.
-            eprintln!("volume '{}': commit after replay: {}", name, e);
+            tracing::warn!("volume '{}': commit after replay: {}", name, e);
         }
         for r in &log.regions {
             self.free(tx, r.start, r.len).await?;
         }
         self.commit_locked(tx).await?;
-        println!(
+        tracing::info!(
             "volume '{}': replayed {} record write(s) from {}'s intent log",
-            name, n, log.writer
+            name,
+            n,
+            log.writer
         );
         Ok(n)
     }
@@ -672,7 +678,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         let to_write = if commit { 0 } else { planned.0.len() };
         for (i, p) in planned.0.iter().enumerate().take(to_write) {
             if let Err(e) = self.write_record_blocks(p.lba, &p.bytes).await {
-                eprintln!("volume '{}': intent log write failed: {}", p.vol.name, e);
+                tracing::warn!("volume '{}': intent log write failed: {}", p.vol.name, e);
                 failed.push(i);
             }
         }

@@ -49,7 +49,7 @@ impl Drop for NodeWriter {
 
 /// What opening the writer takes.
 pub(crate) struct WriterConf {
-    pub node: String,
+    pub node: crate::types::NodeId,
     pub leases: LeaseClient,
     /// Where the writer's commits go.
     pub endpoints: Vec<String>,
@@ -106,7 +106,7 @@ impl NodeSupervisor {
             .as_ref()
             .is_none_or(|(_, lost)| lost.is_lost())
         {
-            let resource = LeaseResource::node(&self.conf.node);
+            let resource = LeaseResource::node(self.conf.node);
             self.node_lease =
                 match HeldLease::acquire(self.conf.leases.clone(), resource, self.desc()).await {
                     Ok(l) => {
@@ -115,7 +115,7 @@ impl NodeSupervisor {
                         Some((l, lost))
                     }
                     Err(e) => {
-                        eprintln!("agent: {}", e);
+                        tracing::warn!("agent: {}", e);
                         None
                     }
                 };
@@ -167,14 +167,14 @@ impl NodeSupervisor {
             let step = std::time::Duration::from_secs(10);
             match tokio::time::timeout(step, w.fs.sync()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("agent: a last sync of the writer: {}", e),
-                Err(_) => eprintln!("agent: a last sync of the writer: timed out"),
+                Ok(Err(e)) => tracing::warn!("agent: a last sync of the writer: {}", e),
+                Err(_) => tracing::warn!("agent: a last sync of the writer: timed out"),
             }
             if tokio::time::timeout(step, w.fs.return_metaslabs())
                 .await
                 .is_err()
             {
-                eprintln!("agent: giving the writer's metaslabs back: timed out");
+                tracing::warn!("agent: giving the writer's metaslabs back: timed out");
             }
             w._lease.release().await;
         }
@@ -186,7 +186,7 @@ impl NodeSupervisor {
 
     async fn open_writer(&self) -> Result<NodeWriter, String> {
         let c = &self.conf;
-        let resource = LeaseResource::writer(&c.node);
+        let resource = LeaseResource::writer(c.node.name());
         let lease = Arc::new(HeldLease::acquire(c.leases.clone(), resource, self.desc()).await?);
         let sink = CommitClient::new(c.endpoints.clone()).as_writer(lease.lease_ref());
         // Once the writer lease is gone, commits stop waiting for the
@@ -229,13 +229,13 @@ impl NodeSupervisor {
         let n = nbd.clone();
         tasks.push(tokio::spawn(async move {
             if let Err(e) = n.serve(nbd_listener).await {
-                eprintln!("agent: NBD server: {}", e);
+                tracing::warn!("agent: NBD server: {}", e);
             }
         }));
         let n = nvme.clone();
         tasks.push(tokio::spawn(async move {
             if let Err(e) = n.serve(nvme_listener).await {
-                eprintln!("agent: NVMe/TCP target: {}", e);
+                tracing::warn!("agent: NVMe/TCP target: {}", e);
             }
         }));
         tasks.push(crate::committer::health::spawn_lent_healer(

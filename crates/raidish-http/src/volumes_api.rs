@@ -37,13 +37,14 @@ async fn list(
     _auth: crate::auth::CanRead,
     State(st): State<Arc<VolumesState>>,
 ) -> Result<Json<Vec<VolumeView>>, ApiError> {
-    let volumes = st.admin.volumes().await?;
-    let mut out = Vec::with_capacity(volumes.len());
-    for info in volumes {
-        // One gone meanwhile (deleted between the calls) just has none.
-        let snapshots = st.admin.snapshots(&info.name).await.unwrap_or_default();
-        out.push(VolumeView { info, snapshots });
-    }
+    // One call, not one per volume (H-32).
+    let out = st
+        .admin
+        .volumes_with_snapshots()
+        .await?
+        .into_iter()
+        .map(|(info, snapshots)| VolumeView { info, snapshots })
+        .collect();
     Ok(Json(out))
 }
 

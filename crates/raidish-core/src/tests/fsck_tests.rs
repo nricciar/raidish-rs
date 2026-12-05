@@ -588,3 +588,21 @@ fn interval_helpers() {
         vec![Extent::new(10, 2), Extent::new(20, 2)]
     );
 }
+
+/// H-9: the space maps aren't rebuilt while a metaslab is lent: what its
+/// writer allocated isn't all in the tree yet, and would be freed.
+#[tokio::test]
+async fn h9_space_maps_are_not_rebuilt_under_a_lend() {
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    workload(&fs).await;
+    settle(&fs).await;
+    let idx = crate::types::MetaslabIdx::from_raw(1);
+    fs.mark_lent([idx]).await;
+    let free = fs.metaslabs[1].read().await.free_extents.clone();
+    let e = fs.rebuild_spacemaps(false).await.unwrap_err();
+    assert!(e.to_string().contains("lent"), "{}", e);
+    assert_eq!(fs.metaslabs[1].read().await.free_extents, free);
+    fs.metaslabs[1].write().await.lent = false;
+    fs.rebuild_spacemaps(false).await.unwrap();
+}

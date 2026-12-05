@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::types::NodeId;
+use raidish_types::types::NodeId;
 
 /// Peers are looked up in this node's own view of the pool (membership
 /// records no addresses).

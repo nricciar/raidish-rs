@@ -321,7 +321,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 k += 1;
             }
             if trials.len() >= MAX_HEAL_TRIALS {
-                eprintln!(
+                tracing::warn!(
                     "self-heal: record at {} has too many ways to be rebuilt; giving up",
                     lba
                 );
@@ -346,7 +346,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             }
             for (i, b) in &fix {
                 let lba = lba + *i as u64;
-                eprintln!(
+                tracing::warn!(
                     "self-heal: block {} failed its checksum; rebuilt from parity",
                     lba
                 );
@@ -355,7 +355,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                     continue;
                 }
                 if let Err(e) = self.dev.repair_block(lba, fixed).await {
-                    eprintln!("self-heal: unable to repair block {}: {}", lba, e);
+                    tracing::warn!("self-heal: unable to repair block {}: {}", lba, e);
                 }
             }
             return Ok(data);

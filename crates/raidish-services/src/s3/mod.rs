@@ -294,7 +294,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Bucket<D, R> {
         let gc = Some(b.gc.clone());
         spawn_while_alive(&b, Duration::from_secs(10), gc, |b| async move {
             if let Err(e) = b.collect().await {
-                eprintln!("s3 '{}': deleting old bodies: {:?}", b.tree.name, e);
+                tracing::warn!("s3 '{}': deleting old bodies: {:?}", b.tree.name, e);
             }
         });
         Ok(b)
@@ -973,9 +973,11 @@ impl<D: PoolDevice + 'static, R: Mutable> BodyWriter<D, R> {
             })
             .await;
         if let Err(e) = r {
-            eprintln!(
+            tracing::warn!(
                 "s3 '{}': dropping body {}: {:?}",
-                self.bucket.tree.name, body, e
+                self.bucket.tree.name,
+                body,
+                e
             );
         }
         self.bucket.gc.notify_one();

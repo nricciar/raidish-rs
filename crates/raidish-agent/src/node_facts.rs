@@ -526,7 +526,7 @@ pub struct FactsState {
     pub latest: Mutex<Option<NodeFacts>>,
     /// TLS failures of migrations from here: target node → error.
     /// (error, when), kept for `TLS_NOTE_MS`.
-    migrate_tls: Mutex<BTreeMap<String, (String, u64)>>,
+    migrate_tls: Mutex<BTreeMap<crate::types::NodeId, (String, u64)>>,
     /// Collect again now.
     pub poke: tokio::sync::Notify,
     /// The cluster's CAs and the virsh binary, for probing a peer's
@@ -540,12 +540,12 @@ impl FactsState {
     /// A live migration from here to `to` ended: a TLS failure is kept
     /// against it (and collected into the facts) for `TLS_NOTE_MS`, or
     /// until one succeeds.
-    pub fn note_migration(&self, to: &str, result: &Result<(), String>) {
+    pub fn note_migration(&self, to: crate::types::NodeId, result: &Result<(), String>) {
         let mut m = self.migrate_tls.lock();
         let changed = match result {
-            Ok(()) => m.remove(to).is_some(),
+            Ok(()) => m.remove(&to).is_some(),
             Err(e) if is_tls_error(e) => {
-                let old = m.insert(to.to_string(), (e.clone(), crate::cluster::now_ms()));
+                let old = m.insert(to, (e.clone(), crate::cluster::now_ms()));
                 old.map(|(o, _)| o).as_ref() != Some(e)
             }
             Err(_) => false,
@@ -561,14 +561,14 @@ impl FactsState {
 
     /// This node's facts with `node`'s libvirt probed again now, rather
     /// than as last collected (a migration is about to rely on it).
-    pub async fn with_fresh_probe(&self, node: &str) -> Option<NodeFacts> {
+    pub async fn with_fresh_probe(&self, node: crate::types::NodeId) -> Option<NodeFacts> {
         let mut f = self.latest()?;
         let conf = self.probe.lock().clone();
-        let host = f.peers.get(node).map(|p| p.host.clone());
+        let host = f.peers.get(&node).map(|p| p.host.clone());
         if let (Some((roots, bin)), Some(host)) = (conf, host) {
             if !roots.is_empty() && f.libvirt.is_some() {
-                let p = probe_libvirt(node, &host, &roots, &bin).await;
-                if let Some(peer) = f.peers.get_mut(node) {
+                let p = probe_libvirt(&node.name(), &host, &roots, &bin).await;
+                if let Some(peer) = f.peers.get_mut(&node) {
                     let changed = peer.libvirt.as_ref().map(|x| x.ok) != Some(p.ok);
                     peer.libvirt = Some(p);
                     if changed {
@@ -597,7 +597,7 @@ pub fn is_tls_error(e: &str) -> bool {
 }
 
 pub struct Collector {
-    pub node: String,
+    pub node: crate::types::NodeId,
     /// The other nodes: id → base URL (`Members::peers`).
     pub peers: BTreeMap<crate::types::NodeId, String>,
     pub vm: Option<Arc<VmRuntime>>,
@@ -628,7 +628,7 @@ impl Collector {
             m.clone()
         };
         let mut peers = BTreeMap::new();
-        let probes = self.peers.iter().filter_map(|(id, url)| {
+        let probes = self.peers.iter().filter_map(|(&id, url)| {
             let name = id.name();
             let h = url_host(url)?;
             Some(async move {
@@ -648,13 +648,13 @@ impl Collector {
                     Some(()) => Some(probe_port(&h, self.peer_port, "peer I/O").await),
                     None => None,
                 };
-                (name, h, libvirt, peer_io)
+                (id, h, libvirt, peer_io)
             })
         });
-        for (name, h, libvirt, peer_io) in futures::future::join_all(probes).await {
-            let migrate_tls_error = tls_notes.get(&name).map(|(e, _)| e.clone());
+        for (id, h, libvirt, peer_io) in futures::future::join_all(probes).await {
+            let migrate_tls_error = tls_notes.get(&id).map(|(e, _)| e.clone());
             peers.insert(
-                name,
+                id,
                 PeerFacts {
                     host: h,
                     libvirt,
@@ -664,7 +664,7 @@ impl Collector {
             );
         }
         NodeFacts {
-            node: self.node.clone(),
+            node: self.node,
             collected_at: crate::cluster::now_ms(),
             raidish: env!("CARGO_PKG_VERSION").to_string(),
             host,
@@ -688,11 +688,11 @@ impl Collector {
             let err = f.libvirt.as_ref().and_then(|l| l.error.clone());
             if f.libvirt.is_some() && said.as_ref() != Some(&err) {
                 match &err {
-                    Some(e) => eprintln!(
+                    Some(e) => tracing::warn!(
                         "vm: libvirt doesn't answer, no VMs here until it does: {}",
                         e
                     ),
-                    None if said.is_some() => println!("vm: libvirt answers again"),
+                    None if said.is_some() => tracing::info!("vm: libvirt answers again"),
                     None => {}
                 }
                 said = Some(err);
@@ -707,7 +707,7 @@ impl Collector {
             if due {
                 match self.committer.put_node_facts(&f).await {
                     Ok(()) => stored = Some(f.clone()),
-                    Err(e) => eprintln!("node facts: storing them: {}", e),
+                    Err(e) => tracing::warn!("node facts: storing them: {}", e),
                 }
             }
             // Not stored (no committer yet), or a peer didn't answer (it may

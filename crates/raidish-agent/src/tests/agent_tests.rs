@@ -7,14 +7,19 @@ use crate::test_util::dsn;
 use raidish_core::role::WriterFs;
 use std::collections::BTreeSet;
 
+/// Node `k`.
+fn n(k: u64) -> crate::types::NodeId {
+    crate::types::NodeId::from_raw(k)
+}
+
 /// No node cordoned.
-fn none() -> std::collections::BTreeSet<String> {
+fn none() -> std::collections::BTreeSet<crate::types::NodeId> {
     Default::default()
 }
 
-fn props(nodes: &[&str]) -> DatasetProps {
+fn props(nodes: &[crate::types::NodeId]) -> DatasetProps {
     DatasetProps {
-        nodes: nodes.iter().map(|s| s.to_string()).collect(),
+        nodes: nodes.to_vec(),
         automount: Some(Transport::Nvme),
         enabled: true,
         move_to: None,
@@ -22,133 +27,99 @@ fn props(nodes: &[&str]) -> DatasetProps {
     }
 }
 
-fn live(nodes: &[&str]) -> BTreeSet<String> {
-    nodes.iter().map(|s| s.to_string()).collect()
+fn live(nodes: &[crate::types::NodeId]) -> BTreeSet<crate::types::NodeId> {
+    nodes.iter().copied().collect()
 }
 
 #[test]
 fn first_live_node_of_the_list() {
-    let p = props(&["node-1", "node-2"]);
+    let p = props(&[n(1), n(2)]);
     assert_eq!(
-        place(&p, None, &live(&["node-0", "node-1", "node-2"]), &none()).as_deref(),
-        Some("node-1")
+        place(&p, None, &live(&[n(0), n(1), n(2)]), &none()),
+        Some(n(1))
     );
     // node-1 is down: the next one.
-    assert_eq!(
-        place(&p, None, &live(&["node-0", "node-2"]), &none()).as_deref(),
-        Some("node-2")
-    );
+    assert_eq!(place(&p, None, &live(&[n(0), n(2)]), &none()), Some(n(2)));
     // None of the list is live: nowhere (not node-0).
-    assert_eq!(place(&p, None, &live(&["node-0"]), &none()), None);
+    assert_eq!(place(&p, None, &live(&[n(0)]), &none()), None);
 }
 
 #[test]
 fn no_fail_back() {
-    let p = props(&["node-1", "node-2"]);
+    let p = props(&[n(1), n(2)]);
     // Running on node-2 after node-1 failed; node-1 is back: it stays.
     assert_eq!(
-        place(&p, Some("node-2"), &live(&["node-1", "node-2"]), &none()).as_deref(),
-        Some("node-2")
+        place(&p, Some(n(2)), &live(&[n(1), n(2)]), &none()),
+        Some(n(2))
     );
     // Its holder died: back to the list order.
-    assert_eq!(
-        place(&p, Some("node-2"), &live(&["node-1"]), &none()).as_deref(),
-        Some("node-1")
-    );
+    assert_eq!(place(&p, Some(n(2)), &live(&[n(1)]), &none()), Some(n(1)));
     // A holder outside the list (taken off it) doesn't keep it.
     assert_eq!(
-        place(
-            &props(&["node-1"]),
-            Some("node-2"),
-            &live(&["node-1", "node-2"]),
-            &none()
-        )
-        .as_deref(),
-        Some("node-1")
+        place(&props(&[n(1)]), Some(n(2)), &live(&[n(1), n(2)]), &none()),
+        Some(n(1))
     );
 }
 
 #[test]
 fn moves_go_where_asked_while_that_node_is_live() {
-    let mut p = props(&["node-1", "node-2"]);
-    p.move_to = Some("node-1".into());
-    let all = live(&["node-1", "node-2"]);
-    assert_eq!(
-        place(&p, Some("node-2"), &all, &none()).as_deref(),
-        Some("node-1")
-    );
+    let mut p = props(&[n(1), n(2)]);
+    p.move_to = Some(n(1));
+    let all = live(&[n(1), n(2)]);
+    assert_eq!(place(&p, Some(n(2)), &all, &none()), Some(n(1)));
     // The target is down: stay put.
-    assert_eq!(
-        place(&p, Some("node-2"), &live(&["node-2"]), &none()).as_deref(),
-        Some("node-2")
-    );
+    assert_eq!(place(&p, Some(n(2)), &live(&[n(2)]), &none()), Some(n(2)));
 }
 
 #[test]
 fn any_node_and_off() {
     let p = props(&[]);
+    assert_eq!(place(&p, None, &live(&[n(10), n(2)]), &none()), Some(n(2)));
     assert_eq!(
-        place(&p, None, &live(&["node-10", "node-2"]), &none()).as_deref(),
-        Some("node-2")
-    );
-    assert_eq!(
-        place(&p, Some("node-10"), &live(&["node-10", "node-2"]), &none()).as_deref(),
-        Some("node-10")
+        place(&p, Some(n(10)), &live(&[n(10), n(2)]), &none()),
+        Some(n(10))
     );
     assert_eq!(place(&p, None, &live(&[]), &none()), None);
     let mut off = props(&[]);
     off.enabled = false;
-    assert_eq!(place(&off, None, &live(&["node-1"]), &none()), None);
+    assert_eq!(place(&off, None, &live(&[n(1)]), &none()), None);
     let mut manual = props(&[]);
     manual.automount = None;
-    assert_eq!(place(&manual, None, &live(&["node-1"]), &none()), None);
+    assert_eq!(place(&manual, None, &live(&[n(1)]), &none()), None);
 }
 
-fn names(nodes: &[&str]) -> Vec<String> {
-    nodes.iter().map(|s| s.to_string()).collect()
+fn names(nodes: &[crate::types::NodeId]) -> Vec<crate::types::NodeId> {
+    nodes.to_vec()
 }
 
 #[test]
 fn an_attached_volume_is_written_by_one_of_its_attached_nodes() {
-    let p = props(&["node-0"]);
-    let all = live(&["node-0", "node-1", "node-2"]);
+    let p = props(&[n(0)]);
+    let all = live(&[n(0), n(1), n(2)]);
     // Not attached anywhere in particular: its own placement.
-    assert_eq!(
-        place_attached(&p, None, &all, &[], &none()).as_deref(),
-        Some("node-0")
-    );
+    assert_eq!(place_attached(&p, None, &all, &[], &none()), Some(n(0)));
     // Attached to node-1 and node-2: its node list doesn't count.
-    let att = names(&["node-1", "node-2"]);
-    assert_eq!(
-        place_attached(&p, None, &all, &att, &none()).as_deref(),
-        Some("node-1")
-    );
+    let att = names(&[n(1), n(2)]);
+    assert_eq!(place_attached(&p, None, &all, &att, &none()), Some(n(1)));
     // Written by node-2 (attached, live): it stays there.
     assert_eq!(
-        place_attached(&p, Some("node-2"), &all, &att, &none()).as_deref(),
-        Some("node-2")
+        place_attached(&p, Some(n(2)), &all, &att, &none()),
+        Some(n(2))
     );
     // Written by node-0, which isn't attached any more: to the first
     // attached node (a handoff).
     assert_eq!(
-        place_attached(&p, Some("node-0"), &all, &att, &none()).as_deref(),
-        Some("node-1")
+        place_attached(&p, Some(n(0)), &all, &att, &none()),
+        Some(n(1))
     );
     // The first attached node is down: the next.
     assert_eq!(
-        place_attached(
-            &p,
-            Some("node-0"),
-            &live(&["node-0", "node-2"]),
-            &att,
-            &none()
-        )
-        .as_deref(),
-        Some("node-2")
+        place_attached(&p, Some(n(0)), &live(&[n(0), n(2)]), &att, &none()),
+        Some(n(2))
     );
     // None of them live: nowhere.
     assert_eq!(
-        place_attached(&p, None, &live(&["node-0"]), &att, &none()),
+        place_attached(&p, None, &live(&[n(0)]), &att, &none()),
         None
     );
 }
@@ -156,37 +127,24 @@ fn an_attached_volume_is_written_by_one_of_its_attached_nodes() {
 #[test]
 fn a_move_within_the_attached_nodes_wins_and_off_is_off() {
     let mut p = props(&[]);
-    p.move_to = Some("node-2".into());
-    let all = live(&["node-1", "node-2"]);
-    let att = names(&["node-1", "node-2"]);
+    p.move_to = Some(n(2));
+    let all = live(&[n(1), n(2)]);
+    let att = names(&[n(1), n(2)]);
     assert_eq!(
-        place_attached(&p, Some("node-1"), &all, &att, &none()).as_deref(),
-        Some("node-2")
+        place_attached(&p, Some(n(1)), &all, &att, &none()),
+        Some(n(2))
     );
     // A move somewhere not attached doesn't count.
-    p.move_to = Some("node-3".into());
+    p.move_to = Some(n(3));
     assert_eq!(
-        place_attached(
-            &p,
-            Some("node-1"),
-            &live(&["node-1", "node-2", "node-3"]),
-            &att,
-            &none()
-        )
-        .as_deref(),
-        Some("node-1")
+        place_attached(&p, Some(n(1)), &live(&[n(1), n(2), n(3)]), &att, &none()),
+        Some(n(1))
     );
     p.enabled = false;
-    assert_eq!(
-        place_attached(&p, Some("node-1"), &all, &att, &none()),
-        None
-    );
+    assert_eq!(place_attached(&p, Some(n(1)), &all, &att, &none()), None);
     p.enabled = true;
     p.automount = None;
-    assert_eq!(
-        place_attached(&p, Some("node-1"), &all, &att, &none()),
-        None
-    );
+    assert_eq!(place_attached(&p, Some(n(1)), &all, &att, &none()), None);
 }
 
 /// A6: a failed migration's guest may have switched over before the
@@ -342,7 +300,7 @@ async fn standalone_writer(pool: &crate::test_util::TestPool) -> WriterFs<crate:
             auth.clone(),
             "c".into(),
             epoch,
-            "n0".into(),
+            n(0),
         )
         .await,
     );
@@ -423,7 +381,7 @@ impl Node {
         Owned {
             lease,
             lost: Lost(Arc::new(watch::Sender::new(false))),
-            handed_from: None,
+            handed_from: Default::default(),
             export: self.parts.add_export(&vol(), Transport::Nbd).await.unwrap(),
             attach,
             attach_tried: std::time::Instant::now(),
@@ -765,7 +723,7 @@ async fn a_handed_over_volume_is_written_here_until_its_lease_or_writer_goes() {
     let w = n.parts.wgen;
     let g = n.vols().begin_takeover(&vol(), w, Transport::Nbd).unwrap();
     let mut o = n.owned(6, Attach::Exported).await;
-    o.handed_from = Some(crate::types::Epoch::from_raw(5));
+    o.handed_from = "5,3".parse().unwrap();
     let lost = o.lost.clone();
     assert!(g.finish(o, Took::Adopted).is_ok());
     assert_eq!(n.state(), Some("adopted"));
@@ -773,7 +731,7 @@ async fn a_handed_over_volume_is_written_here_until_its_lease_or_writer_goes() {
         .vols()
         .peer_export(&vol(), crate::types::Epoch::from_raw(6))
         .unwrap();
-    assert_eq!(e.from, crate::types::Epoch::from_raw(5));
+    assert_eq!(e.from.to_string(), "5,3", "every clean hop back (H-19)");
     // A peer's session on the export: its close would wait for it.
     drop(e);
     assert!(
@@ -859,7 +817,7 @@ fn handoff_messages_round_trip() {
     use volumes::handoff::Msg;
     let holder = crate::types::Holder {
         role: crate::types::HolderRole::Agent,
-        node: Some("node-2".into()),
+        node: Some(n(2)),
         addr: Some("10.0.0.2:7000".into()),
         detail: String::new(),
     };
@@ -868,7 +826,12 @@ fn handoff_messages_round_trip() {
             owner: "agent:node-2".into(),
             holder,
         },
-        Msg::Transferred(crate::types::Epoch::from(7)),
+        Msg::Transferred(crate::types::Epoch::from(7), Default::default()),
+        // H-19: the sender's clean-handoff chain goes with the lease.
+        Msg::Transferred(
+            crate::types::Epoch::from(9),
+            "8,5".parse::<crate::peer_io::DurabilityChain>().unwrap(),
+        ),
         Msg::Done,
         Msg::Abort,
         Msg::Err("pool busy".into()),
@@ -883,6 +846,7 @@ fn handoff_messages_round_trip() {
         "READY agent:node-2",
         "READY x\t{",
         "TRANSFERRED x",
+        "TRANSFERRED 9 8,x",
         "HELLO",
     ] {
         assert!(Msg::parse(bad).is_err(), "{:?} parsed", bad);
@@ -899,7 +863,7 @@ fn vm_moving_cold_is_shut_down_at_once() {
     let timeout = Duration::from_secs(120);
     let now = std::time::Instant::now();
     let unsettled = || Unsettled {
-        to: "node-2".into(),
+        to: n(2),
         volumes: vec![vol()],
         why: "lost".into(),
         told: false,
@@ -907,7 +871,7 @@ fn vm_moving_cold_is_shut_down_at_once() {
     };
     for st in [
         state::finished(
-            "node-2".into(),
+            n(2),
             vec![vol()],
             Err(Failure::NotLive("no shared CPU".into())),
         ),
@@ -917,7 +881,7 @@ fn vm_moving_cold_is_shut_down_at_once() {
         let VmState::Stopping(s) = st else {
             panic!("not stopping");
         };
-        assert_eq!(s, Stopping::cold("node-2".into()));
+        assert_eq!(s, Stopping::cold(n(2)));
         assert_eq!(
             state::stop_step(s.shutdown_sent, now, timeout),
             StopStep::Shutdown
@@ -941,27 +905,19 @@ async fn vm_state_transitions() {
     use vms::migrate::{self, Failure, Unsettled, Whereabouts};
     use vms::state::{self, Stopping, VmState};
     let u = Unsettled {
-        to: "node-2".into(),
+        to: n(2),
         volumes: vec![vol()],
         why: "lost".into(),
         told: false,
         recovered: false,
     };
     // Done: its volumes are handed over, starting with this node detaching.
-    let VmState::HandingOffVolumes(m) = state::finished("node-2".into(), vec![vol()], Ok(()))
-    else {
+    let VmState::HandingOffVolumes(m) = state::finished(n(2), vec![vol()], Ok(())) else {
         panic!("not handing off");
     };
-    assert_eq!(
-        (m.to.as_str(), m.volumes, m.detached),
-        ("node-2", vec![vol()], false)
-    );
+    assert_eq!((m.to, m.volumes, m.detached), (n(2), vec![vol()], false));
     // Failed: unsettled until where the guest runs is known.
-    let st = state::finished(
-        "node-2".into(),
-        vec![vol()],
-        Err(Failure::Failed("lost".into())),
-    );
+    let st = state::finished(n(2), vec![vol()], Err(Failure::Failed("lost".into())));
     assert!(matches!(&st, VmState::Unsettled(x) if x.why == "lost" && !x.told));
     assert!(st.leaving());
     // B can't be asked: still unsettled, and the operator was told.
@@ -976,7 +932,7 @@ async fn vm_state_transitions() {
     assert!(st.leaving());
     // A migration under way is leaving; a stop isn't.
     let running = migrate::Migration {
-        to: "node-2".into(),
+        to: n(2),
         volumes: vec![vol()],
         started: std::time::Instant::now(),
         task: tokio::spawn(async { Ok(()) }),
@@ -984,18 +940,21 @@ async fn vm_state_transitions() {
     assert!(VmState::Migrating(running).leaving());
     assert!(!VmState::Stopping(Stopping::default()).leaving());
     // The memo lasts while the anchor is asked to move there.
-    let to = || Some("node-2".to_string());
-    assert_eq!(state::keep_cold_to(to(), Some("node-2")), to());
-    assert_eq!(state::keep_cold_to(to(), Some("node-3")), None);
+    let to = || Some(n(2));
+    assert_eq!(state::keep_cold_to(to(), Some(n(2))), to());
+    assert_eq!(state::keep_cold_to(to(), Some(n(3))), None);
     assert_eq!(state::keep_cold_to(to(), None), None);
     assert!(Stopping::default().idle());
-    assert!(!Stopping::cold("node-2".into()).idle());
+    assert!(!Stopping::cold(n(2)).idle());
 }
 
-fn record(from: &str, to: &str) -> crate::cluster::state::MigrationRecord {
+fn record(
+    from: crate::types::NodeId,
+    to: crate::types::NodeId,
+) -> crate::cluster::state::MigrationRecord {
     crate::cluster::state::MigrationRecord {
-        from: from.into(),
-        to: to.into(),
+        from,
+        to,
         volumes: vec![vol()],
         since_ms: 0,
     }
@@ -1006,22 +965,18 @@ fn record(from: &str, to: &str) -> crate::cluster::state::MigrationRecord {
 #[test]
 fn recorded_migrations_are_finished_by_their_source_or_a_gone_ones_target() {
     use vms::state::{Recovery, recovery};
-    let rec = record("node-0", "node-1");
-    let live = |ns: &[&str]| {
-        ns.iter()
-            .map(|n| n.to_string())
-            .collect::<BTreeSet<String>>()
-    };
-    let both = live(&["node-0", "node-1", "node-2"]);
+    let rec = record(n(0), n(1));
+    let live = |ns: &[crate::types::NodeId]| ns.iter().copied().collect::<BTreeSet<_>>();
+    let both = live(&[n(0), n(1), n(2)]);
     // The source: its job (or handoff, or stop) runs; or it restarted.
-    assert_eq!(recovery(&rec, "node-0", &both, true), Recovery::Nothing);
-    assert_eq!(recovery(&rec, "node-0", &both, false), Recovery::Resettle);
+    assert_eq!(recovery(&rec, n(0), &both, true), Recovery::Nothing);
+    assert_eq!(recovery(&rec, n(0), &both, false), Recovery::Resettle);
     // The target: never while the source is live (it may be under way).
-    assert_eq!(recovery(&rec, "node-1", &both, false), Recovery::Nothing);
-    let gone = live(&["node-1", "node-2"]);
-    assert_eq!(recovery(&rec, "node-1", &gone, false), Recovery::StandIn);
+    assert_eq!(recovery(&rec, n(1), &both, false), Recovery::Nothing);
+    let gone = live(&[n(1), n(2)]);
+    assert_eq!(recovery(&rec, n(1), &gone, false), Recovery::StandIn);
     // Anyone else: never.
-    assert_eq!(recovery(&rec, "node-2", &gone, false), Recovery::Nothing);
+    assert_eq!(recovery(&rec, n(2), &gone, false), Recovery::Nothing);
 }
 
 /// A target finishing a gone source's migration: the source detached
@@ -1029,33 +984,29 @@ fn recorded_migrations_are_finished_by_their_source_or_a_gone_ones_target() {
 #[test]
 fn a_stand_in_detaches_the_source_then_itself() {
     use vms::state::{StandInStep, stand_in_step};
-    let rec = record("node-0", "node-1");
-    let at = |ns: &'static [&'static str]| {
-        move |_: &DatasetName| -> Vec<String> { ns.iter().map(|n| n.to_string()).collect() }
+    let rec = record(n(0), n(1));
+    let at = |ns: &[crate::types::NodeId]| {
+        let ns = ns.to_vec();
+        move |_: &DatasetName| -> Vec<crate::types::NodeId> { ns.clone() }
     };
-    let writer = |n: Option<&'static str>| move |_: &DatasetName| n.map(str::to_string);
+    let writer = |w: Option<crate::types::NodeId>| move |_: &DatasetName| w;
     assert_eq!(
-        stand_in_step(
-            &rec,
-            "node-1",
-            at(&["node-0", "node-1"]),
-            writer(Some("node-0"))
-        ),
-        StandInStep::Detach("node-0".into(), vec![vol()])
+        stand_in_step(&rec, n(1), at(&[n(0), n(1)]), writer(Some(n(0)))),
+        StandInStep::Detach(n(0), vec![vol()])
     );
     // Its `ds/` lease hasn't lapsed yet.
     assert_eq!(
-        stand_in_step(&rec, "node-1", at(&["node-1"]), writer(Some("node-0"))),
+        stand_in_step(&rec, n(1), at(&[n(1)]), writer(Some(n(0)))),
         StandInStep::Wait
     );
-    for w in [None, Some("node-1")] {
+    for w in [None, Some(n(1))] {
         assert_eq!(
-            stand_in_step(&rec, "node-1", at(&["node-1"]), writer(w)),
-            StandInStep::Detach("node-1".into(), vec![vol()])
+            stand_in_step(&rec, n(1), at(&[n(1)]), writer(w)),
+            StandInStep::Detach(n(1), vec![vol()])
         );
     }
     assert_eq!(
-        stand_in_step(&rec, "node-1", at(&[]), writer(None)),
+        stand_in_step(&rec, n(1), at(&[]), writer(None)),
         StandInStep::End
     );
 }
@@ -1082,7 +1033,7 @@ fn frontend(pki: &raidish_auth::testing::Pki) -> Arc<crate::frontend::Frontend> 
         Arc::new(|| Some(vec![7; 32])),
     );
     Frontend::new(
-        "node-0".into(),
+        n(0),
         ServicesConfig::default(),
         auth,
         ServiceTls::new(&pki.tls).unwrap(),
@@ -1102,9 +1053,9 @@ async fn services_go_with_their_writers_generation() {
     use crate::services::{RunningService, Served};
     let n = node().await;
     let mut s = Served {
-        node: "node-0".into(),
+        node: crate::types::NodeId::from_raw(0),
         frontend: frontend(&n.pki),
-        events: crate::events::EventSink::new("node-0"),
+        events: crate::events::EventSink::new(crate::types::NodeId::from_raw(0)),
         ran_on: None,
         running: Default::default(),
     };
@@ -1202,7 +1153,7 @@ async fn h10_slow_handoff_past_8s_survives_and_retries_transient_renew() {
 
     #[async_trait::async_trait]
     impl LeaseAuthority for FlakyLeaseAuth {
-        async fn call(&self, op: &LeaseOp) -> Result<Response, String> {
+        async fn call(&self, op: &LeaseOp) -> Result<Response, raidish_cluster::ClusterError> {
             if matches!(op, LeaseOp::Renew { .. }) {
                 let left = self.fail_renews.load(Ordering::SeqCst);
                 if left > 0
@@ -1211,13 +1162,13 @@ async fn h10_slow_handoff_past_8s_survives_and_retries_transient_renew() {
                         .compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
-                    return Err("leader election in progress".into());
+                    return Err(raidish_cluster::ClusterError::NoLeader);
                 }
             }
             self.inner.propose(op.clone()).await
         }
-        async fn status(&self) -> Result<crate::cluster::Status, String> {
-            Err("unused".into())
+        async fn status(&self) -> Result<crate::cluster::Status, raidish_cluster::ClusterError> {
+            Err(raidish_cluster::ClusterError::NoEndpoints)
         }
     }
 
@@ -1254,7 +1205,7 @@ async fn h10_slow_handoff_past_8s_survives_and_retries_transient_renew() {
             local_auth.clone(),
             "committer".into(),
             pool_epoch,
-            "n0".into(),
+            n(0),
         )
         .await,
     );
@@ -1418,27 +1369,21 @@ async fn an_unclean_stop_commits_nothing() {
 /// placement prefers nodes not cordoned.
 #[test]
 fn h27_placement_avoids_cordoned_nodes() {
-    let avoid: std::collections::BTreeSet<String> = ["node-0".to_string()].into();
+    let avoid: std::collections::BTreeSet<crate::types::NodeId> = [n(0)].into();
     let mut p = props(&[]);
+    assert_eq!(place(&p, None, &live(&[n(0), n(1)]), &avoid), Some(n(1)));
     assert_eq!(
-        place(&p, None, &live(&["node-0", "node-1"]), &avoid).as_deref(),
-        Some("node-1")
-    );
-    assert_eq!(
-        place(&p, Some("node-0"), &live(&["node-0", "node-1"]), &avoid).as_deref(),
-        Some("node-0"),
+        place(&p, Some(n(0)), &live(&[n(0), n(1)]), &avoid),
+        Some(n(0)),
         "the holder keeps it"
     );
-    p.move_to = Some("node-0".into());
+    p.move_to = Some(n(0));
     assert_eq!(
-        place(&p, Some("node-1"), &live(&["node-0", "node-1"]), &avoid).as_deref(),
-        Some("node-1"),
+        place(&p, Some(n(1)), &live(&[n(0), n(1)]), &avoid),
+        Some(n(1)),
         "not moved onto a cordoned node"
     );
     // The listed nodes all cordoned: still placed.
-    let p = props(&["node-0"]);
-    assert_eq!(
-        place(&p, None, &live(&["node-0", "node-1"]), &avoid).as_deref(),
-        Some("node-0")
-    );
+    let p = props(&[n(0)]);
+    assert_eq!(place(&p, None, &live(&[n(0), n(1)]), &avoid), Some(n(0)));
 }

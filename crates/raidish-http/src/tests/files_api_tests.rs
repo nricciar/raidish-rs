@@ -78,7 +78,7 @@ impl ObjectLeases for TestLeases {
             holder: desc,
             ttl_ms: 600_000,
         };
-        match self.0.propose(op).await? {
+        match self.0.propose(op).await.map_err(|e| e.to_string())? {
             Response::Granted { epoch, .. } => Ok(Box::new(TestGuard {
                 auth: self.0.clone(),
                 resource: resource.clone(),
@@ -102,8 +102,16 @@ async fn setup() -> Setup {
     let auth = Arc::new(LocalAuthority::default());
     let epoch = lease(&auth, &POOL, "c").await;
     let fs = Arc::new(pool.load().await);
-    let committer =
-        Arc::new(Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await);
+    let committer = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     Setup {
         pool,
         auth,
@@ -143,7 +151,8 @@ async fn node_app(
         None
     };
     let state = FilesState {
-        node: id.into(),
+        // Node 10 + its letter's place (`a`: node-10).
+        node: crate::types::NodeId::from_raw(10 + u64::from(id.as_bytes()[0] - b'a')),
         writer: Arc::new(parking_lot::RwLock::new(writer.clone())),
         read_only: None,
         leases: Arc::new(TestLeases(s.auth.clone(), s.before_take.clone())),

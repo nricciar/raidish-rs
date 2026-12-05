@@ -39,7 +39,7 @@ impl Agent {
     /// Whether this node is to be drained: in maintenance that drains, or
     /// stopping.
     pub(crate) fn draining(&self, p: &Placement) -> bool {
-        self.stopping.is_some() || p.state.cordon(&self.node).is_some_and(Cordon::drains)
+        self.stopping.is_some() || p.state.cordon(self.node).is_some_and(Cordon::drains)
     }
 
     /// One tick of draining: ask what's written here to move off (see the
@@ -62,7 +62,7 @@ impl Agent {
                 continue;
             };
             let props = DatasetProps {
-                move_to: Some(to.clone()),
+                move_to: Some(*to),
                 ..v.props.clone()
             };
             // Only if the settings are still what this tick read: a change
@@ -78,7 +78,7 @@ impl Agent {
                         name, self.node, to
                     ),
                 ),
-                Err(e) => eprintln!("agent: draining '{}' to {}: {}", name, to, e),
+                Err(e) => tracing::warn!("agent: draining '{}' to {}: {}", name, to, e),
             }
         }
         for name in &d.stuck {
@@ -107,7 +107,7 @@ impl Agent {
     /// Asked to stop: put this node in maintenance (unless it already
     /// drains), drain it until `deadline`.
     pub(crate) async fn begin_stop(&mut self, deadline: Instant) {
-        println!(
+        tracing::info!(
             "agent: stopping: draining {} for up to {}s",
             self.node,
             deadline.saturating_duration_since(Instant::now()).as_secs()
@@ -120,7 +120,7 @@ impl Agent {
             .cluster
             .status()
             .state
-            .cordon(&self.node)
+            .cordon(self.node)
             .is_some_and(Cordon::drains);
         if !drains {
             self.set_cordon(Some(Cordon::Shutdown)).await;
@@ -130,14 +130,15 @@ impl Agent {
     /// Put this node in maintenance, or take it out (None).
     pub(crate) async fn set_cordon(&self, cordon: Option<Cordon>) {
         let op = LeaseOp::Cordon {
-            node: self.node.clone(),
+            node: self.node,
             cordon,
         };
         match tokio::time::timeout(Duration::from_secs(5), self.leases.call(&op)).await {
-            Ok(Ok(Response::Refused(e))) | Ok(Err(e)) => {
-                eprintln!("agent: maintenance of {}: {}", self.node, e)
+            Ok(Ok(Response::Refused(e))) => {
+                tracing::warn!("agent: maintenance of {}: {}", self.node, e)
             }
-            Err(_) => eprintln!("agent: maintenance of {}: timed out", self.node),
+            Ok(Err(e)) => tracing::warn!("agent: maintenance of {}: {}", self.node, e),
+            Err(_) => tracing::warn!("agent: maintenance of {}: timed out", self.node),
             Ok(Ok(_)) => {}
         }
     }
@@ -148,10 +149,10 @@ impl Agent {
         if self.cordon_checked {
             return;
         }
-        match self.cluster.status().state.cordon(&self.node) {
+        match self.cluster.status().state.cordon(self.node) {
             Some(Cordon::Shutdown) => {
                 self.set_cordon(None).await;
-                if self.cluster.status().state.cordon(&self.node) != Some(Cordon::Shutdown) {
+                if self.cluster.status().state.cordon(self.node) != Some(Cordon::Shutdown) {
                     self.cordon_checked = true;
                 }
             }
@@ -166,7 +167,7 @@ impl Agent {
             .drain
             .as_ref()
             .map_or(0, |d| d.moving.len() + d.stuck.len());
-        println!(
+        tracing::info!(
             "agent: stopping what's left on {} ({})",
             self.node,
             if self.drained() {
@@ -179,7 +180,7 @@ impl Agent {
         if let Some((phase, task)) = self.svc.take() {
             let _ = phase.send(services::Phase::Stop);
             if tokio::time::timeout(WIND_DOWN, task).await.is_err() {
-                eprintln!("agent: the services didn't stop in time");
+                tracing::info!("agent: the services didn't stop in time");
             }
         }
         // The VMs left: shut down, then forced off.
@@ -187,7 +188,7 @@ impl Agent {
             for v in self.domains().await.ours {
                 let name = v.name.as_str();
                 if let Err(e) = vm.virsh.shutdown(name).await {
-                    eprintln!("agent: shutting down VM '{}': {}", name, e);
+                    tracing::warn!("agent: shutting down VM '{}': {}", name, e);
                 }
             }
             let until = Instant::now() + VM_SHUTDOWN;
@@ -195,9 +196,9 @@ impl Agent {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             for v in self.domains().await.ours {
-                eprintln!("agent: VM '{}' didn't shut down: forcing it off", v.name);
+                tracing::info!("agent: VM '{}' didn't shut down: forcing it off", v.name);
                 if let Err(e) = vm.virsh.destroy(v.name.as_str()).await {
-                    eprintln!("agent: forcing off VM '{}': {}", v.name, e);
+                    tracing::warn!("agent: forcing off VM '{}': {}", v.name, e);
                 }
             }
         }
@@ -229,6 +230,6 @@ impl Agent {
             .await;
         }
         self.sup.release().await;
-        println!("agent: stopped");
+        tracing::info!("agent: stopped");
     }
 }

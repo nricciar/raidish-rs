@@ -12,11 +12,21 @@ use raidish_core::role::{Committer, CommitterFs};
 use std::path::Path;
 use std::sync::Arc;
 
+/// A test node's id from its short name: `n<k>` is node k, a letter is
+/// node 10 + its place in the alphabet (`a`: node-10).
+fn nid(s: &str) -> crate::types::NodeId {
+    let id = match s.strip_prefix('n').and_then(|k| k.parse().ok()) {
+        Some(k) => k,
+        None => 10 + (s.as_bytes()[0] - b'a') as u64,
+    };
+    crate::types::NodeId::from_raw(id)
+}
+
 async fn serve(fs: Arc<CommitterFs<Pool>>) -> std::net::SocketAddr {
     let backend = Arc::new(Backend::new(
         Arc::new(move || Some(fs.clone())),
         None,
-        "n0".into(),
+        nid("n0"),
     ));
     crate::start("127.0.0.1:0", backend, None).await.unwrap().0
 }
@@ -526,7 +536,7 @@ async fn files_from_open_to_close() {
             Arc::new(move || Some(fs.clone()))
         },
         None,
-        "x".into(),
+        nid("x"),
     );
     assert_eq!(
         backend.handle(id).await.unwrap(),
@@ -750,8 +760,10 @@ use super::{Server, V4Cluster, V4Forward, V4Forwarded};
 /// the client records.
 #[derive(Default)]
 struct TestCluster {
-    owner: parking_lot::Mutex<Option<String>>,
-    servers: parking_lot::Mutex<std::collections::HashMap<String, Arc<Server<Pool, Committer>>>>,
+    owner: parking_lot::Mutex<Option<crate::types::NodeId>>,
+    servers: parking_lot::Mutex<
+        std::collections::HashMap<crate::types::NodeId, Arc<Server<Pool, Committer>>>,
+    >,
     records: parking_lot::Mutex<std::collections::BTreeSet<Vec<u8>>>,
     locations: Vec<String>,
     devices: parking_lot::Mutex<Vec<super::Device>>,
@@ -759,11 +771,15 @@ struct TestCluster {
 
 #[async_trait::async_trait]
 impl V4Cluster for TestCluster {
-    fn owner(&self) -> Option<String> {
-        self.owner.lock().clone()
+    fn owner(&self) -> Option<crate::types::NodeId> {
+        *self.owner.lock()
     }
-    async fn forward(&self, node: &str, req: &V4Forward) -> Result<V4Forwarded, String> {
-        let s = self.servers.lock().get(node).cloned();
+    async fn forward(
+        &self,
+        node: crate::types::NodeId,
+        req: &V4Forward,
+    ) -> Result<V4Forwarded, String> {
+        let s = self.servers.lock().get(&node).cloned();
         match s {
             Some(s) => Ok(s.serve_forward(req.clone()).await),
             None => Err(format!("no node {}", node)),
@@ -790,14 +806,15 @@ impl TestCluster {
     /// Make `node` the state owner (the other, a follower).
     fn hand_to(&self, node: &str) {
         let records: Vec<Vec<u8>> = self.records.lock().iter().cloned().collect();
+        let node = nid(node);
         for (n, s) in self.servers.lock().iter() {
-            if n == node {
+            if *n == node {
                 s.become_owner(records.clone());
             } else {
                 s.become_follower();
             }
         }
-        *self.owner.lock() = Some(node.into());
+        *self.owner.lock() = Some(node);
     }
 }
 
@@ -815,7 +832,7 @@ async fn two_nodes(
         let backend = Arc::new(Backend::new(
             Arc::new(move || Some(fs.clone())),
             None,
-            node.into(),
+            nid(node),
         ));
         let (addr, server) = crate::start(
             "127.0.0.1:0",
@@ -824,7 +841,7 @@ async fn two_nodes(
         )
         .await
         .unwrap();
-        cluster.servers.lock().insert(node.into(), server);
+        cluster.servers.lock().insert(nid(node), server);
         addrs.push(addr);
     }
     cluster.hand_to("a");
@@ -1306,7 +1323,7 @@ async fn flexfiles_layouts_point_at_every_node() {
         .iter()
         .map(|(id, node, addr)| super::Device {
             id: *id,
-            node: node.to_string(),
+            node: nid(node),
             addr: addr.ip().to_string(),
             port: addr.port(),
         })
@@ -1440,7 +1457,7 @@ async fn flexfiles_layouts_point_at_every_node() {
         }))
         .await;
     assert_eq!(res.status, 0);
-    let owner = cluster.servers.lock()["a"].clone();
+    let owner = cluster.servers.lock()[&nid("a")].clone();
     let id = fs.file_id(Path::new("f")).await.unwrap();
     assert!(!owner.st().has_layout(cid, id));
     // Layouts on a non-cluster server: unavailable.

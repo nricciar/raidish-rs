@@ -9,7 +9,7 @@ use crate::role::{CommitterFs, ReadOnlyFs, Role, WriterFs};
 use crate::send::StreamReport;
 use crate::snapshot::SnapshotInfo;
 use crate::types::Txg;
-use crate::types::{DatasetName, SnapshotRef};
+use crate::types::{DatasetName, NodeId, SnapshotRef};
 use crate::vdev::Topology;
 use crate::volume::VolumeInfo;
 use crate::writer::CommitError;
@@ -148,7 +148,7 @@ enum Commands {
         endpoint: String,
         /// This node's name in the cluster (`node-0`), the CSI node id.
         #[arg(long)]
-        node: String,
+        node: crate::types::NodeId,
         /// This node's `listen` API, for its agent's status (default:
         /// https://127.0.0.1:8881).
         #[arg(long)]
@@ -285,7 +285,10 @@ enum VolumeCommands {
         disable: bool,
     },
     /// Move a running volume to `node` (and keep it there).
-    Move { name: DatasetName, node: String },
+    Move {
+        name: DatasetName,
+        node: crate::types::NodeId,
+    },
 }
 
 #[derive(Subcommand)]
@@ -336,14 +339,14 @@ enum ClusterCommands {
     },
     /// Put node `node` in maintenance: nothing new is placed on it; what
     /// runs there stays.
-    Cordon { node: String },
+    Cordon { node: crate::types::NodeId },
     /// Cordon node `node` and move what runs there off it (volumes handed
     /// over, VMs migrated live where they can be, services restarted
     /// elsewhere). What may run nowhere else stays.
-    Drain { node: String },
+    Drain { node: crate::types::NodeId },
     /// Take node `node` out of maintenance. What moved off stays where it
     /// went.
-    Uncordon { node: String },
+    Uncordon { node: crate::types::NodeId },
 }
 
 impl Commands {
@@ -498,7 +501,9 @@ fn print_tree(t: &Topology, disk_lines: &[String], depth: usize) {
     }
 }
 
-fn fail(msg: impl std::fmt::Display) -> ! {
+/// Say why a command can't go on (`Error: …` on stderr) and exit 1: the
+/// one way every `raidish` command fails.
+pub(crate) fn fail(msg: impl std::fmt::Display) -> ! {
     eprintln!("Error: {}", msg);
     std::process::exit(1);
 }
@@ -517,20 +522,43 @@ async fn open_rw<D: PoolDevice>(dev: D, rewind: fs::Rewind) -> CommitterFs<D> {
         .unwrap_or_else(|e| fail(format!("cannot open pool: {}", e)))
 }
 
+/// Where the libraries' logs (`tracing`) go: to stderr, at `info` unless
+/// `RUST_LOG` says otherwise. A server's lines carry their time, level and
+/// source; a one-shot command's are just the message, as they were before
+/// logging went through `tracing` (H-32).
+fn init_logging(server: bool) {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let fmt = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
+    match server {
+        true => fmt.init(),
+        false => fmt
+            .without_time()
+            .with_level(false)
+            .with_target(false)
+            .with_ansi(false)
+            .init(),
+    }
+}
+
 #[tokio::main]
 pub async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
-    // A one-shot command piped into `head` should end quietly once the
-    // reader is gone, as other command line tools do (Rust ignores SIGPIPE,
-    // so `println!` would panic instead). Servers keep ignoring it: a peer
-    // hanging up must not kill them.
-    if !matches!(
+    let server = matches!(
         cli.command,
         Commands::Listen { .. }
             | Commands::Csi { .. }
             | Commands::Nbd { .. }
             | Commands::Nvme { .. }
-    ) {
+    );
+    init_logging(server);
+    // A one-shot command piped into `head` should end quietly once the
+    // reader is gone, as other command line tools do (Rust ignores SIGPIPE,
+    // so `println!` would panic instead). Servers keep ignoring it: a peer
+    // hanging up must not kill them.
+    if !server {
         // SAFETY: setting a signal disposition before any other thread
         // could depend on it; SIG_DFL has no handler to be unsafe in.
         unsafe {
@@ -666,7 +694,7 @@ pub async fn main() -> std::io::Result<()> {
     } = &cli.command
     {
         let endpoints = config.lease_endpoints().unwrap_or_else(|e| fail(e));
-        crate::csi::serve(endpoint, node.clone(), agent.clone(), endpoints)
+        crate::csi::serve(endpoint, *node, agent.clone(), endpoints)
             .await
             .unwrap_or_else(|e| fail(e));
         return Ok(());
@@ -686,9 +714,9 @@ pub async fn main() -> std::io::Result<()> {
                 print_cluster_status(&status);
             }
             ClusterCommands::Attach { volume, nodes } => {
-                let nodes: Vec<String> = nodes.iter().filter(|n| !n.is_empty()).cloned().collect();
+                let nodes = node_list(nodes);
                 let op = cluster::LeaseOp::SetAttached {
-                    volume: volume.to_string(),
+                    volume: volume.clone(),
                     nodes: nodes.clone(),
                 };
                 cluster::lease::LeaseClient::new(endpoints)
@@ -697,7 +725,7 @@ pub async fn main() -> std::io::Result<()> {
                     .unwrap_or_else(|e| fail(e));
                 match nodes.is_empty() {
                     true => println!("{}: placed as usual", volume),
-                    false => println!("{}: attached to {}", volume, nodes.join(", ")),
+                    false => println!("{}: attached to {}", volume, NodeId::join(&nodes)),
                 }
             }
             ClusterCommands::Cordon { node }
@@ -713,8 +741,8 @@ pub async fn main() -> std::io::Result<()> {
                 let known = status
                     .state
                     .leases
-                    .contains_key(&crate::types::LeaseResource::node(node))
-                    || status.state.cordon(node).is_some();
+                    .contains_key(&crate::types::LeaseResource::node(*node))
+                    || status.state.cordon(*node).is_some();
                 if !known {
                     fail(format!(
                         "no node '{}' has run an agent in this cluster",
@@ -722,7 +750,7 @@ pub async fn main() -> std::io::Result<()> {
                     ));
                 }
                 let op = cluster::LeaseOp::Cordon {
-                    node: node.clone(),
+                    node: *node,
                     cordon,
                 };
                 match client.call(&op).await.unwrap_or_else(|e| fail(e)) {
@@ -826,15 +854,17 @@ pub async fn main() -> std::io::Result<()> {
         Commands::Nbd { name, size: _ } => {
             let fs = Arc::new(open_rw(raid, rewind).await);
             crate::committer::health::spawn_health_monitor(fs.clone(), HEALTH_INTERVAL, None);
-            nbd::serve_nbd(fs, name, nbd::NBD_PORT).await.unwrap();
+            nbd::serve_nbd(fs, name, nbd::NBD_PORT)
+                .await
+                .unwrap_or_else(|e| fail(e));
         }
         Commands::Nvme { name } => {
             let fs = Arc::new(open_rw(raid, rewind).await);
             crate::committer::health::spawn_health_monitor(fs.clone(), HEALTH_INTERVAL, None);
             let server = nvme::NvmeTcpServer::new(fs, name, nvme::NVME_PORT)
                 .await
-                .unwrap();
-            server.run().await.unwrap();
+                .unwrap_or_else(|e| fail(e));
+            server.run().await.unwrap_or_else(|e| fail(e));
         }
         Commands::Scrub { dry_run } => {
             let report = if dry_run {
@@ -842,7 +872,7 @@ pub async fn main() -> std::io::Result<()> {
             } else {
                 open_rw(raid, rewind).await.scrub_repair().await
             }
-            .unwrap();
+            .unwrap_or_else(|e| fail(e));
             println!("{}", report);
             if !report.is_clean() {
                 std::process::exit(2);
@@ -854,7 +884,7 @@ pub async fn main() -> std::io::Result<()> {
                 println!("no online disk needs a resilver");
                 print_status(&fs).await;
             } else {
-                let report = fs.resilver().await.unwrap();
+                let report = fs.resilver().await.unwrap_or_else(|e| fail(e));
                 println!("{}", report);
                 print_status(&fs).await;
                 if !report.is_clean() {
@@ -930,48 +960,56 @@ pub async fn main() -> std::io::Result<()> {
         }
         Commands::Map => {
             let fs = open_ro(raid, rewind).await;
-            fs.display_block_map().await;
+            crate::ui::display_block_map(&fs).await;
         }
         Commands::Metaslab => {
             let fs = open_ro(raid, rewind).await;
-            fs.display_metaslab_info().await;
+            crate::ui::display_metaslab_info(&fs).await;
         }
         Commands::Orphaned => {
             let fs = open_ro(raid, rewind).await;
-            let orphans = fs.find_orphaned_blocks().await.unwrap();
+            let orphans = fs.find_orphaned_blocks().await.unwrap_or_else(|e| fail(e));
             println!("orphans: {:?}", orphans);
         }
         Commands::Read { path } => {
             let fs = open_ro(raid, rewind).await;
-            let data = fs.read_file(Path::new(&path)).await.unwrap();
+            let data = fs
+                .read_file(Path::new(&path))
+                .await
+                .unwrap_or_else(|e| fail(e));
             std::fs::write("output.png", data)?;
         }
         Commands::Inode { file } => {
             let fs = open_ro(raid, rewind).await;
-            let (id, dnode) = fs.stat(Path::new(&file)).await.unwrap();
+            let (id, dnode) = fs.stat(Path::new(&file)).await.unwrap_or_else(|e| fail(e));
             println!("object {}: {:?}", id, dnode);
         }
         Commands::Write { source, dest } => {
             let fs = open_rw(raid, rewind).await;
             let file = Path::new(&source);
-            let data = std::fs::read(file).unwrap();
-            fs.write_file(Path::new(&dest), &data).await.unwrap();
-            fs.sync().await.unwrap();
+            let data = std::fs::read(file)
+                .unwrap_or_else(|e| fail(format!("cannot read {}: {}", file.display(), e)));
+            fs.write_file(Path::new(&dest), &data)
+                .await
+                .unwrap_or_else(|e| fail(e));
+            fs.sync().await.unwrap_or_else(|e| fail(e));
         }
         Commands::Mkdir { path } => {
             let fs = open_rw(raid, rewind).await;
-            fs.mkdir(Path::new(&path)).await.unwrap();
-            fs.sync().await.unwrap();
+            fs.mkdir(Path::new(&path)).await.unwrap_or_else(|e| fail(e));
+            fs.sync().await.unwrap_or_else(|e| fail(e));
         }
         Commands::Ls { path } => {
             let fs = open_ro(raid, rewind).await;
-            let ls = fs.ls(Path::new(&path)).await.unwrap();
+            let ls = fs.ls(Path::new(&path)).await.unwrap_or_else(|e| fail(e));
             println!("ls: {:?}", &ls);
         }
         Commands::Delete { path } => {
             let fs = open_rw(raid, rewind).await;
-            fs.delete(Path::new(&path)).await.unwrap();
-            fs.sync().await.unwrap();
+            fs.delete(Path::new(&path))
+                .await
+                .unwrap_or_else(|e| fail(e));
+            fs.sync().await.unwrap_or_else(|e| fail(e));
         }
         Commands::Format { blocks } => {
             let blocks = match blocks {
@@ -981,7 +1019,9 @@ pub async fn main() -> std::io::Result<()> {
                     std::process::exit(1);
                 }),
             };
-            let fs = FileSystem::format(raid, blocks).await.unwrap();
+            let fs = FileSystem::format(raid, blocks)
+                .await
+                .unwrap_or_else(|e| fail(e));
             let sb = fs.superblock().clone();
             println!(
                 "formatted {} blocks ({:.1} GiB usable): {} metaslabs of {} blocks",
@@ -993,7 +1033,10 @@ pub async fn main() -> std::io::Result<()> {
         }
         Commands::Load => {
             let fs = open_ro(raid, rewind).await;
-            println!("root: {:?}", fs.ls(Path::new("")).await.unwrap());
+            println!(
+                "root: {:?}",
+                fs.ls(Path::new("")).await.unwrap_or_else(|e| fail(e))
+            );
         }
         Commands::Volume { command } => match command {
             // Reads open the pool read-only; the rest change it.
@@ -1243,7 +1286,7 @@ fn change_props(
             ..
         } => {
             if let Some(nodes) = nodes {
-                props.nodes = nodes.iter().filter(|n| !n.is_empty()).cloned().collect();
+                props.nodes = node_list(nodes);
             }
             if let Some(a) = automount {
                 props.automount = match a.as_str() {
@@ -1260,9 +1303,9 @@ fn change_props(
         }
         VolumeCommands::Move { node, .. } => {
             if !props.nodes.is_empty() && !props.nodes.contains(node) {
-                props.nodes.insert(0, node.clone());
+                props.nodes.insert(0, *node);
             }
-            props.move_to = Some(node.clone());
+            props.move_to = Some(*node);
         }
         _ => unreachable!(),
     }
@@ -1380,7 +1423,7 @@ fn print_volumes(vols: &[crate::volume::VolumeInfo], status: Option<&cluster::St
             if v.props.nodes.is_empty() {
                 "(any)".to_string()
             } else {
-                v.props.nodes.join(",")
+                node_names(&v.props.nodes)
             },
             running
         );
@@ -1425,8 +1468,8 @@ async fn dataset_command(
             for d in ds {
                 let running = status
                     .as_ref()
-                    .and_then(|s| s.state.dataset_node(&d.name, s.now_ms).map(str::to_string))
-                    .unwrap_or_else(|| "-".into());
+                    .and_then(|s| s.state.dataset_node(&d.name, s.now_ms))
+                    .map_or_else(|| "-".into(), |n| n.name());
                 println!(
                     "{:<20} {:<6} {:<6} {:<8} {:<20} {}",
                     d.name,
@@ -1436,7 +1479,7 @@ async fn dataset_command(
                     if d.props.nodes.is_empty() {
                         "(any)".to_string()
                     } else {
-                        d.props.nodes.join(",")
+                        node_names(&d.props.nodes)
                     },
                     running
                 );
@@ -1454,7 +1497,7 @@ async fn dataset_command(
                 format: parse_format(format),
                 props: crate::inode::DatasetProps {
                     port: *port,
-                    nodes: nodes.clone().unwrap_or_default(),
+                    nodes: nodes.as_deref().map(node_list).unwrap_or_default(),
                     ..Default::default()
                 },
             };
@@ -1504,7 +1547,7 @@ async fn dataset_command(
             };
             let mut props = d.props;
             if let Some(n) = nodes {
-                props.nodes = n.iter().filter(|n| !n.is_empty()).cloned().collect();
+                props.nodes = node_list(n);
             }
             if port.is_some() {
                 props.port = *port;
@@ -1557,13 +1600,13 @@ async fn via_committer(
             if let Commands::Nbd { .. } = command {
                 nbd::serve_nbd(writer.fs.clone(), name.clone(), nbd::NBD_PORT)
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|e| fail(e));
             } else {
                 let server =
                     nvme::NvmeTcpServer::new(writer.fs.clone(), name.clone(), nvme::NVME_PORT)
                         .await
-                        .unwrap();
-                server.run().await.unwrap();
+                        .unwrap_or_else(|e| fail(e));
+                server.run().await.unwrap_or_else(|e| fail(e));
             }
         }
         _ => unreachable!(),
@@ -1680,7 +1723,7 @@ fn print_cluster_status(s: &cluster::Status) {
         }
     }
     for (volume, nodes) in &s.state.attached {
-        println!("attached {} to {}", volume, nodes.join(", "));
+        println!("attached {} to {}", volume, NodeId::join(nodes));
     }
     for (node, c) in &s.state.cordoned {
         println!("maintenance {} {}", node, c);
@@ -1696,4 +1739,22 @@ fn print_cluster_status(s: &cluster::Status) {
             s.now_ms.saturating_sub(m.since_ms) as f64 / 1000.0
         );
     }
+}
+
+/// Nodes named on the command line (`--nodes a,b`; empty: none): fails
+/// on one that isn't a node's name (`node-<id>`).
+fn node_list(names: &[String]) -> Vec<NodeId> {
+    names
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| {
+            n.parse()
+                .unwrap_or_else(|e: crate::types::NameError| fail(e))
+        })
+        .collect()
+}
+
+/// `nodes`' names, comma-separated (as `--nodes` takes them).
+fn node_names(nodes: &[NodeId]) -> String {
+    nodes.iter().map(|n| n.name()).collect::<Vec<_>>().join(",")
 }

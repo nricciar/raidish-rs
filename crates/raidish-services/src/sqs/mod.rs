@@ -64,6 +64,20 @@ pub enum SqsError {
     },
 }
 
+impl std::fmt::Display for SqsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SqsError::Invalid(code, m) => write!(f, "{}: {}", code, m),
+            SqsError::ReceiptHandleIsInvalid(m) => write!(f, "invalid receipt handle: {}", m),
+            SqsError::MessageNotInflight => f.write_str("message isn't in flight"),
+            SqsError::Unavailable => f.write_str("queue unavailable"),
+            SqsError::Fs { kind, msg } => write!(f, "{:?}: {}", kind, msg),
+        }
+    }
+}
+
+impl std::error::Error for SqsError {}
+
 impl From<FileSystemError> for SqsError {
     fn from(e: FileSystemError) -> Self {
         SqsError::Fs {
@@ -601,7 +615,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Queue<D, R> {
             if let Err(e) = q.sweep().await
                 && e != SqsError::Unavailable
             {
-                eprintln!("sqs '{}': deleting old messages: {:?}", q.tree.name, e);
+                tracing::warn!("sqs '{}': deleting old messages: {:?}", q.tree.name, e);
             }
         });
         Ok(q)

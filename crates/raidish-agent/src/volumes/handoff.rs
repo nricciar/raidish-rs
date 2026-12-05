@@ -34,7 +34,7 @@ use crate::cluster::lease::{HeldLease, LeaseClient, owner_id};
 use crate::committer::dataset_resource;
 use crate::events::{EventKind, Level, Subject};
 use crate::inode::Transport;
-use crate::peer_io::{PeerExport, PeerLines, PeerOut, PeerVolumes, read_line};
+use crate::peer_io::{DurabilityChain, PeerExport, PeerLines, PeerOut, PeerVolumes, read_line};
 use crate::types::Holder;
 use crate::types::{DatasetName, Epoch};
 use crate::volume_io::LocalIo;
@@ -70,8 +70,9 @@ pub(crate) enum Msg {
     /// B is paused and ready: `READY <owner>\t<holder JSON>`, the lease
     /// owner and holder it will hold the volume's lease as.
     Ready { owner: String, holder: Holder },
-    /// A transferred the lease to B: `TRANSFERRED <epoch>`, its new epoch.
-    Transferred(Epoch),
+    /// A transferred the lease to B: `TRANSFERRED <epoch> <chain>`, its
+    /// new epoch, and the writers A descends from by clean handoffs (H-19).
+    Transferred(Epoch, DurabilityChain),
     /// B took the volume over: `DONE`.
     Done,
     /// A calls the handoff off: `ABORT`.
@@ -94,10 +95,13 @@ impl Msg {
                     holder,
                 })
             }
-            "TRANSFERRED" => rest
-                .parse()
-                .map(Msg::Transferred)
-                .map_err(|_| format!("bad epoch in '{}'", line)),
+            "TRANSFERRED" => {
+                let (epoch, chain) = rest.split_once(' ').unwrap_or((rest, "0"));
+                let epoch = epoch
+                    .parse()
+                    .map_err(|_| format!("bad epoch in '{}'", line))?;
+                Ok(Msg::Transferred(epoch, chain.parse()?))
+            }
             "DONE" if rest.is_empty() => Ok(Msg::Done),
             "ABORT" if rest.is_empty() => Ok(Msg::Abort),
             "ERR" => Ok(Msg::Err(rest.to_string())),
@@ -119,7 +123,7 @@ impl std::fmt::Display for Msg {
                 let holder = serde_json::to_string(holder).map_err(|_| std::fmt::Error)?;
                 write!(f, "READY {}\t{}", owner, holder)
             }
-            Msg::Transferred(e) => write!(f, "TRANSFERRED {}", e),
+            Msg::Transferred(e, chain) => write!(f, "TRANSFERRED {} {}", e, chain),
             Msg::Done => f.write_str("DONE"),
             Msg::Abort => f.write_str("ABORT"),
             // One line: a reason with a newline in it would end it early.
@@ -207,7 +211,7 @@ impl PeerVolumes for Shared {
         macro_rules! refuse {
             ($($why:tt)*) => {{
                 let why = format!($($why)*);
-                eprintln!("agent: not taking '{}' over: {}", volume, why);
+                tracing::warn!("agent: not taking '{}' over: {}", volume, why);
                 let _ = Msg::Err(why).send(&mut wr).await;
                 return;
             }};
@@ -246,19 +250,23 @@ impl PeerVolumes for Shared {
         let line = tokio::time::timeout(TRANSFER_WAIT, read_line(&mut rd)).await;
         // Anything else (ABORT, a closed connection, nothing in time): it's
         // called off.
-        let new_epoch = match line.map(|l| l.map(|l| Msg::parse(&l))) {
-            Ok(Ok(Ok(Msg::Transferred(e)))) => Some(e),
+        let transferred = match line.map(|l| l.map(|l| Msg::parse(&l))) {
+            Ok(Ok(Ok(Msg::Transferred(e, chain)))) => Some((e, chain)),
             _ => None,
         };
-        let Some(new_epoch) = new_epoch else {
+        let Some((new_epoch, prior)) = transferred else {
             drop(paused);
             guard.abort().await;
-            eprintln!(
+            tracing::info!(
                 "agent: the handoff of '{}' (epoch {}) was called off",
-                volume, epoch
+                volume,
+                epoch
             );
             return;
         };
+        // Taken over cleanly from the writer at `epoch`, and so from the
+        // ones it did (H-19).
+        let handed_from = DurabilityChain::after(epoch, &prior);
         let (lease, lost) = match take_lease(
             &self.leases,
             self.volumes.wake(),
@@ -286,7 +294,7 @@ impl PeerVolumes for Shared {
                 // writer change lost are still owed a failed flush (audit
                 // A2), and so are writes an earlier writer acknowledged that
                 // this proxy, idle since, never found out about (I-22).
-                if p.peer.owed_on_handoff(epoch) {
+                if p.peer.owed_on_handoff(&handed_from) {
                     p.export.io().poison();
                 }
                 g.set(Arc::new(LocalIo::new(w.fs.clone(), volume)));
@@ -311,7 +319,7 @@ impl PeerVolumes for Shared {
         let vol = Owned {
             lease,
             lost,
-            handed_from: Some(epoch),
+            handed_from,
             export,
             attach,
             attach_tried: Instant::now(),
@@ -334,7 +342,7 @@ impl PeerVolumes for Shared {
             refuse!("this node's writer went away meanwhile")
         }
         drop(paused);
-        println!("agent: took volume '{}' over (epoch {})", volume, new_epoch);
+        tracing::info!("agent: took volume '{}' over (epoch {})", volume, new_epoch);
         let _ = Msg::Done.send(&mut wr).await;
     }
 }
@@ -351,7 +359,7 @@ pub(crate) struct HandOff {
     pub addr: String,
     pub port: u16,
     pub name: DatasetName,
-    pub to: String,
+    pub to: crate::types::NodeId,
 }
 
 impl HandOff {
@@ -403,7 +411,7 @@ impl HandOff {
         let Some((vol, marker)) = volumes.begin_handoff(&name, w.wgen) else {
             return Err("not running here any more".into());
         };
-        println!("agent: handing volume '{}' to {}", name, to);
+        tracing::info!("agent: handing volume '{}' to {}", name, to);
         let started = std::time::Instant::now();
 
         // Stop serving it here: clients (the peer's proxy too) drain, then
@@ -419,7 +427,7 @@ impl HandOff {
         if attach.device().is_some()
             && let Err(e) = cx.attacher.detach(&name, transport).await
         {
-            eprintln!("agent: detaching '{}': {}", name, e);
+            tracing::warn!("agent: detaching '{}': {}", name, e);
         }
         // Lost on the way: let go without writing (cut short, the export
         // drains in the background), and the peer stops waiting.
@@ -433,7 +441,7 @@ impl HandOff {
             }};
         }
         match or_lost(export.close(), &lost, &writer_lost).await {
-            Some(Err(e)) => eprintln!("agent: unexporting '{}': {}", name, e),
+            Some(Err(e)) => tracing::warn!("agent: unexporting '{}': {}", name, e),
             Some(Ok(())) => {}
             None => gone!(),
         }
@@ -533,7 +541,9 @@ impl HandOff {
                 return Ok(());
             }
         };
-        let _ = Msg::Transferred(new_epoch).send(&mut wr).await;
+        let _ = Msg::Transferred(new_epoch, handed_from.clone())
+            .send(&mut wr)
+            .await;
         // The lease is theirs now: only a dead writer cuts the wait short.
         let done = tokio::select! {
             d = tokio::time::timeout(HANDOFF_TIMEOUT, read_line(&mut rd)) => Some(d),
@@ -558,9 +568,11 @@ impl HandOff {
             other => {
                 // Its lease is theirs either way: if they couldn't take it,
                 // they let go of it and it starts wherever it goes next.
-                eprintln!(
+                tracing::info!(
                     "agent: {} didn't confirm taking '{}' over: {:?}",
-                    to, name, other
+                    to,
+                    name,
+                    other
                 );
             }
         }

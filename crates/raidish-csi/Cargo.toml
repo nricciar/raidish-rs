@@ -6,12 +6,13 @@ description = "`raidish csi`: a Container Storage Interface driver serving RAIDi
 build = "build.rs"
 
 [dependencies]
+tracing = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
 raidish-cluster = { workspace = true }
 raidish-committer = { workspace = true }
-raidish-vm = { workspace = true }
+raidish-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "sync", "net", "fs", "process"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tonic = { workspace = true }

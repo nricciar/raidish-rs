@@ -25,6 +25,7 @@ pub mod cli;
 mod cli_ca;
 mod cli_pki;
 mod cli_vm;
+mod ui;
 pub(crate) use raidish_agent::node_facts;
 pub(crate) use raidish_agent::vm_check;
 pub(crate) use raidish_auth::net;

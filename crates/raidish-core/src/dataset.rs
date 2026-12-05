@@ -663,7 +663,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
             if let View::Writer(fs) = self.by_role()
                 && let Err(e) = fs.resolve_in_doubt(&vol).await
             {
-                eprintln!("dataset '{}': sync failed: {}", vol.name, e);
+                tracing::warn!("dataset '{}': sync failed: {}", vol.name, e);
                 first_err.get_or_insert(e);
                 continue;
             }
@@ -708,7 +708,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
             match result {
                 Ok(()) => clean.push(vol.name.clone()),
                 Err(e) => {
-                    eprintln!("dataset '{}': sync failed: {}", vol.name, e);
+                    tracing::warn!("dataset '{}': sync failed: {}", vol.name, e);
                     first_err.get_or_insert(e);
                 }
             }

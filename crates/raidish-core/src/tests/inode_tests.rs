@@ -176,3 +176,41 @@ async fn the_change_counter_goes_up_with_every_change() {
     fs.rename(Path::new("/f"), Path::new("/g")).await.unwrap();
     assert!(change(&fs.read_dnode(id).await.unwrap()) > f3, "renamed");
 }
+
+/// H-9: an object table record whose length prefix is past its end (up
+/// to u32::MAX, which would wrap a 32-bit add) is malformed, not a panic.
+#[test]
+fn h9_a_record_length_past_its_end_is_malformed() {
+    for len in [u32::MAX, u32::MAX - 3, 100] {
+        let mut buf = len.to_le_bytes().to_vec();
+        buf.extend_from_slice(&[0u8; 16]);
+        assert!(decode_leaf(&buf).is_err(), "{}", len);
+    }
+    let ok = encode_leaf(&[None, None]).unwrap();
+    assert_eq!(decode_leaf(&ok).unwrap().len(), DNODES_PER_LEAF as usize);
+}
+
+/// H-9: a rename whose destination is deeper than the cycle check walks is
+/// refused, not let through unchecked; one within it still moves.
+#[tokio::test]
+async fn h9_a_rename_too_deep_to_check_is_refused() {
+    let pool = TestPool::new().await;
+    let fs = pool.format().await;
+    let attrs = SetAttrs::default();
+    let moved = fs.mkdir(Path::new("/m")).await.unwrap();
+    let mut at = fs.root_dir();
+    let mut shallow = at;
+    for i in 0..=MAX_DIR_DEPTH {
+        at = fs
+            .create_at(at, "d", ObjType::Directory, &attrs, None)
+            .await
+            .unwrap();
+        if i == 10 {
+            shallow = at;
+        }
+    }
+    let root = fs.root_dir();
+    let e = fs.rename_at(root, "m", at, "m").await.unwrap_err();
+    assert!(e.to_string().contains("directories deep"), "{}", e);
+    assert_eq!(fs.rename_at(root, "m", shallow, "m").await.unwrap(), moved);
+}

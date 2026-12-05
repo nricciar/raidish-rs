@@ -262,7 +262,7 @@ impl<'a, D: PoolDevice, R: Mutable> FileWriter<'a, D, R> {
             let mut tx = fs.begin_tx().await;
             let tx = &mut tx;
             if let Err(e) = fs.commit_locked(tx).await {
-                eprintln!("file writer: committing released space: {}", e);
+                tracing::warn!("file writer: committing released space: {}", e);
             }
         }
     }

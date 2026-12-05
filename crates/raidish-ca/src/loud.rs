@@ -185,7 +185,7 @@ impl CaService {
             return;
         };
         let me = self.cluster().members.me;
-        let mine = Subject::node(&self.cluster().name);
+        let mine = Subject::node(self.cluster().members.me);
         let crl = Subject::Cluster;
         let Some(pki) = self.cluster().pki() else {
             return;
@@ -249,7 +249,7 @@ impl CaService {
 
     /// This node, as an event's subject.
     pub(crate) fn me_subject(&self) -> Subject {
-        Subject::node(&self.cluster().name)
+        Subject::node(self.cluster().members.me)
     }
 }
 
@@ -270,7 +270,7 @@ pub(crate) async fn announce(ca: std::sync::Weak<CaService>) {
     if ca.unsealed() {
         return;
     }
-    println!("ca: sealed: signing waits for an unsealed node (raidish ca unseal)");
+    tracing::info!("ca: sealed: signing waits for an unsealed node (raidish ca unseal)");
     let nodes = ca.ask_all().await;
     if nodes.iter().any(|n| n.unsealed) {
         return;
@@ -278,8 +278,8 @@ pub(crate) async fn announce(ca: std::sync::Weak<CaService>) {
     let all = nodes.iter().all(|n| n.reachable);
     let pki = ca.cluster().pki();
     match pki.and_then(|p| unsealed_none(&p, all, now_ms())) {
-        Some(w) => eprintln!("ca: WARNING: {}", w),
-        None => eprintln!(
+        Some(w) => tracing::warn!("ca: WARNING: {}", w),
+        None => tracing::warn!(
             "ca: WARNING: no {}node is unsealed: nothing is signed (joins, renewals, tokens) \
              until one is",
             if all { "" } else { "reachable " }

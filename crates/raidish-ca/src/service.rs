@@ -29,6 +29,9 @@ use zeroize::Zeroizing;
 pub struct CaError {
     pub status: u16,
     pub msg: String,
+    /// Refused because what it was made from changed meanwhile (a `409`):
+    /// made again from the CA as it is now, it may go through.
+    pub stale: bool,
 }
 
 impl CaError {
@@ -36,6 +39,14 @@ impl CaError {
         CaError {
             status,
             msg: msg.into(),
+            stale: false,
+        }
+    }
+    /// See [`CaError::stale`] (the field).
+    pub(crate) fn stale(msg: impl Into<String>) -> CaError {
+        CaError {
+            stale: true,
+            ..CaError::conflict(msg)
         }
     }
     pub(crate) fn bad(msg: impl Into<String>) -> CaError {
@@ -68,6 +79,31 @@ impl CaError {
 impl std::fmt::Display for CaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} ({})", self.msg, self.status)
+    }
+}
+
+impl std::error::Error for CaError {}
+
+impl From<pki::PkiRefusal> for CaError {
+    fn from(e: pki::PkiRefusal) -> Self {
+        match e {
+            pki::PkiRefusal::Invalid(m) => CaError::conflict(m),
+            pki::PkiRefusal::Stale(m) => CaError::stale(m),
+        }
+    }
+}
+
+/// Asking the cluster failed: `503` when it may go through later (another
+/// node may answer), `403` refused, `500` otherwise.
+impl From<raidish_cluster::ClusterError> for CaError {
+    fn from(e: raidish_cluster::ClusterError) -> Self {
+        use raidish_cluster::ClusterError as E;
+        let status = match &e {
+            _ if e.is_transient() => 503,
+            E::Forbidden(_) => 403,
+            _ => 500,
+        };
+        CaError::new(status, e.to_string())
     }
 }
 
@@ -220,7 +256,9 @@ impl CaService {
                     (Ok(text), Some(pki)) => {
                         match parse_dek(&text).and_then(|k| check_dek(&pki, &k).map(|_| k)) {
                             Ok(k) => {
-                                println!("ca: unsealed (one-shot key from `ca init`, now removed)");
+                                tracing::info!(
+                                    "ca: unsealed (one-shot key from `ca init`, now removed)"
+                                );
                                 dek = Some((k, pki.seal.epoch, "unseal-once"));
                             }
                             Err(e) => warnings.push(format!("{}: {}", once.display(), e)),
@@ -235,7 +273,7 @@ impl CaService {
             }
         }
         for w in &warnings {
-            eprintln!("ca: WARNING: {}", w);
+            tracing::warn!("ca: WARNING: {}", w);
         }
         let is_staged = staged.is_some();
         let ca = Arc::new(CaService {
@@ -290,7 +328,7 @@ impl CaService {
         crate::crl::start(&ca);
         crate::renew::start(&ca);
         if is_staged {
-            println!(
+            tracing::info!(
                 "ca: staged by `ca init`: answering joins from {} until the cluster's first quorum",
                 staged_path.display()
             );
@@ -326,8 +364,7 @@ impl CaService {
         let state = self
             .cluster
             .linearizable_state(Duration::from_secs(5))
-            .await
-            .map_err(CaError::unavailable)?;
+            .await?;
         state.pki.ok_or_else(CaError::no_ca)
     }
 
@@ -407,7 +444,7 @@ impl CaService {
             Some((k, e, _)) if *e == pki.seal.epoch => Ok(k.clone()),
             Some((_, e, _)) if *e < pki.seal.epoch => {
                 *held = None;
-                println!(
+                tracing::info!(
                     "ca: sealed (the CA was sealed: seal epoch {})",
                     pki.seal.epoch
                 );
@@ -485,7 +522,7 @@ impl CaService {
             let mut staged = self.staged.lock().await;
             if let Some(s) = staged.as_mut() {
                 let mut next = Some(Arc::new(s.clone()));
-                pki::apply(&mut next, &op, now_ms(), &X509Checker).map_err(CaError::conflict)?;
+                pki::apply(&mut next, &op, now_ms(), &X509Checker)?;
                 let next = (*next.unwrap()).clone();
                 write_staged(self.cluster.data_dir(), &next).map_err(CaError::internal)?;
                 *s = next;
@@ -501,13 +538,14 @@ impl CaService {
                     .linearizable_state(Duration::from_secs(5))
                     .await
                 {
-                    eprintln!("ca: recorded, but not applied here yet: {}", e);
+                    tracing::warn!("ca: recorded, but not applied here yet: {}", e);
                 }
                 Ok(())
             }
             Ok(Response::Refused(e)) => Err(CaError::conflict(e)),
+            Ok(Response::Stale(e)) => Err(CaError::stale(e)),
             Ok(other) => Err(CaError::internal(format!("unexpected answer {:?}", other))),
-            Err(e) => Err(CaError::unavailable(e)),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -635,9 +673,11 @@ impl CaService {
             issued_cert(&signer, &identity, &issued, None),
         )
         .await?;
-        println!(
+        tracing::info!(
             "ca: {} joined as '{}' (certificate {})",
-            req.member, identity.cn, issued.serial
+            req.member,
+            identity.cn,
+            issued.serial
         );
         Ok(answer(&pki, &signer, issued))
     }
@@ -776,9 +816,12 @@ impl CaService {
             Some(facts.serial.clone()),
         )
         .await?;
-        println!(
+        tracing::info!(
             "ca: renewed '{}' ({}): {} → {}",
-            identity.cn, profile, facts.serial, issued.serial
+            identity.cn,
+            profile,
+            facts.serial,
+            issued.serial
         );
         Ok(answer(&pki, &signer, issued))
     }
@@ -844,9 +887,12 @@ impl CaService {
             self.life_s(identity.profile),
         )?;
         self.record(&pki, &signer, &identity, &issued, None).await?;
-        println!(
+        tracing::info!(
             "ca: {} issued a {} certificate for '{}' ({})",
-            admin.name, req.profile, identity.cn, issued.serial
+            admin.name,
+            req.profile,
+            identity.cn,
+            issued.serial
         );
         Ok(answer(&pki, &signer, issued))
     }
@@ -908,7 +954,7 @@ impl CaService {
             },
         )
         .await?;
-        println!(
+        tracing::info!(
             "ca: {} made join token {} for {}{}",
             admin.name,
             token.id,
@@ -1117,7 +1163,7 @@ async fn hand_over(ca: std::sync::Weak<CaService>) {
                     committed.anchor.fingerprint,
                     path.display()
                 );
-                eprintln!("ca: WARNING: {}", w);
+                tracing::warn!("ca: WARNING: {}", w);
                 ca.warnings.lock().push(w);
             }
             *staged = None;
@@ -1135,19 +1181,19 @@ async fn hand_over(ca: std::sync::Weak<CaService>) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 if let Err(e) = std::fs::remove_file(&path) {
-                    eprintln!("ca: removing {}: {}", path.display(), e);
+                    tracing::warn!("ca: removing {}: {}", path.display(), e);
                 }
                 *staged = None;
-                println!(
+                tracing::info!(
                     "ca: the CA is in the cluster now (root {})",
                     state.anchor.fingerprint
                 );
                 return;
             }
             // Another node's went in first, say: the next round sees it.
-            Ok(Response::Refused(e)) => eprintln!("ca: bootstrap refused: {}", e),
-            Ok(other) => eprintln!("ca: bootstrap: unexpected answer {:?}", other),
-            Err(e) => eprintln!("ca: bootstrap: {} (retrying)", e),
+            Ok(Response::Refused(e)) => tracing::warn!("ca: bootstrap refused: {}", e),
+            Ok(other) => tracing::info!("ca: bootstrap: unexpected answer {:?}", other),
+            Err(e) => tracing::warn!("ca: bootstrap: {} (retrying)", e),
         }
         drop(staged);
         tokio::time::sleep(Duration::from_secs(2)).await;

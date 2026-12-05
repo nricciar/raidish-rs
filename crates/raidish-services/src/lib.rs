@@ -11,7 +11,7 @@ pub(crate) use raidish_core::test_util;
 pub(crate) use raidish_core::{btree, dataset, disk, fs, inode, kv, service_tree, vdev};
 pub(crate) use raidish_etcd as etcd;
 pub(crate) use raidish_types::types;
-pub(crate) use raidish_vm::xml;
+pub(crate) use raidish_util::xml;
 
 pub mod frontend;
 pub mod s3;

@@ -483,7 +483,7 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
                 None => self.delete_dataset(name).await,
             };
             if let Err(u) = undo {
-                eprintln!("recv {}: undoing a failed receive: {}", name, u);
+                tracing::warn!("recv {}: undoing a failed receive: {}", name, u);
             }
             self.close_dataset(name);
             return Err(e);

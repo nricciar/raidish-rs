@@ -1,5 +1,6 @@
 //! `raidish vm ...`: VMs through any `listen` node's API (see `crate::vms_api`).
 
+use crate::types::NodeId;
 use crate::vms_api::VmView;
 use clap::Subcommand;
 use std::time::Duration;
@@ -39,7 +40,7 @@ pub enum VmCommands {
     /// else shut down here and started there (`vm check` says which).
     Move {
         name: crate::types::VmName,
-        node: String,
+        node: NodeId,
         /// Refuse unless it can move live.
         #[arg(long)]
         live: bool,
@@ -48,7 +49,7 @@ pub enum VmCommands {
     /// or not at all, and why (every other node, or just `node`).
     Check {
         name: crate::types::VmName,
-        node: Option<String>,
+        node: Option<NodeId>,
     },
     /// A CPU every node (or each of `--nodes`) can give a guest, to paste
     /// into a domain's XML so it can move live between them.
@@ -64,7 +65,7 @@ pub enum VmCommands {
 pub enum NodeCommands {
     /// What each node is (host, CPU, libvirt) and whether the others reach
     /// its libvirt over TLS: what live migration needs, and what's wrong.
-    Facts { node: Option<String> },
+    Facts { node: Option<NodeId> },
 }
 
 struct Api {
@@ -78,28 +79,10 @@ impl Api {
         &self,
         req: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, String> {
-        use crate::net::{Answer, try_each};
-        let eps = self.endpoints.iter().map(|e| e.trim_end_matches('/'));
-        try_each(eps, |ep| {
-            let sent = req(&self.http, ep).send();
-            async move {
-                match sent.await {
-                    Ok(r) if r.status().is_success() => Answer::Got(r),
-                    // The caller's mistake: every node would say so.
-                    Ok(r) if r.status().is_client_error() => {
-                        let s = r.status();
-                        Answer::Refused(format!("{}: {}", s, r.text().await.unwrap_or_default()))
-                    }
-                    Ok(r) => {
-                        let s = r.status();
-                        Answer::Unreachable(format!("{} {}", s, r.text().await.unwrap_or_default()))
-                    }
-                    Err(e) => Answer::Unreachable(e.to_string()),
-                }
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())
+        crate::net::ClusterHttp::new(self.http.clone(), &self.endpoints)
+            .response(req)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -167,7 +150,7 @@ pub async fn run(command: &VmCommands, endpoints: Vec<String>) -> Result<(), Str
             let view: crate::vms_api::CheckView = api
                 .send(|c, b| {
                     c.post(format!("{}/api/v1/vms/{}/move", b, name))
-                        .json(&serde_json::json!({ "node": node, "live": live }))
+                        .json(&serde_json::json!({ "node": node.name(), "live": live }))
                 })
                 .await?
                 .json()
@@ -287,7 +270,7 @@ pub async fn run_node(command: &NodeCommands, endpoints: Vec<String>) -> Result<
                 }
             }
             for (name, f) in &view.nodes {
-                if node.as_ref().is_some_and(|n| n != name) {
+                if node.is_some_and(|n| n != *name) {
                     continue;
                 }
                 print_facts(f, &view);
@@ -377,7 +360,7 @@ fn print_facts(f: &crate::node_facts::NodeFacts, view: &crate::vms_api::FactsVie
         }
     }
     // Its libvirt TLS, as the others reach it.
-    let seen: Vec<(&String, &crate::node_facts::PeerFacts)> = view
+    let seen: Vec<(&NodeId, &crate::node_facts::PeerFacts)> = view
         .nodes
         .iter()
         .filter(|(n, _)| *n != &f.node)
@@ -446,7 +429,7 @@ fn print_vms(vms: &[VmView]) {
             "{:<16} {:<8} {:<10} {:<12} {:>5} {:>8}  {}{}",
             v.spec.name,
             if v.want_running { "running" } else { "stopped" },
-            v.node.as_deref().unwrap_or("-"),
+            v.node.map_or_else(|| "-".into(), |n| n.name()),
             state,
             v.vcpus.map_or("-".into(), |n| n.to_string()),
             v.memory.map_or("-".into(), |m| format!("{}M", m.mib())),

@@ -7,7 +7,8 @@ resolver = "3"
 [workspace.dependencies]
 raidish-types = { path = "crates/raidish-types" }
 raidish-core = { path = "crates/raidish-core" }
-raidish-auth = { path = "crates/raidish-auth" }
+# Without its `http` feature (axum, reqwest) unless a crate asks for it.
+raidish-auth = { path = "crates/raidish-auth", default-features = false }
 raidish-vm = { path = "crates/raidish-vm" }
 raidish-cluster = { path = "crates/raidish-cluster" }
 raidish-committer = { path = "crates/raidish-committer" }
@@ -19,8 +20,11 @@ raidish-services = { path = "crates/raidish-services" }
 raidish-agent = { path = "crates/raidish-agent" }
 raidish-ca = { path = "crates/raidish-ca" }
 raidish-http = { path = "crates/raidish-http" }
+raidish-util = { path = "crates/raidish-util" }
 reed-solomon-simd = "3.1.0"
 tokio = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 parking_lot = "0.12"
 futures-util = "0.3"
 futures = "0.3"
@@ -99,8 +103,9 @@ path = "src/main.rs"
 raidish-http = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
 raidish-vm = { workspace = true }
+raidish-util = { workspace = true }
 raidish-cluster = { workspace = true }
 raidish-committer = { workspace = true }
 raidish-csi = { workspace = true }
@@ -116,7 +121,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 reqwest = { workspace = true, features = ["json", "rustls-tls-manual-roots", "stream"] }
 rustls = { workspace = true, features = ["std", "tls12", "ring", "logging"] }
 clap = { workspace = true, features = ["derive", "color", "env"] }
+term_size = { workspace = true }
 libc = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 zeroize = { workspace = true }
 
 # H-28: an arithmetic overflow is a bug wherever it happens; in a release

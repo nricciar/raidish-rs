@@ -513,7 +513,7 @@ async fn init_join_hand_over_and_refusals() {
     let seal = LeaseOp::Pki(PkiOp::Seal {
         remove_slots: vec![],
     });
-    let r: Result<Response, String> = reqwest::Client::new()
+    let r: Result<Response, raidish_cluster::ClusterError> = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{}/api/v1/cluster/lease", raft[0]))
         .json(&seal)
         .send()
@@ -522,8 +522,11 @@ async fn init_join_hand_over_and_refusals() {
         .json()
         .await
         .unwrap();
-    assert!(r.unwrap_err().contains("/api/v1/pki"));
-    let r: Result<Response, String> = admin
+    match r {
+        Err(raidish_cluster::ClusterError::Forbidden(m)) => assert!(m.contains("/api/v1/pki")),
+        other => panic!("{:?}", other),
+    }
+    let r: Result<Response, raidish_cluster::ClusterError> = admin
         .post(format!("{}/api/v1/cluster/lease?forwarded=true", n0.url))
         .json(&seal)
         .send()
@@ -532,7 +535,11 @@ async fn init_join_hand_over_and_refusals() {
         .json()
         .await
         .unwrap();
-    assert!(r.is_err());
+    assert!(
+        matches!(r, Err(raidish_cluster::ClusterError::Forbidden(_))),
+        "{:?}",
+        r
+    );
     assert_eq!(n0.cluster.pki().unwrap().seal.epoch, 0);
 
     // ---- --replace: the member's old certificate is revoked with the join ----
@@ -1785,7 +1792,7 @@ async fn a_sealed_cluster_says_so_and_warns_once() {
     assert_eq!(w.len(), 1, "{:?}", s.warnings);
     assert!(w[0].contains("node-0's certificate") && w[0].contains("node-2's certificate"));
     for n in &up.nodes {
-        let me = Subject::node(&n.cluster.name);
+        let me = Subject::node(n.cluster.members.me);
         assert!(
             wait_for(10, || n.events.of(EventKind::CaUnsealedNone).len() == 1).await,
             "{}: {:?}",
@@ -2664,4 +2671,28 @@ async fn h20_for_admin_refuses_revoked_cert_token_and_token_signer() {
     for n in &up.nodes {
         n.stop().await;
     }
+}
+
+/// H-31: a CA refusal says whether it's stale (made from a CA that changed
+/// since: the rekey loop makes it again) by its type, not its wording; a
+/// failure to ask the cluster is a 503 only when another try may work.
+#[test]
+fn h31_ca_errors_say_stale_and_unavailable_by_type() {
+    use crate::service::CaError;
+    use raidish_cluster::ClusterError;
+    use raidish_types::pki::PkiRefusal;
+    let e = CaError::from(PkiRefusal::Stale("the issuers changed".into()));
+    assert!(e.stale && e.status == 409, "{:?}", e);
+    // The same words, refused for good: not retried.
+    let e = CaError::from(PkiRefusal::Invalid("make it again".into()));
+    assert!(!e.stale && e.status == 409, "{:?}", e);
+    assert_eq!(CaError::from(ClusterError::NoLeader).status, 503);
+    assert_eq!(
+        CaError::from(ClusterError::Forbidden("no".into())).status,
+        403
+    );
+    assert_eq!(
+        CaError::from(ClusterError::Raft("fatal".into())).status,
+        500
+    );
 }

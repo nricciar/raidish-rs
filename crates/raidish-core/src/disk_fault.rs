@@ -59,6 +59,14 @@ impl FaultError {
     }
 }
 
+impl std::fmt::Display for FaultError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "injected fault: {}", self.to_error())
+    }
+}
+
+impl std::error::Error for FaultError {}
+
 /// What happens to every operation on a disk while it is offline.
 const OFFLINE: FaultError = FaultError::Disconnected;
 

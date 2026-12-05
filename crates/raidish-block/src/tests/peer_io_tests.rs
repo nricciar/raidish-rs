@@ -21,8 +21,8 @@ struct Writer {
     /// The volume's export (None: taken down).
     held: parking_lot::Mutex<Option<crate::export::ExportHandle>>,
     epoch: AtomicU64,
-    /// The epoch it took the volume over from cleanly (0: none).
-    from: AtomicU64,
+    /// The epochs it descends from by clean handoffs.
+    from: parking_lot::Mutex<DurabilityChain>,
 }
 
 #[async_trait]
@@ -35,7 +35,7 @@ impl PeerVolumes for Writer {
         self.nbd
             .peer_export(volume)
             .map(|e| PeerExport {
-                from: Epoch::from_raw(self.from.load(Ordering::SeqCst)),
+                from: self.from.lock().clone(),
                 ..e
             })
             .ok_or_else(|| format!("{} isn't exported here", volume))
@@ -81,7 +81,7 @@ async fn setup_with(conns: Option<Arc<crate::http::Connections>>) -> Setup {
         nbd,
         held,
         epoch: AtomicU64::new(7),
-        from: AtomicU64::new(0),
+        from: Default::default(),
     });
     let fixture = crate::testing::Pki::new(vec![]);
     let acceptor = TlsAcceptor::from(Arc::new(fixture.tls.server_config(true, &[]).unwrap()));
@@ -335,9 +335,9 @@ async fn a_flush_after_an_unclean_writer_change_fails() {
     let e = epoch(7);
     let p = Arc::new(s.proxy(e.clone()));
     // The writer changes with this write unflushed.
-    let change = |s: &Setup, to: u64, from: u64| {
+    let change = |s: &Setup, to: u64, from: &[u64]| {
         s.writer.epoch.store(to, Ordering::SeqCst);
-        s.writer.from.store(from, Ordering::SeqCst);
+        *s.writer.from.lock() = chain(from);
         e.store(to, Ordering::SeqCst);
     };
     let reconnect = async |s: &Setup| {
@@ -351,7 +351,7 @@ async fn a_flush_after_an_unclean_writer_change_fails() {
     p.write(0, &[1u8; 4096]).await.unwrap();
     assert!(p.unflushed());
     reconnect(&s).await;
-    change(&s, 8, 0); // a crash: the new writer started afresh
+    change(&s, 8, &[]); // a crash: the new writer started afresh
     let r = p.flush().await;
     assert!(matches!(r, Err(FileSystemError::Unavailable(_))), "{:?}", r);
     // Reported once; from here on, flushes cover what's written.
@@ -360,7 +360,7 @@ async fn a_flush_after_an_unclean_writer_change_fails() {
 
     p.write(0, &[2u8; 4096]).await.unwrap();
     reconnect(&s).await;
-    change(&s, 9, 8); // a clean handoff from the writer at 8
+    change(&s, 9, &[8]); // a clean handoff from the writer at 8
     p.flush().await.unwrap();
 
     // The same writer reconnected: nothing is lost.
@@ -373,7 +373,7 @@ async fn a_flush_after_an_unclean_writer_change_fails() {
     // or `lost` (clean) must still see it (audit A2).
     p.write(0, &[4u8; 4096]).await.unwrap();
     reconnect(&s).await;
-    change(&s, 10, 0);
+    change(&s, 10, &[]);
     let mut buf = [0u8; 4096];
     p.read(0, &mut buf).await.unwrap();
     assert!(p.lost());
@@ -399,7 +399,7 @@ async fn a_sync_leaves_lost_writes_for_the_next_flush() {
     s.writer.export_again().await;
     // A crash: the new writer started afresh, with that write unflushed.
     s.writer.epoch.store(8, Ordering::SeqCst);
-    s.writer.from.store(0, Ordering::SeqCst);
+    *s.writer.from.lock() = DurabilityChain::default();
     e.store(8, Ordering::SeqCst);
     let mut buf = [0u8; 4096];
     p.read(0, &mut buf).await.unwrap();
@@ -426,11 +426,11 @@ async fn a_handoff_from_another_writer_owes_an_idle_proxys_writes() {
     // The writer at 7 crashes; one at 8 takes the volume and hands it to
     // this node cleanly, the proxy idle all along.
     assert!(
-        p.owed_on_handoff(Epoch::from_raw(8)),
+        p.owed_on_handoff(&chain(&[8])),
         "writes acknowledged at 7, handed off by 8"
     );
     assert!(
-        !p.owed_on_handoff(Epoch::from_raw(7)),
+        !p.owed_on_handoff(&chain(&[7])),
         "the writer that acknowledged them handed them off"
     );
 }
@@ -507,7 +507,7 @@ impl PeerVolumes for GatedVolumes {
             size: 16 * MB,
             io: self.io.clone(),
             session: self.life.join().unwrap(),
-            from: Epoch::NONE,
+            from: Default::default(),
         })
     }
 }
@@ -678,4 +678,77 @@ async fn an_admit_dropped_while_waiting_leaves_the_fence_up() {
     tokio::time::timeout(wait, fences.admit("peer", &vol))
         .await
         .expect("admitted once the old requests are done");
+}
+
+/// A chain of clean handoffs from the writers at `epochs`, newest first.
+fn chain(epochs: &[u64]) -> DurabilityChain {
+    epochs
+        .iter()
+        .rev()
+        .fold(DurabilityChain::default(), |c, e| {
+            DurabilityChain::after(Epoch::from_raw(*e), &c)
+        })
+}
+
+/// H-19: the writers a volume's writer descends from by clean handoffs are
+/// a chain, not one hop: an idle proxy whose writes the writer at 7
+/// acknowledged, handed 7 → 8 → 9 cleanly while it never reconnected, used
+/// to fail its next flush (the writer at 9 named only 8). Writes from a
+/// writer outside the chain (or fallen off its end) are still lost.
+#[tokio::test]
+async fn an_idle_proxy_trusts_every_clean_hop_back() {
+    let s = setup().await;
+    let e = epoch(7);
+    let p = Arc::new(s.proxy(e.clone()));
+    p.write(0, &[1u8; 4096]).await.unwrap();
+    assert!(p.owed_on_handoff(&chain(&[8])), "one hop: 8 never had them");
+    assert!(!p.owed_on_handoff(&chain(&[8, 7])), "7 → 8 was clean too");
+
+    // The proxy reconnects only once 9 writes it, two clean hops on.
+    tokio::time::timeout(Duration::from_secs(5), s.writer.unexport())
+        .await
+        .unwrap()
+        .unwrap();
+    s.writer.export_again().await;
+    s.writer.epoch.store(9, Ordering::SeqCst);
+    *s.writer.from.lock() = chain(&[8, 7]);
+    e.store(9, Ordering::SeqCst);
+    p.flush().await.unwrap();
+    assert!(!p.unflushed() && !p.lost());
+
+    // A crash at 9; 10 starts afresh and hands to 11: 9's writes are lost.
+    p.write(0, &[2u8; 4096]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), s.writer.unexport())
+        .await
+        .unwrap()
+        .unwrap();
+    s.writer.export_again().await;
+    s.writer.epoch.store(11, Ordering::SeqCst);
+    *s.writer.from.lock() = chain(&[10]);
+    e.store(11, Ordering::SeqCst);
+    assert!(p.flush().await.is_err());
+}
+
+/// H-19: the chain on the wire, and its bound: the newest hops are kept,
+/// the oldest dropped (writes that far back count as lost, which fails
+/// safe); `0` is none, as the one-hop wire said it.
+#[test]
+fn durability_chains_are_bounded_and_round_trip() {
+    let none: DurabilityChain = "0".parse().unwrap();
+    assert!(none.is_empty() && none.to_string() == "0");
+    assert!(!none.contains(Epoch::NONE));
+    let one: DurabilityChain = "8".parse().unwrap();
+    assert_eq!(one, chain(&[8]));
+    let c = chain(&[9, 8, 7]);
+    assert_eq!(c.to_string(), "9,8,7");
+    assert_eq!(c.to_string().parse::<DurabilityChain>().unwrap(), c);
+    assert!("9,x".parse::<DurabilityChain>().is_err());
+    let long: Vec<u64> = (1..=20).rev().collect();
+    let long = chain(&long);
+    assert_eq!(long.epochs().len(), DurabilityChain::MAX);
+    assert!(long.contains(Epoch::from_raw(20)) && long.contains(Epoch::from_raw(13)));
+    assert!(
+        !long.contains(Epoch::from_raw(12)),
+        "the oldest hops go first"
+    );
 }

@@ -51,7 +51,10 @@ fn verdicts_and_events_read_back_as_sent() {
         (e.seq, e.level, e.kind),
         (3, Level::Warn, EventKind::VolumeLost)
     );
-    assert_eq!(e.subject, Subject::volume("db"));
+    assert_eq!(
+        e.subject,
+        Subject::volume(&crate::types::DatasetName::from_static("db"))
+    );
     assert_eq!(e.by, None);
     let back = serde_json::to_value(&e).unwrap();
     assert_eq!(back["subject"], "volume/db");

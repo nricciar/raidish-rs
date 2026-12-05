@@ -34,6 +34,17 @@ impl fmt::Display for RaidZError {
     }
 }
 
+impl std::error::Error for RaidZError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RaidZError::DiskError(e) => Some(e),
+            RaidZError::ReedSolomonError(e) => Some(e),
+            RaidZError::SerializationError(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 impl From<DiskError> for RaidZError {
     fn from(error: DiskError) -> Self {
         RaidZError::DiskError(error)
@@ -166,7 +177,7 @@ impl Vdev for RaidZ {
                     if traced {
                         let t = std::time::Instant::now();
                         let r = self.disks.flush_disk(d).await;
-                        eprintln!(
+                        tracing::info!(
                             "trace disk.flush d{} {:.2}ms",
                             d,
                             t.elapsed().as_secs_f64() * 1e3
@@ -702,7 +713,7 @@ impl RaidZ {
         }
         let failures = results.iter().filter(|r| r.is_err()).count();
         if failures > 0 {
-            eprintln!(
+            tracing::warn!(
                 "WARN: {} disk(s) failed writing stripes {}..{}",
                 failures,
                 first_stripe,

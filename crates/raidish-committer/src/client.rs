@@ -134,7 +134,7 @@ impl CommitClient {
                         return Err(CommitError::Retry(m));
                     }
                     if n == 1 || n % 20 == 0 {
-                        eprintln!("committer unavailable (will retry): {}", m);
+                        tracing::info!("committer unavailable (will retry): {}", m);
                     }
                     tokio::time::sleep(ROUND_BACKOFF).await;
                 }
@@ -249,6 +249,18 @@ impl PoolAdmin for CommitClient {
         self.once(reqwest::Method::GET, &path, None::<&()>).await
     }
 
+    async fn volumes_with_snapshots(
+        &self,
+    ) -> Result<Vec<(VolumeInfo, Vec<SnapshotInfo>)>, CommitError> {
+        self.call(
+            reqwest::Method::GET,
+            "/api/v1/pool/volume_snapshots",
+            None::<&()>,
+            Some(10),
+        )
+        .await
+    }
+
     async fn volumes(&self) -> Result<Vec<VolumeInfo>, CommitError> {
         self.call(
             reqwest::Method::GET,
@@ -298,9 +310,7 @@ impl PoolAdmin for CommitClient {
     }
 
     /// What each node last reported about itself (`crate::node_facts`).
-    async fn node_facts(
-        &self,
-    ) -> Result<std::collections::BTreeMap<String, crate::api_types::NodeFacts>, CommitError> {
+    async fn node_facts(&self) -> Result<crate::api_types::NodesFacts, CommitError> {
         self.call(
             reqwest::Method::GET,
             "/api/v1/pool/nodes/facts",

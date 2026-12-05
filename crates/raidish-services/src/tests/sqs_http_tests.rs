@@ -36,7 +36,7 @@ async fn server(pool: &TestPool) -> Sqs {
                 port: None,
                 created_ms: 1,
                 owner: Some(Owner {
-                    node: "n1".into(),
+                    node: crate::types::NodeId::from_raw(1),
                     addr: "127.0.0.1".into(),
                 }),
             },

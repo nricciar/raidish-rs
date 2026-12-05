@@ -2,15 +2,19 @@
 //! saw, pruning; the committer's diff of the cluster state; a node's sink.
 
 use super::*;
-use crate::cluster::state::{ClusterState, Lease};
+use crate::cluster::state::{ClusterStateView, Lease};
 use crate::test_util::TestPool;
 use crate::test_util::ds;
 use crate::types::{Epoch, ep};
 
+fn nid(node: &str) -> crate::types::NodeId {
+    node.parse().unwrap()
+}
+
 fn ev(node: &str, msg: &str) -> NewEvent {
     NewEvent {
         ts_ms: crate::fs::now_ms(),
-        node: node.into(),
+        node: nid(node),
         level: Level::Info,
         kind: EventKind::NodeUp,
         subject: Subject::Pool,
@@ -32,7 +36,7 @@ async fn append_read_and_reopen() {
         assert_eq!(log.read(&EventQuery::default()).await.unwrap().next, 1);
         let seqs = log
             .append(
-                (0..10).map(|i| ev("n1", &format!("e{}", i))).collect(),
+                (0..10).map(|i| ev("node-1", &format!("e{}", i))).collect(),
                 None,
             )
             .await
@@ -44,7 +48,7 @@ async fn append_read_and_reopen() {
             leader: Some(crate::types::NodeId::from_raw(1)),
             ..Default::default()
         };
-        log.append(vec![ev("n2", "e10")], Some(&seen))
+        log.append(vec![ev("node-2", "e10")], Some(&seen))
             .await
             .unwrap();
     }
@@ -65,7 +69,7 @@ async fn append_read_and_reopen() {
         .unwrap();
     assert_eq!(msgs(&p), vec!["e8", "e9", "e10"]);
     assert_eq!((p.next, p.first), (12, 1));
-    assert_eq!(p.events[2].event.node, "n2");
+    assert_eq!(p.events[2].event.node, nid("node-2"));
     // Older ones, a page before.
     let p = log
         .read(&EventQuery {
@@ -83,7 +87,7 @@ async fn append_read_and_reopen() {
         ..Default::default()
     };
     assert!(log.read(&q).await.unwrap().events.is_empty());
-    log.append(vec![ev("n1", "e11")], None).await.unwrap();
+    log.append(vec![ev("node-1", "e11")], None).await.unwrap();
     assert_eq!(msgs(&log.read(&q).await.unwrap()), vec!["e11"]);
     let report = fs.fsck().await.unwrap();
     assert!(report.is_clean(), "{}", report);
@@ -94,11 +98,11 @@ async fn old_events_go() {
     let pool = TestPool::new().await;
     let fs = Arc::new(pool.format().await);
     let log = EventLog::open(fs).await.unwrap();
-    let mut old = ev("n1", "ancient");
+    let mut old = ev("node-1", "ancient");
     old.ts_ms -= MAX_AGE_MS + 1000;
     log.append(vec![old.clone(), old], None).await.unwrap();
     // Each append prunes: the two old ones go, the new one stays.
-    log.append(vec![ev("n1", "new")], None).await.unwrap();
+    log.append(vec![ev("node-1", "new")], None).await.unwrap();
     let p = log.read(&EventQuery::default()).await.unwrap();
     assert_eq!(msgs(&p), vec!["new"]);
     assert_eq!((p.first, p.next), (3, 4));
@@ -107,7 +111,7 @@ async fn old_events_go() {
 fn lease(owner_node: &str, epoch: Epoch, live: bool, released: bool) -> Lease {
     Lease {
         owner: format!("id-{}", owner_node),
-        holder: crate::types::Holder::new(crate::types::HolderRole::Agent, Some(owner_node))
+        holder: crate::types::Holder::new(crate::types::HolderRole::Agent, Some(nid(owner_node)))
             .with_addr(format!("{}:1", owner_node)),
         epoch,
         expires_ms: if live { 2_000 } else { 500 },
@@ -115,8 +119,8 @@ fn lease(owner_node: &str, epoch: Epoch, live: bool, released: bool) -> Lease {
     }
 }
 
-fn state(leases: &[(&str, Lease)]) -> ClusterState {
-    ClusterState {
+fn state(leases: &[(&str, Lease)]) -> ClusterStateView {
+    ClusterStateView {
         leases: leases
             .iter()
             .map(|(r, l)| (crate::types::res(r), l.clone()))
@@ -129,7 +133,7 @@ const NOW: u64 = 1_000;
 
 fn me(node: &str, epoch: Epoch) -> Held {
     Held {
-        node: node.into(),
+        node: nid(node),
         epoch,
     }
 }
@@ -144,8 +148,8 @@ fn label(_: &str) -> Option<DatasetFormat> {
 
 #[test]
 fn a_new_log_starts_without_replaying_the_cluster() {
-    let s = state(&[("node/a", lease("a", ep(1), true, false))]);
-    let new = observe(&s, NOW, me("a", ep(5)), None);
+    let s = state(&[("node/node-0", lease("node-0", ep(1), true, false))]);
+    let new = observe(&s, NOW, me("node-0", ep(5)), None);
     assert_eq!(
         kinds(&diff(None, &new, &s, &label)),
         vec![(EventKind::EventsStarted, "pool".to_string())]
@@ -155,33 +159,33 @@ fn a_new_log_starts_without_replaying_the_cluster() {
 #[test]
 fn nodes_and_datasets_coming_and_going() {
     let s0 = state(&[
-        ("node/a", lease("a", ep(1), true, false)),
-        ("node/b", lease("b", ep(2), true, false)),
-        ("node/c", lease("c", ep(3), true, false)),
-        ("ds/v1", lease("b", ep(4), true, false)),
-        ("ds/v2", lease("c", ep(5), true, false)),
+        ("node/node-0", lease("node-0", ep(1), true, false)),
+        ("node/node-1", lease("node-1", ep(2), true, false)),
+        ("node/node-2", lease("node-2", ep(3), true, false)),
+        ("ds/v1", lease("node-1", ep(4), true, false)),
+        ("ds/v2", lease("node-2", ep(5), true, false)),
     ]);
     let o0 = observe(
         &s0,
         NOW,
-        me("a", ep(9)),
+        me("node-0", ep(9)),
         Some(crate::types::NodeId::from_raw(1)),
     );
-    assert_eq!(o0.datasets["v1"], me("b", ep(4)));
+    assert_eq!(o0.datasets["v1"], me("node-1", ep(4)));
     // b went quiet (and v1 with it); c shut down cleanly (and let go of
     // v2: its agent says so); d is new; a restarted.
     let s1 = state(&[
-        ("node/a", lease("a", ep(6), true, false)),
-        ("node/b", lease("b", ep(2), false, false)),
-        ("node/c", lease("c", ep(3), false, true)),
-        ("node/d", lease("d", ep(7), true, false)),
-        ("ds/v1", lease("b", ep(4), false, false)),
-        ("ds/v2", lease("c", ep(5), false, true)),
+        ("node/node-0", lease("node-0", ep(6), true, false)),
+        ("node/node-1", lease("node-1", ep(2), false, false)),
+        ("node/node-2", lease("node-2", ep(3), false, true)),
+        ("node/node-3", lease("node-3", ep(7), true, false)),
+        ("ds/v1", lease("node-1", ep(4), false, false)),
+        ("ds/v2", lease("node-2", ep(5), false, true)),
     ]);
     let o1 = observe(
         &s1,
         NOW,
-        me("a", ep(9)),
+        me("node-0", ep(9)),
         Some(crate::types::NodeId::from_raw(4)),
     );
     let mut got = kinds(&diff(Some(&o0), &o1, &s1, &label));
@@ -190,10 +194,10 @@ fn nodes_and_datasets_coming_and_going() {
         got,
         vec![
             (EventKind::DatasetLost, "volume/v1".to_string()),
-            (EventKind::NodeDown, "node/b".to_string()),
-            (EventKind::NodeLeft, "node/c".to_string()),
-            (EventKind::NodeRestarted, "node/a".to_string()),
-            (EventKind::NodeUp, "node/d".to_string()),
+            (EventKind::NodeDown, "node/node-1".to_string()),
+            (EventKind::NodeLeft, "node/node-2".to_string()),
+            (EventKind::NodeRestarted, "node/node-0".to_string()),
+            (EventKind::NodeUp, "node/node-3".to_string()),
             (EventKind::RaftLeader, "cluster".to_string()),
         ]
     );
@@ -201,97 +205,97 @@ fn nodes_and_datasets_coming_and_going() {
     assert!(diff(Some(&o1), &o1, &s1, &label).is_empty());
     // b comes back.
     let s2 = state(&[
-        ("node/a", lease("a", ep(6), true, false)),
-        ("node/b", lease("b", ep(8), true, false)),
-        ("node/c", lease("c", ep(3), false, true)),
-        ("node/d", lease("d", ep(7), true, false)),
+        ("node/node-0", lease("node-0", ep(6), true, false)),
+        ("node/node-1", lease("node-1", ep(8), true, false)),
+        ("node/node-2", lease("node-2", ep(3), false, true)),
+        ("node/node-3", lease("node-3", ep(7), true, false)),
     ]);
     let o2 = observe(
         &s2,
         NOW,
-        me("a", ep(9)),
+        me("node-0", ep(9)),
         Some(crate::types::NodeId::from_raw(4)),
     );
     assert_eq!(
         kinds(&diff(Some(&o1), &o2, &s2, &label)),
-        vec![(EventKind::NodeUp, "node/b".to_string())]
+        vec![(EventKind::NodeUp, "node/node-1".to_string())]
     );
 }
 
 #[test]
 fn a_live_node_reports_its_own_lost_leases() {
     let s0 = state(&[
-        ("node/b", lease("b", ep(2), true, false)),
-        ("ds/v1", lease("b", ep(4), true, false)),
+        ("node/node-1", lease("node-1", ep(2), true, false)),
+        ("ds/v1", lease("node-1", ep(4), true, false)),
     ]);
-    let o0 = observe(&s0, NOW, me("a", ep(9)), None);
+    let o0 = observe(&s0, NOW, me("node-0", ep(9)), None);
     let s1 = state(&[
-        ("node/b", lease("b", ep(2), true, false)),
-        ("ds/v1", lease("b", ep(4), false, false)),
+        ("node/node-1", lease("node-1", ep(2), true, false)),
+        ("ds/v1", lease("node-1", ep(4), false, false)),
     ]);
-    let o1 = observe(&s1, NOW, me("a", ep(9)), None);
+    let o1 = observe(&s1, NOW, me("node-0", ep(9)), None);
     assert!(diff(Some(&o0), &o1, &s1, &label).is_empty());
 }
 
 #[test]
 fn failover_between_looks_and_committer_takeovers() {
     let s0 = state(&[
-        ("node/a", lease("a", ep(1), true, false)),
-        ("node/b", lease("b", ep(2), true, false)),
-        ("ds/v1", lease("b", ep(4), true, false)),
+        ("node/node-0", lease("node-0", ep(1), true, false)),
+        ("node/node-1", lease("node-1", ep(2), true, false)),
+        ("ds/v1", lease("node-1", ep(4), true, false)),
     ]);
-    let o0 = observe(&s0, NOW, me("b", ep(3)), None);
+    let o0 = observe(&s0, NOW, me("node-1", ep(3)), None);
     // b died, and a took over both v1 and the committer, all while no
     // committer looked.
     let s1 = state(&[
-        ("node/a", lease("a", ep(1), true, false)),
-        ("node/b", lease("b", ep(2), false, false)),
-        ("ds/v1", lease("a", ep(10), true, false)),
+        ("node/node-0", lease("node-0", ep(1), true, false)),
+        ("node/node-1", lease("node-1", ep(2), false, false)),
+        ("ds/v1", lease("node-0", ep(10), true, false)),
     ]);
-    let o1 = observe(&s1, NOW, me("a", ep(11)), None);
+    let o1 = observe(&s1, NOW, me("node-0", ep(11)), None);
     let d = diff(Some(&o0), &o1, &s1, &label);
     let mut got = kinds(&d);
     got.sort_by(|a, b| (a.0.as_str(), &a.1).cmp(&(b.0.as_str(), &b.1)));
     assert_eq!(
         got,
         vec![
-            (EventKind::CommitterMoved, "node/a".to_string()),
+            (EventKind::CommitterMoved, "node/node-0".to_string()),
             (EventKind::DatasetFailover, "volume/v1".to_string()),
-            (EventKind::NodeDown, "node/b".to_string()),
+            (EventKind::NodeDown, "node/node-1".to_string()),
         ]
     );
     assert!(
         d.iter()
-            .any(|(_, _, _, m)| m == "a took over as committer from b")
+            .any(|(_, _, _, m)| m == "node-0 took over as committer from node-1")
     );
 }
 
 #[test]
 fn sink_reports_repeats_once_and_keeps_what_it_cant_send() {
-    let sink = EventSink::new("n1");
+    let sink = EventSink::new(nid("node-1"));
     assert!(sink.once(
         Level::Error,
         EventKind::VmStartFailed,
-        Subject::vm("x"),
+        Subject::vm(&crate::types::VmName::from_static("x")),
         "boom"
     ));
     assert!(!sink.once(
         Level::Error,
         EventKind::VmStartFailed,
-        Subject::vm("x"),
+        Subject::vm(&crate::types::VmName::from_static("x")),
         "boom"
     ));
     assert!(sink.once(
         Level::Error,
         EventKind::VmStartFailed,
-        Subject::vm("x"),
+        Subject::vm(&crate::types::VmName::from_static("x")),
         "other"
     ));
-    assert!(sink.clear(&Subject::vm("x")));
+    assert!(sink.clear(&Subject::vm(&crate::types::VmName::from_static("x"))));
     assert!(sink.once(
         Level::Error,
         EventKind::VmStartFailed,
-        Subject::vm("x"),
+        Subject::vm(&crate::types::VmName::from_static("x")),
         "other"
     ));
     assert_eq!(sink.pending(), 3);
@@ -310,7 +314,7 @@ fn sink_reports_repeats_once_and_keeps_what_it_cant_send() {
 
 #[tokio::test]
 async fn sink_retries_until_sent() {
-    let sink = EventSink::new("n1");
+    let sink = EventSink::new(nid("node-1"));
     sink.info(EventKind::NodeUp, Subject::Pool, "hello");
     let got = Arc::new(parking_lot::Mutex::new(Vec::<NewEvent>::new()));
     let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -335,7 +339,7 @@ async fn sink_retries_until_sent() {
     let got = got.lock();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].message, "hello");
-    assert_eq!(got[0].node, "n1");
+    assert_eq!(got[0].node, nid("node-1"));
 }
 
 #[test]
@@ -355,14 +359,25 @@ async fn the_committer_records_what_it_sees() {
     let acquire = |r: &str, node: &str| LeaseOp::Acquire {
         resource: crate::types::res(r),
         owner: format!("id-{}", node),
-        holder: crate::types::Holder::new(crate::types::HolderRole::Agent, Some(node)),
+        holder: crate::types::Holder::new(crate::types::HolderRole::Agent, Some(nid(node))),
         ttl_ms: 600_000,
     };
-    auth.propose(acquire("pool", "n0")).await.unwrap();
-    auth.propose(acquire("node/n0", "n0")).await.unwrap();
-    let c = Committer::new(fs.clone(), auth.clone(), "id-n0".into(), ep(1), "n0".into()).await;
+    auth.propose(acquire("pool", "node-0")).await.unwrap();
+    auth.propose(acquire("node/node-0", "node-0"))
+        .await
+        .unwrap();
+    let c = Committer::new(
+        fs.clone(),
+        auth.clone(),
+        "id-n0".into(),
+        ep(1),
+        nid("node-0"),
+    )
+    .await;
     c.observe().await.unwrap();
-    auth.propose(acquire("node/n1", "n1")).await.unwrap();
+    auth.propose(acquire("node/node-1", "node-1"))
+        .await
+        .unwrap();
     c.observe().await.unwrap();
     // Unchanged: nothing more.
     c.observe().await.unwrap();
@@ -370,13 +385,13 @@ async fn the_committer_records_what_it_sees() {
     let p = log.read(&EventQuery::default()).await.unwrap();
     let k: Vec<EventKind> = p.events.iter().map(|e| e.event.kind).collect();
     assert_eq!(k, vec![EventKind::EventsStarted, EventKind::NodeUp]);
-    assert_eq!(p.events[1].event.message, "Node n1 joined the cluster");
+    assert_eq!(p.events[1].event.message, "Node node-1 joined the cluster");
     // What nodes report, and changes asked of it.
-    c.record(vec![ev("n1", "from n1")]).await.unwrap();
+    c.record(vec![ev("node-1", "from n1")]).await.unwrap();
     c.note(
         Level::Info,
         EventKind::VolumeCreated,
-        Subject::volume("v"),
+        Subject::volume(&ds("v")),
         "Volume 'v' created".into(),
         Some("dave".into()),
     )
@@ -395,7 +410,7 @@ async fn the_committer_records_what_it_sees() {
     assert!(c.delete_dataset(&ds(EVENTS_DATASET)).await.is_err());
     // A new committer (a new epoch) picks up where this one was.
     drop(c);
-    let c = Committer::new(fs, auth, "id-n0".into(), ep(2), "n0".into()).await;
+    let c = Committer::new(fs, auth, "id-n0".into(), ep(2), nid("node-0")).await;
     c.observe().await.unwrap();
     let p = log_of(&c).await;
     assert_eq!(
@@ -404,7 +419,7 @@ async fn the_committer_records_what_it_sees() {
     );
     assert_eq!(
         p.events.last().unwrap().event.message,
-        "Committer restarted on n0"
+        "Committer restarted on node-0"
     );
 }
 
@@ -426,12 +441,12 @@ fn kinds_and_subjects_round_trip() {
     for s in [
         Subject::Pool,
         Subject::Cluster,
-        Subject::node("node-1"),
+        Subject::node(nid("node-1")),
         Subject::Disk(3),
-        Subject::vm("web"),
-        Subject::volume("db"),
-        Subject::dataset(Some(DatasetFormat::S3), "logs"),
-        Subject::dataset(None, "x"),
+        Subject::vm(&crate::types::VmName::from_static("web")),
+        Subject::volume(&ds("db")),
+        Subject::dataset(Some(DatasetFormat::S3), &ds("logs")),
+        Subject::dataset(None, &ds("x")),
     ] {
         let text = s.to_string();
         assert_eq!(text.parse::<Subject>(), Ok(s.clone()), "{}", text);
@@ -439,7 +454,7 @@ fn kinds_and_subjects_round_trip() {
         assert_eq!(serde_json::from_str::<Subject>(&json).unwrap(), s);
     }
     assert_eq!(
-        Subject::dataset(Some(DatasetFormat::S3), "logs").to_string(),
+        Subject::dataset(Some(DatasetFormat::S3), &ds("logs")).to_string(),
         "bucket/logs"
     );
     for bad in ["", "node/", "disk/x", "nope/x", "nope"] {
@@ -460,12 +475,12 @@ async fn admin_changes_are_logged_as_their_callers() {
     auth.propose(crate::cluster::LeaseOp::Acquire {
         resource: crate::types::res("pool"),
         owner: "id-n0".into(),
-        holder: crate::types::Holder::new(crate::types::HolderRole::Agent, Some("n0")),
+        holder: crate::types::Holder::new(crate::types::HolderRole::Agent, Some(nid("node-0"))),
         ttl_ms: 600_000,
     })
     .await
     .unwrap();
-    let c = Arc::new(Committer::new(fs, auth, "id-n0".into(), ep(1), "n0".into()).await);
+    let c = Arc::new(Committer::new(fs, auth, "id-n0".into(), ep(1), nid("node-0")).await);
     let dave = LocalAdmin::new(c.clone(), Some("dave".into()));
     let v = DatasetName::user("v").unwrap();
     dave.create_volume(&v, 1 << 20).await.unwrap();
