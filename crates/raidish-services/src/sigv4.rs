@@ -72,6 +72,14 @@ impl AuthError {
     }
 }
 
+impl std::fmt::Display for AuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.s3_code(), self.message())
+    }
+}
+
+impl std::error::Error for AuthError {}
+
 /// Where verification finds secrets.
 pub trait Keys {
     /// The region requests must be signed for.

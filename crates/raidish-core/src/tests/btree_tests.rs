@@ -436,3 +436,32 @@ fn node_encoding_matches_the_vec_u8_encoding() {
         assert_eq!(decode::<OldNode>(&a, "n").unwrap(), old);
     }
 }
+
+/// H-9: a node that decodes but isn't the shape of one (a branch whose
+/// children don't fit its keys, keys out of order) is corrupt.
+#[test]
+fn h9_nodes_are_shape_checked() {
+    use super::{Node, Val};
+    let k = |s: &str| s.as_bytes().to_vec();
+    let good = Node::Branch {
+        keys: vec![k("b"), k("d")],
+        children: vec![1, 2, 3],
+    };
+    assert!(good.check().is_ok());
+    let short = Node::Branch {
+        keys: vec![k("b"), k("d")],
+        children: vec![1, 2],
+    };
+    assert!(short.check().is_err());
+    let unsorted = Node::Branch {
+        keys: vec![k("d"), k("b")],
+        children: vec![1, 2, 3],
+    };
+    assert!(unsorted.check().is_err());
+    let dup = Node::Leaf(vec![
+        (k("a"), Val::Inline(vec![])),
+        (k("a"), Val::Inline(vec![])),
+    ]);
+    assert!(dup.check().is_err());
+    assert!(Node::Leaf(vec![]).check().is_ok());
+}

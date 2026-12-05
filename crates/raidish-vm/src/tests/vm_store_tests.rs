@@ -107,17 +107,21 @@ async fn node_facts_next_to_the_definitions() {
     let st = VmStore::open(fs.clone()).await.unwrap();
     st.put(&vmn("one"), &xml(&["a"]), true, None).await.unwrap();
     let mut f = crate::api_types::NodeFacts {
-        node: "node-1".into(),
+        node: crate::types::NodeId::from_raw(1),
         ..Default::default()
     };
     f.host.cpu_model = "AMD Ryzen 9 7900X3D".into();
     st.put_node(&f).await.unwrap();
     f.host.kvm = true;
     st.put_node(&f).await.unwrap();
-    assert!(st.put_node(&Default::default()).await.is_err());
+    // A report naming no node doesn't even parse (H-29: a `NodeId`).
+    let mut nameless = serde_json::to_value(&f).unwrap();
+    assert!(serde_json::from_value::<crate::api_types::NodeFacts>(nameless.clone()).is_ok());
+    nameless["node"] = "".into();
+    assert!(serde_json::from_value::<crate::api_types::NodeFacts>(nameless).is_err());
     let nodes = st.nodes().await.unwrap();
     assert_eq!(nodes.len(), 1);
-    assert!(nodes["node-1"].host.kvm);
+    assert!(nodes[&crate::types::NodeId::from_raw(1)].host.kvm);
     assert_eq!(
         st.list().await.unwrap().keys().collect::<Vec<_>>(),
         vec!["one"]

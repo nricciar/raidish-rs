@@ -5,10 +5,12 @@ edition = "2024"
 description = "The RAIDish NFS server: NFSv3 and NFSv4.1 (sessions, delegations, pNFS layouts) over a filesystem dataset."
 
 [dependencies]
+tracing = { workspace = true }
+raidish-util = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
 raidish-cluster = { workspace = true }
 raidish-committer = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "sync", "io-util"] }
@@ -21,7 +23,7 @@ reqwest = { workspace = true, features = ["json", "rustls-tls-manual-roots"] }
 
 [dev-dependencies]
 raidish-cluster = { workspace = true, features = ["testutil"] }
-raidish-auth = { workspace = true, features = ["testutil"] }
+raidish-auth = { workspace = true, features = ["http", "testutil"] }
 raidish-committer = { workspace = true, features = ["testutil"] }
 raidish-types = { workspace = true, features = ["testutil"] }
 raidish-core = { workspace = true, features = ["testutil"] }

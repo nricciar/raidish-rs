@@ -1,8 +1,8 @@
 //! Several writers on one pool: a committer and volume writers, in process.
 
 use crate::cluster::LeaseOp;
+use crate::cluster::state::POOL;
 use crate::cluster::state::Response;
-use crate::cluster::state::{ClusterState, POOL};
 use crate::committer::*;
 use crate::coords::*;
 use crate::fence::FenceMap;
@@ -73,8 +73,16 @@ async fn setup(volumes: &[&str]) -> Setup {
     let auth = Arc::new(LocalAuthority::default());
     let epoch = lease(&auth, &POOL, "c").await;
     let fs = Arc::new(pool.load().await);
-    let committer =
-        Arc::new(Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await);
+    let committer = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     Setup {
         pool,
         auth,
@@ -243,7 +251,12 @@ async fn commits_are_compare_and_swap() {
     let fs = FileSystem::load_writer(s.pool.dev().await, sink.clone())
         .await
         .unwrap();
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o", ds_epoch))
         .await
         .unwrap();
@@ -293,7 +306,13 @@ async fn a_writer_without_its_leases_cannot_commit() {
     w.fs.sync().await.unwrap();
 
     // The volume lease is released (moved elsewhere): the next sync is refused.
-    release(&s.auth, &dataset_resource("a"), "o", ds_epoch).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o",
+        ds_epoch,
+    )
+    .await;
     w.fs.block_write(&dsn("a"), 0, &pattern(100_000, 2))
         .await
         .unwrap();
@@ -341,7 +360,13 @@ async fn a_writer_that_lost_its_metaslab_is_fenced() {
     // A stalls; the cluster decides it's gone: its leases lapse and the
     // committer takes its metaslabs back.
     release(&s.auth, &a.resource, "a", a.epoch).await;
-    release(&s.auth, &dataset_resource("a"), "oa", a_vol).await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "oa",
+        a_vol,
+    )
+    .await;
     s.committer.reclaim().await;
     assert!(s.committer.fs.lent_metaslabs().await.is_empty());
     sync_fence(&server, &s);
@@ -488,15 +513,15 @@ async fn a_writers_repairs_pin_its_lent_space() {
 /// follower): proposals go through, `state()` shows an older snapshot.
 struct Lagging {
     inner: Arc<LocalAuthority>,
-    view: parking_lot::Mutex<ClusterState>,
+    view: parking_lot::Mutex<crate::cluster::state::ClusterStateView>,
 }
 
 #[async_trait]
 impl Authority for Lagging {
-    async fn propose(&self, op: LeaseOp) -> Result<Response, String> {
+    async fn propose(&self, op: LeaseOp) -> Result<Response, raidish_cluster::ClusterError> {
         self.inner.propose(op).await
     }
-    fn state(&self) -> ClusterState {
+    fn state(&self) -> crate::cluster::state::ClusterStateView {
         self.view.lock().clone()
     }
 }
@@ -506,7 +531,12 @@ async fn a_lagging_view_doesnt_take_back_fresh_lends() {
     let s = setup(&["a"]).await;
     // The writer's and volume's leases are visible; the lends to come aren't.
     let w_epoch = lease(&s.auth, "writer/1", "1").await;
-    let v_epoch = lease(&s.auth, &dataset_resource("a"), "o").await;
+    let v_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o",
+    )
+    .await;
     let lagging = Arc::new(Lagging {
         inner: s.auth.clone(),
         view: parking_lot::Mutex::new(s.auth.state()),
@@ -518,7 +548,7 @@ async fn a_lagging_view_doesnt_take_back_fresh_lends() {
             lagging.clone(),
             "c".into(),
             pool_epoch,
-            "n0".into(),
+            crate::types::NodeId::from_raw(0),
         )
         .await,
     );
@@ -599,7 +629,7 @@ async fn a_sync_stops_waiting_once_its_volume_lease_is_lost() {
     // A short volume lease, which lapses without anyone taking it over: the
     // committer answers "retry" (it could still be renewed), forever.
     let op = LeaseOp::Acquire {
-        resource: dataset_resource("a"),
+        resource: dataset_resource(&crate::types::DatasetName::from_static("a")),
         owner: "o".into(),
         holder: crate::types::Holder::default().with_detail("test o"),
         ttl_ms: 2_000,
@@ -1681,7 +1711,12 @@ async fn a_sync_while_one_is_still_waiting_doesnt_wedge_the_volume() {
             .await
             .unwrap(),
     );
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o", ds_epoch))
         .await
         .unwrap();
@@ -1778,7 +1813,7 @@ async fn one_datasets_refused_sync_doesnt_fail_anothers_flush() {
             .unwrap(),
     );
     for name in ["a", "b"] {
-        let e = lease(&s.auth, &dataset_resource(name), "o").await;
+        let e = lease(&s.auth, &dataset_resource(&dsn(name)), "o").await;
         fs.attach_dataset(&dsn(name), Holding::new("o", e))
             .await
             .unwrap();
@@ -1842,7 +1877,7 @@ async fn a_sync_given_up_on_after_the_committer_applied_it_doesnt_wedge_the_volu
             .unwrap(),
     );
     for name in ["a", "b"] {
-        let e = lease(&s.auth, &dataset_resource(name), "o").await;
+        let e = lease(&s.auth, &dataset_resource(&dsn(name)), "o").await;
         fs.attach_dataset(&dsn(name), Holding::new("o", e))
             .await
             .unwrap();
@@ -1943,7 +1978,12 @@ async fn a_detach_whose_answer_was_lost_doesnt_ack_into_the_retired_log() {
     let fs = FileSystem::load_writer(s.pool.dev().await, sink)
         .await
         .unwrap();
-    let e = lease(&s.auth, &dataset_resource("a"), "o").await;
+    let e = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o", e))
         .await
         .unwrap();
@@ -1997,7 +2037,12 @@ async fn a_sync_given_up_on_before_it_reached_the_committer_is_sent_again() {
             .await
             .unwrap(),
     );
-    let e = lease(&s.auth, &dataset_resource("a"), "o").await;
+    let e = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o",
+    )
+    .await;
     fs.attach_dataset(&dsn("a"), Holding::new("o", e))
         .await
         .unwrap();
@@ -2065,7 +2110,7 @@ async fn commit_client_remembers_where_the_committer_is() {
     )))
     .unwrap();
     let here = serde_json::to_string(&Ok::<CommitterInfo, CommitError>(CommitterInfo {
-        node: "node-2".into(),
+        node: crate::types::NodeId::from_raw(2),
         epoch: ep(3),
     }))
     .unwrap();
@@ -2073,11 +2118,17 @@ async fn commit_client_remembers_where_the_committer_is() {
     let (b, b_hits) = fake_json_server(Some(not_here), quick).await;
     let (c, c_hits) = fake_json_server(Some(here), quick).await;
     let client = CommitClient::new(vec![a, b, c]);
-    assert_eq!(client.committer().await.unwrap().node, "node-2");
+    assert_eq!(
+        client.committer().await.unwrap().node,
+        crate::types::NodeId::from_raw(2)
+    );
     // Clones (as `on_behalf_of` makes) share what it learned.
     let other = client.on_behalf_of("admin");
     for _ in 0..4 {
-        assert_eq!(other.committer().await.unwrap().node, "node-2");
+        assert_eq!(
+            other.committer().await.unwrap().node,
+            crate::types::NodeId::from_raw(2)
+        );
     }
     assert_eq!(
         (
@@ -2137,13 +2188,16 @@ async fn commit_client_gives_up_on_a_status_that_refuses_for_good() {
             status
         );
         let here = serde_json::to_string(&Ok::<CommitterInfo, CommitError>(CommitterInfo {
-            node: "node-2".into(),
+            node: crate::types::NodeId::from_raw(2),
             epoch: ep(3),
         }))
         .unwrap();
         let (good, _) = fake_http_server(200, Some(here), quick).await;
         let client = CommitClient::new(vec![url, good]);
-        assert_eq!(client.committer().await.unwrap().node, "node-2");
+        assert_eq!(
+            client.committer().await.unwrap().node,
+            crate::types::NodeId::from_raw(2)
+        );
     }
 }
 

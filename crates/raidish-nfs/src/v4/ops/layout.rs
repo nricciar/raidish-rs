@@ -50,11 +50,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
             let sid = self.st().layout_get(ctx.client()?, &by, file, rw)?;
             // Reads: every node. Writes: the node writing it, else this one.
             let mirrors: Vec<&Device> = if rw {
-                let writer = self
-                    .backend
-                    .writer_of(file)
-                    .await
-                    .unwrap_or_else(|| self.node.clone());
+                let writer = self.backend.writer_of(file).await.unwrap_or(self.node);
                 let pick = devices
                     .iter()
                     .find(|d| d.node == writer)
@@ -70,7 +66,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
             for d in &mirrors {
                 body.u32(1); // one data server per mirror
                 body.fixed(&device_id(d.id)).u32(1);
-                write_stateid(&mut body, &Stateid::ANONYMOUS);
+                write_stateid(&mut body, &Stateid::Anonymous);
                 body.u32(1).opaque(&fh);
                 body.string(&a.uid.to_string()).string(&a.gid.to_string());
             }
@@ -208,7 +204,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
             let d: [u8; 16] = r.fixed(16)?.try_into().unwrap();
             let status = r.u32()?;
             let opnum = r.u32()?;
-            eprintln!(
+            tracing::warn!(
                 "nfs: a client reports error {} (op {}) from data server node-{}",
                 status,
                 opnum,

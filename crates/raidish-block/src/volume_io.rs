@@ -314,7 +314,7 @@ where
             if fs.has_dirty_datasets()
                 && let Err(e) = fs.sync().await
             {
-                eprintln!("{}: background sync failed: {}", who, e);
+                tracing::warn!("{}: background sync failed: {}", who, e);
             }
             // Only now: flushes still appending to the old region while the
             // fold ran don't ask for another one. If the fold didn't move

@@ -13,7 +13,10 @@ use crate::types::DatasetName;
 pub(crate) enum VolumeAction {
     /// Hand it to `to`, connections and all; if that can't be done, stop
     /// it here (the next node starts it).
-    HandOff { name: DatasetName, to: String },
+    HandOff {
+        name: DatasetName,
+        to: crate::types::NodeId,
+    },
     /// Stop it here (the next node starts it).
     Stop(DatasetName),
     /// Run it here, exported over `transport`; `attach` its kernel device
@@ -59,8 +62,7 @@ pub(crate) fn plan_volumes(p: &Placement, here: &dyn VolumeView) -> Vec<VolumeAc
         let misplaced = match p.volume(&name) {
             None => true,
             Some(v) => {
-                p.target(&name, &v.props).as_deref() != Some(p.me.as_str())
-                    || p.transport(&name, &v.props) != Some(t)
+                p.target(&name, &v.props) != Some(p.me) || p.transport(&name, &v.props) != Some(t)
             }
         };
         if !misplaced || p.vm.pinned(&name) {
@@ -72,8 +74,7 @@ pub(crate) fn plan_volumes(p: &Placement, here: &dyn VolumeView) -> Vec<VolumeAc
                 && to != p.me
                 && p.live.contains(&to)
                 && p.transport(&name, &v.props) == here.export_transport(&name)
-                && (p.attached(&name).contains(&to)
-                    || v.props.move_to.as_deref() == Some(to.as_str()));
+                && (p.attached(&name).contains(&to) || v.props.move_to == Some(to));
             ok.then_some(to)
         });
         out.push(match hand_to {
@@ -83,7 +84,7 @@ pub(crate) fn plan_volumes(p: &Placement, here: &dyn VolumeView) -> Vec<VolumeAc
     }
     for v in p.volumes.values() {
         if here.writes(&v.name)
-            || p.target(&v.name, &v.props).as_deref() != Some(p.me.as_str())
+            || p.target(&v.name, &v.props) != Some(p.me)
             // Someone still has it: wait for them to let go.
             || p.state.dataset_held(&v.name, p.now)
         {

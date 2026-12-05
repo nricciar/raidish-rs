@@ -144,6 +144,22 @@ pub enum BodyError {
     Io(String),
 }
 
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BodyError::Sha256Mismatch => f.write_str("body SHA-256 doesn't match the signed one"),
+            BodyError::BadChunkSignature => f.write_str("bad chunk signature"),
+            BodyError::BadChecksum(h) => write!(f, "{} doesn't match the body", h),
+            BodyError::Malformed(m) => write!(f, "malformed body: {}", m),
+            BodyError::TooLarge => f.write_str("body too large"),
+            BodyError::BadLength => f.write_str("body length isn't the one given"),
+            BodyError::Io(m) => write!(f, "reading the body: {}", m),
+        }
+    }
+}
+
+impl std::error::Error for BodyError {}
+
 /// Reads a request body the way its signature says it was sent.
 pub struct PayloadReader {
     body: Incoming,

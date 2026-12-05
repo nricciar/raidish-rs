@@ -42,9 +42,9 @@ pub struct DiskSet {
     /// covered (or lost: see `repairs_lost`). Both only grow, so overlapping
     /// flushes can't undercount.
     repairs_flushed: Vec<AtomicU64>,
-    /// A disk failed the flush that would have made repairs on it durable
-    /// (see `take_repairs_lost`).
-    repairs_lost: std::sync::atomic::AtomicBool,
+    /// Per disk: it failed the flush that would have made repairs on it
+    /// durable (see `take_repairs_lost`).
+    repairs_lost: Vec<std::sync::atomic::AtomicBool>,
     /// The epochs this pool client's remote requests carry (see `crate::fence`).
     fence: Arc<crate::fence::ClientFence>,
 }
@@ -132,7 +132,7 @@ impl DiskSet {
                     Caddy::Healthy(path.to_string(), disk)
                 }
                 Err(error) => {
-                    eprintln!("disk '{}' unavailable: {}", path, error);
+                    tracing::warn!("disk '{}' unavailable: {}", path, error);
                     Caddy::Unhealthy(path.to_string(), error)
                 }
             })
@@ -151,7 +151,7 @@ impl DiskSet {
             degraded: Arc::new(parking_lot::Mutex::new(vec![None; disks.len()])),
             repairs: (0..disks.len()).map(|_| AtomicU64::new(0)).collect(),
             repairs_flushed: (0..disks.len()).map(|_| AtomicU64::new(0)).collect(),
-            repairs_lost: Default::default(),
+            repairs_lost: (0..disks.len()).map(|_| Default::default()).collect(),
             disks: Arc::new(disks),
             fenced: Default::default(),
         }
@@ -212,13 +212,19 @@ impl DiskSet {
     }
 
     /// Shards (blocks after the label area) available on every one of
-    /// `members` (the smallest disk wins).
+    /// `members` that answers (the smallest disk wins). One offline doesn't
+    /// stop the others being sized (H-9: formatting with a member away, as
+    /// `format` allows, failed here); with none answering, the last error.
     pub async fn shard_capacity(&self, members: &[PoolDiskIdx]) -> Result<u64, DiskError> {
-        let mut min = u64::MAX;
+        let mut min = None::<u64>;
+        let mut last = DiskError::UnhealthyDisk;
         for &d in members {
-            min = min.min(self.disks[d.as_usize()].capacity_blocks().await?);
+            match self.disks[d.as_usize()].capacity_blocks().await {
+                Ok(c) => min = Some(min.map_or(c, |m| m.min(c))),
+                Err(e) => last = e,
+            }
         }
-        Ok(min.saturating_sub(DISK_LABEL_BLOCKS))
+        Ok(min.ok_or(last)?.saturating_sub(DISK_LABEL_BLOCKS))
     }
 
     /// Read `buf.len()` consecutive shards of `disk` starting at `shard`.
@@ -281,7 +287,7 @@ impl DiskSet {
         let r = self.disks[disk.as_usize()].flush().await;
         if repaired > self.repairs_flushed[disk.as_usize()].load(Ordering::SeqCst) {
             if r.is_err() {
-                self.repairs_lost.store(true, Ordering::SeqCst);
+                self.repairs_lost[disk.as_usize()].store(true, Ordering::SeqCst);
             }
             // Accounted for either way: lost repairs are reported once.
             self.repairs_flushed[disk.as_usize()].fetch_max(repaired, Ordering::SeqCst);
@@ -289,15 +295,19 @@ impl DiskSet {
         self.miss(disk, r)
     }
 
-    /// Whether repairs (`repair_shards`) were lost to a failed flush since
-    /// this was last asked, or are on disks not flushed since.
-    pub fn take_repairs_lost(&self) -> bool {
-        let unflushed = self
-            .repairs
-            .iter()
-            .zip(&self.repairs_flushed)
-            .any(|(n, f)| n.load(Ordering::SeqCst) > f.load(Ordering::SeqCst));
-        self.repairs_lost.swap(false, Ordering::SeqCst) || unflushed
+    /// The disks whose repairs (`repair_shards`) were lost to a failed
+    /// flush since this was last asked, or aren't flushed yet: per disk
+    /// (H-9), so a scan still vouches for the others.
+    pub fn take_repairs_lost(&self) -> Vec<PoolDiskIdx> {
+        self.indexes()
+            .filter(|d| {
+                let i = d.as_usize();
+                let lost = self.repairs_lost[i].swap(false, Ordering::SeqCst);
+                let unflushed = self.repairs[i].load(Ordering::SeqCst)
+                    > self.repairs_flushed[i].load(Ordering::SeqCst);
+                lost || unflushed
+            })
+            .collect()
     }
 
     /// Raw access to label copy `copy` (< DISK_LABEL_BLOCKS) of `disk`.
@@ -373,7 +383,7 @@ impl RawDisk for Caddy {
 /// (those would flood the log while it reconnects).
 fn log_err(op: &str, dev: &str, e: &DiskError) {
     if !matches!(e, DiskError::Disconnected) {
-        eprintln!("caddy: unable to {} disk '{}': {}", op, dev, e);
+        tracing::warn!("caddy: unable to {} disk '{}': {}", op, dev, e);
     }
 }
 

@@ -584,3 +584,13 @@ async fn silent_corruption_up_to_the_tolerance_heals_on_every_layout() {
         }
     }
 }
+
+/// H-9: a zero width doesn't divide by zero.
+#[test]
+fn h9_lcm_of_zero_is_zero() {
+    use crate::vdev::lcm;
+    assert_eq!(lcm(0, 0), 0);
+    assert_eq!(lcm(0, 4), 0);
+    assert_eq!(lcm(4, 0), 0);
+    assert_eq!(lcm(4, 6), 12);
+}

@@ -240,7 +240,7 @@ fn a_new_vms_template_is_a_usable_vm() {
         memory: Bytes::from_mib(4096),
         disk: disk_volume(&vmn("web1")),
         iso: Some(ds("debian-iso")),
-        network: Some("default".into()),
+        network: Some(crate::types::NetworkName::from_static("default")),
     };
     let s = parse_spec(&vmn("web1"), &template(&new), 1);
     assert_eq!(s.error(), None);
@@ -315,6 +315,14 @@ fn refuses_what_reaches_the_host() {
         (
             "",
             "<interface type='network'><rom file='/etc/shadow'/></interface>",
+        ),
+        (
+            "",
+            "<interface type='network'><source network='../etc'/></interface>",
+        ),
+        (
+            "",
+            "<interface type='network'><source network=''/></interface>",
         ),
         (
             "",

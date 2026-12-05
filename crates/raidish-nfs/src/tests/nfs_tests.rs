@@ -18,6 +18,16 @@ use async_trait::async_trait;
 use std::path::Path;
 use std::sync::Arc;
 
+/// A test node's id from its short name: `n<k>` is node k, a letter is
+/// node 10 + its place in the alphabet (`a`: node-10).
+fn nid(s: &str) -> crate::types::NodeId {
+    let id = match s.strip_prefix('n').and_then(|k| k.parse().ok()) {
+        Some(k) => k,
+        None => 10 + (s.as_bytes()[0] - b'a') as u64,
+    };
+    crate::types::NodeId::from_raw(id)
+}
+
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| ((i / 3) as u8).wrapping_mul(41).wrapping_add(seed))
@@ -49,7 +59,7 @@ async fn serve_full<R: raidish_core::role::Mutable>(
     close_after: std::time::Duration,
     peers: Option<Arc<dyn Peers>>,
 ) -> (Nfs, Arc<Backend<Pool, R>>) {
-    let mut backend = Backend::new(Arc::new(move || Some(fs.clone())), leases, node.into())
+    let mut backend = Backend::new(Arc::new(move || Some(fs.clone())), leases, nid(node))
         .with_close_after(close_after);
     if let Some(p) = peers {
         backend = backend.with_peers(p);
@@ -646,7 +656,7 @@ impl ObjectLeases for TestLeases {
             holder: desc,
             ttl_ms: 600_000,
         };
-        match self.0.propose(op).await? {
+        match self.0.propose(op).await.map_err(|e| e.to_string())? {
             Response::Granted { epoch, .. } => Ok(Box::new(TestGuard {
                 auth: self.0.clone(),
                 resource: resource.clone(),
@@ -686,7 +696,7 @@ async fn two_nodes_share_handles_and_hand_files_over() {
             auth.clone(),
             "c".into(),
             epoch,
-            "n0".into(),
+            nid("n0"),
         )
         .await,
     );
@@ -753,29 +763,34 @@ async fn two_nodes_share_handles_and_hand_files_over() {
 struct TestPeers {
     auth: Arc<LocalAuthority>,
     nodes: parking_lot::Mutex<
-        std::collections::HashMap<String, Arc<Backend<Pool, raidish_core::role::Writer>>>,
+        std::collections::HashMap<
+            crate::types::NodeId,
+            Arc<Backend<Pool, raidish_core::role::Writer>>,
+        >,
     >,
-    down: parking_lot::Mutex<std::collections::HashSet<String>>,
+    down: parking_lot::Mutex<std::collections::HashSet<crate::types::NodeId>>,
 }
 
 #[async_trait]
 impl Peers for TestPeers {
-    fn holder(&self, id: crate::disk::FileId) -> Option<String> {
+    fn holder(&self, id: crate::disk::FileId) -> Option<crate::types::NodeId> {
         let state = self.auth.state();
         let l = state.leases.get(&crate::committer::object_resource(id))?;
         if l.released || l.expires_ms <= crate::cluster::now_ms() {
             return None;
         }
-        l.holder
-            .node_as(crate::types::HolderRole::Nfs)
-            .map(String::from)
+        l.holder.node_as(crate::types::HolderRole::Nfs)
     }
 
-    async fn forward(&self, node: &str, req: &Forward) -> Result<Forwarded, String> {
-        if self.down.lock().contains(node) {
+    async fn forward(
+        &self,
+        node: crate::types::NodeId,
+        req: &Forward,
+    ) -> Result<Forwarded, String> {
+        if self.down.lock().contains(&node) {
             return Err(format!("{} is down", node));
         }
-        let b = self.nodes.lock().get(node).cloned();
+        let b = self.nodes.lock().get(&node).cloned();
         match b {
             Some(b) => Ok(b.serve_forward(req.clone()).await),
             None => Err(format!("no node {}", node)),
@@ -798,7 +813,7 @@ async fn requests_for_a_file_another_node_writes_are_forwarded() {
             auth.clone(),
             "c".into(),
             epoch,
-            "n0".into(),
+            nid("n0"),
         )
         .await,
     );
@@ -829,7 +844,7 @@ async fn requests_for_a_file_another_node_writes_are_forwarded() {
             Some(peers.clone() as Arc<dyn Peers>),
         )
         .await;
-        peers.nodes.lock().insert(id.into(), backend.clone());
+        peers.nodes.lock().insert(nid(id), backend.clone());
         nodes.push((c, backend));
     }
     let [(mut a, ba), (mut b, bb)] = <[_; 2]>::try_from(nodes).ok().unwrap();
@@ -860,7 +875,7 @@ async fn requests_for_a_file_another_node_writes_are_forwarded() {
     assert_eq!(a.read(&f, 0, 1 << 20).await.unwrap().0, expect);
 
     // a unreachable while it holds the file: try later.
-    peers.down.lock().insert("a".into());
+    peers.down.lock().insert(nid("a"));
     assert_eq!(b.write(&f, 0, b"x", 0).await.0, status::JUKEBOX);
     peers.down.lock().clear();
 
@@ -889,11 +904,11 @@ async fn the_forward_route_serves_this_nodes_backend() {
     let backend = Arc::new(Backend::new(
         Arc::new(move || Some(fs.clone())),
         None,
-        "n0".into(),
+        nid("n0"),
     ));
     let app = |b: Option<Arc<Backend<Pool, raidish_core::role::Committer>>>| {
         let st = super::peers::NfsForwarding(b.map(|b| {
-            let v4 = Arc::new(super::v4::Server::new(b.clone(), "n0"));
+            let v4 = Arc::new(super::v4::Server::new(b.clone(), nid("n0")));
             (b, v4)
         }));
         Http::new(
@@ -1016,7 +1031,7 @@ async fn a_failed_remove_keeps_the_files_lease() {
             auth.clone(),
             "c".into(),
             epoch,
-            "n0".into(),
+            nid("n0"),
         )
         .await,
     );
@@ -1096,7 +1111,7 @@ async fn a_stable_write_that_finds_its_writes_dropped_changes_the_verifier() {
             auth.clone(),
             "c".into(),
             epoch,
-            "n0".into(),
+            nid("n0"),
         )
         .await,
     );
@@ -1137,4 +1152,111 @@ async fn a_stable_write_that_finds_its_writes_dropped_changes_the_verifier() {
         before,
         "unstable writes dropped under the same verifier"
     );
+}
+
+/// `ObjectLeases` whose `take` of one file's lease waits until let go:
+/// a lease that's slow to come (the cluster electing a leader, say).
+struct StallingLeases {
+    inner: TestLeases,
+    stall: crate::types::LeaseResource,
+    go: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl ObjectLeases for StallingLeases {
+    async fn take(
+        &self,
+        resource: crate::types::LeaseResource,
+        desc: crate::types::Holder,
+    ) -> Result<Box<dyn ObjectGuard>, String> {
+        if resource == self.stall {
+            self.go.acquire().await.unwrap().forget();
+        }
+        self.inner.take(resource, desc).await
+    }
+}
+
+/// H-18: each file this node writes is locked on its own. A write to one
+/// file stuck taking its lease used to hold the one lock over every file
+/// it writes (and a close, the one `closing` lock over every COMMIT): now
+/// writes, COMMITs and `tidy` on other files go on meanwhile.
+#[tokio::test]
+async fn a_file_waiting_for_its_lease_holds_up_no_other_file() {
+    use crate::types::ObjType;
+    use std::time::Duration;
+    let pool = TestPool::new().await;
+    drop(pool.format().await);
+    let auth = Arc::new(LocalAuthority::default());
+    let epoch = grant(&auth, &POOL, "c").await;
+    let committer = Arc::new(
+        Committer::new(
+            Arc::new(pool.load().await),
+            auth.clone(),
+            "c".into(),
+            epoch,
+            nid("n0"),
+        )
+        .await,
+    );
+    let resource = "writer/a";
+    let epoch = grant(&auth, resource, "a").await;
+    let sink = Arc::new(DirectSink {
+        committer: committer.clone(),
+        writer: LeaseRef::new(crate::types::res(resource), epoch),
+    });
+    let fs = Arc::new(
+        FileSystem::load_writer(pool.dev().await, sink)
+            .await
+            .unwrap(),
+    );
+    let root = fs.root_dir();
+    let make = |name: &'static str| {
+        let fs = fs.clone();
+        async move {
+            fs.create_at(root, name, ObjType::File, &Default::default(), None)
+                .await
+                .unwrap()
+        }
+    };
+    let (slow, quick) = (make("slow").await, make("quick").await);
+    let leases = Arc::new(StallingLeases {
+        inner: TestLeases(auth.clone()),
+        stall: crate::committer::object_resource(slow),
+        go: tokio::sync::Semaphore::new(0),
+    });
+    let (_, backend) = serve_with(
+        fs,
+        Some(leases.clone() as Arc<dyn ObjectLeases>),
+        "a",
+        Duration::from_secs(600),
+    )
+    .await;
+
+    let stuck = tokio::spawn({
+        let backend = backend.clone();
+        async move { backend.write(slow, 0, b"slow", false).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stuck.is_finished(), "the lease isn't to be had yet");
+
+    let others = async {
+        backend.write(quick, 0, b"quick", false).await.unwrap();
+        backend.commit(quick).await.unwrap();
+        backend.commit(slow).await.unwrap();
+        backend.tidy().await;
+        backend.writing().await
+    };
+    let writing = tokio::time::timeout(Duration::from_secs(5), others)
+        .await
+        .expect("held up by the other file's lease");
+    assert_eq!(writing, vec![quick]);
+
+    leases.go.add_permits(1);
+    stuck.await.unwrap().unwrap();
+    let mut both = vec![slow, quick];
+    both.sort();
+    assert_eq!(backend.writing().await, both);
+    backend.close_all().await;
+    assert!(backend.writing().await.is_empty());
+    assert!(backend.files_is_empty(), "a slot outlived its file");
 }

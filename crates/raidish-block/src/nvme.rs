@@ -130,7 +130,7 @@ const SC_CONNECT_INVALID_PARAM: u16 = 0x82;
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RAIDISH_NVME_TRACE").is_some());
 
 macro_rules! trace {
-    ($($arg:tt)*) => { if *TRACE { eprintln!($($arg)*); } };
+    ($($arg:tt)*) => { if *TRACE { tracing::info!($($arg)*); } };
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -385,19 +385,22 @@ impl<D: PoolDevice + Send + Sync + 'static, R: Mutable> NvmeTcpServer<D, R> {
     pub async fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
         ensure_sync_loop(&self.target.fs, "nvme");
         for e in self.target.exports.all() {
-            println!(
+            tracing::info!(
                 "NVMe/TCP target {} (volume '{}', {} x {} byte LBAs)",
-                e.nqn, e.volume, e.nsze, LBA_SIZE
+                e.nqn,
+                e.volume,
+                e.nsze,
+                LBA_SIZE
             );
         }
-        println!("NVMe/TCP listening on {}", listener.local_addr()?);
+        tracing::info!("NVMe/TCP listening on {}", listener.local_addr()?);
 
         let target = self.target.clone();
         crate::net::accept_loop(listener, "nvme", move |stream, addr| {
             let target = target.clone();
             async move {
                 if let Err(e) = handle_connection(target, stream, addr.to_string()).await {
-                    eprintln!("nvme: {}: {}", addr, e);
+                    tracing::warn!("nvme: {}: {}", addr, e);
                 }
             }
         })
@@ -841,7 +844,7 @@ async fn execute<D: PoolDevice + Send + Sync + 'static, R: Mutable>(
             match q.ctrl.export.io.sync().await {
                 Ok(()) => fabrics(conn, &queue, &sqe, &data),
                 Err(e) => {
-                    eprintln!("nvme: {}: sync on shutdown failed: {}", conn.peer, e);
+                    tracing::warn!("nvme: {}: sync on shutdown failed: {}", conn.peer, e);
                     Some(Completion::generic(SC_INTERNAL))
                 }
             }
@@ -1148,7 +1151,7 @@ async fn io(q: &QueueInfo, sqe: &Sqe, data: &[u8]) -> Completion {
         (end <= export.nsze).then_some((slba * LBA_SIZE, (nlb * LBA_SIZE) as usize))
     };
     let fail = |what: &str, e: crate::fs::FileSystemError| {
-        eprintln!("nvme: {} {} failed: {}", what, sqe.cid(), e);
+        tracing::warn!("nvme: {} {} failed: {}", what, sqe.cid(), e);
         match e.kind() {
             crate::types::ErrorKind::NoSpace => Completion::generic(SC_CAPACITY_EXCEEDED),
             _ => Completion::generic(SC_INTERNAL),
@@ -1178,7 +1181,7 @@ async fn io(q: &QueueInfo, sqe: &Sqe, data: &[u8]) -> Completion {
                     match io.write(offset, data).await {
                         Ok(n) if n == data.len() => fua(io, sqe, &fail).await,
                         Ok(n) => {
-                            eprintln!(
+                            tracing::info!(
                                 "nvme: short write {} ({} of {} bytes)",
                                 sqe.cid(),
                                 n,

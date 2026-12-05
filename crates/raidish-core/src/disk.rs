@@ -90,6 +90,18 @@ impl fmt::Display for DiskError {
     }
 }
 
+impl std::error::Error for DiskError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DiskError::IoError(e) => Some(e),
+            #[cfg(not(target_arch = "wasm32"))]
+            DiskError::TungsteniteError(e) => Some(e),
+            DiskError::InvalidUri(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 impl From<std::io::Error> for DiskError {
     fn from(error: std::io::Error) -> Self {
         DiskError::IoError(error)

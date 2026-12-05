@@ -4,6 +4,11 @@ use super::*;
 use crate::node_facts::{CpuFacts, HostFacts, LibvirtFacts, PeerFacts, Probe};
 use crate::vm::judged_domain;
 
+/// Node `k`.
+fn nid(k: u64) -> crate::types::NodeId {
+    crate::types::NodeId::from_raw(k)
+}
+
 const VM: &str = "<domain type='kvm'><name>v</name>
   <memory unit='MiB'>512</memory>
   <os><type arch='x86_64' machine='pc-q35-10.2'>hvm</type></os>
@@ -15,9 +20,9 @@ const VM: &str = "<domain type='kvm'><name>v</name>
     <interface type='bridge'><source bridge='br0'/></interface>
   </devices></domain>";
 
-fn node(name: &str, cpu: &str, qemu: &str) -> NodeFacts {
+fn node(name: crate::types::NodeId, cpu: &str, qemu: &str) -> NodeFacts {
     NodeFacts {
-        node: name.into(),
+        node: name,
         peer_io: true,
         host: HostFacts {
             arch: "x86_64".into(),
@@ -45,11 +50,11 @@ fn node(name: &str, cpu: &str, qemu: &str) -> NodeFacts {
 }
 
 /// `from` reaches `to`'s libvirt fine.
-fn reaches(from: &mut NodeFacts, to: &str) {
+fn reaches(from: &mut NodeFacts, to: crate::types::NodeId) {
     from.peers.insert(
-        to.into(),
+        to,
         PeerFacts {
-            host: to.into(),
+            host: to.name(),
             libvirt: Some(Probe {
                 ok: true,
                 ..Default::default()
@@ -64,9 +69,9 @@ fn reaches(from: &mut NodeFacts, to: &str) {
 }
 
 fn pair() -> (NodeFacts, NodeFacts) {
-    let mut a = node("node-0", "AMD Ryzen 9 5900X", "10.2.1");
-    reaches(&mut a, "node-1");
-    (a, node("node-1", "AMD Ryzen 9 7900X3D", "10.2.1"))
+    let mut a = node(nid(0), "AMD Ryzen 9 5900X", "10.2.1");
+    reaches(&mut a, nid(1));
+    (a, node(nid(1), "AMD Ryzen 9 7900X3D", "10.2.1"))
 }
 
 #[test]
@@ -92,10 +97,10 @@ fn reads_what_a_domain_needs() {
 #[test]
 fn a_matching_pair_moves_live() {
     let (a, b) = pair();
-    let v = check(&needs(VM).unwrap(), "node-1", Some(&a), Some(&b), None);
+    let v = check(&needs(VM).unwrap(), nid(1), Some(&a), Some(&b), None);
     assert_eq!(v.mode, Mode::Live, "{:?}", v);
     // Not running: a move is where it starts; nothing live is checked.
-    let v = check(&needs(VM).unwrap(), "node-1", None, Some(&b), None);
+    let v = check(&needs(VM).unwrap(), nid(1), None, Some(&b), None);
     assert_eq!(v.mode, Mode::Live);
 }
 
@@ -105,21 +110,21 @@ fn what_it_cant_run_without_rules_the_node_out() {
     let lv = b.libvirt.as_mut().unwrap();
     lv.networks.clear();
     lv.machines = vec!["pc-i440fx-9.0".into()];
-    let v = check(&needs(VM).unwrap(), "node-1", Some(&a), Some(&b), None);
+    let v = check(&needs(VM).unwrap(), nid(1), Some(&a), Some(&b), None);
     assert_eq!(v.mode, Mode::No);
     let why = v.why();
     assert!(why.contains("network 'lan'"), "{}", why);
     assert!(why.contains("machine type 'pc-q35-10.2'"), "{}", why);
 
-    let mut c = node("node-2", "x", "10.2.1");
+    let mut c = node(nid(2), "x", "10.2.1");
     c.libvirt = None;
     assert_eq!(
-        check(&needs(VM).unwrap(), "node-2", Some(&a), Some(&c), None).mode,
+        check(&needs(VM).unwrap(), nid(2), Some(&a), Some(&c), None).mode,
         Mode::No
     );
-    let mut d = node("node-2", "x", "10.2.1");
+    let mut d = node(nid(2), "x", "10.2.1");
     d.host.kvm = false;
-    let v = check(&needs(VM).unwrap(), "node-2", Some(&a), Some(&d), None);
+    let v = check(&needs(VM).unwrap(), nid(2), Some(&a), Some(&d), None);
     assert!(v.why().contains("no KVM"), "{:?}", v);
 }
 
@@ -128,35 +133,32 @@ fn what_only_rules_out_live_makes_it_cold() {
     let n = needs(VM).unwrap();
     // libvirt TLS not reachable.
     let (mut a, b) = pair();
-    let p = a.peers.get_mut("node-1").unwrap();
+    let p = a.peers.get_mut(&nid(1)).unwrap();
     p.libvirt = Some(Probe {
         ok: false,
         error: Some("nothing listens on node1:16514".into()),
         ..Default::default()
     });
-    let v = check(&n, "node-1", Some(&a), Some(&b), None);
+    let v = check(&n, nid(1), Some(&a), Some(&b), None);
     assert_eq!(v.mode, Mode::Cold);
     assert!(v.why().contains("nothing listens"));
 
     // Older qemu there.
     let (a, mut b) = pair();
     b.libvirt.as_mut().unwrap().qemu_version = "9.2.0".into();
-    let v = check(&n, "node-1", Some(&a), Some(&b), None);
+    let v = check(&n, nid(1), Some(&a), Some(&b), None);
     assert_eq!(v.mode, Mode::Cold);
     assert!(v.why().contains("older"), "{}", v.why());
 
     // No peer I/O on one.
     let (a, mut b) = pair();
     b.peer_io = false;
-    assert_eq!(
-        check(&n, "node-1", Some(&a), Some(&b), None).mode,
-        Mode::Cold
-    );
+    assert_eq!(check(&n, nid(1), Some(&a), Some(&b), None).mode, Mode::Cold);
 
     // A migration's TLS failed before.
     let (mut a, b) = pair();
-    a.peers.get_mut("node-1").unwrap().migrate_tls_error = Some("x509".into());
-    let v = check(&n, "node-1", Some(&a), Some(&b), None);
+    a.peers.get_mut(&nid(1)).unwrap().migrate_tls_error = Some("x509".into());
+    let v = check(&n, nid(1), Some(&a), Some(&b), None);
     assert!(v.why().contains("migrate_tls_x509_cert_dir"), "{}", v.why());
 
     // The target says it can't give it that CPU.
@@ -165,7 +167,7 @@ fn what_only_rules_out_live_makes_it_cold() {
         cpu: Some(Err("host CPU lacks avx512f".into())),
         available: Some(Bytes::from_mib(2048)),
     };
-    let v = check(&n, "node-1", Some(&a), Some(&b), Some(&live));
+    let v = check(&n, nid(1), Some(&a), Some(&b), Some(&live));
     assert_eq!(v.mode, Mode::Cold);
     assert!(v.why().contains("avx512f"));
 }
@@ -174,20 +176,20 @@ fn what_only_rules_out_live_makes_it_cold() {
 fn cpu_modes() {
     let (a, b) = pair();
     let pass = needs("<domain type='kvm'><cpu mode='host-passthrough'/></domain>").unwrap();
-    let v = check(&pass, "node-1", Some(&a), Some(&b), None);
+    let v = check(&pass, nid(1), Some(&a), Some(&b), None);
     assert_eq!(v.mode, Mode::Cold);
     assert!(v.why().contains("cpu-baseline"), "{}", v.why());
     // The same CPU both sides: fine.
     let mut same = b.clone();
     same.host.cpu_model = a.host.cpu_model.clone();
     assert_eq!(
-        check(&pass, "node-1", Some(&a), Some(&same), None).mode,
+        check(&pass, nid(1), Some(&a), Some(&same), None).mode,
         Mode::Live
     );
 
     let tsc = needs("<domain type='kvm'><cpu mode='custom'><model>EPYC</model><feature policy='require' name='invtsc'/></cpu></domain>").unwrap();
     assert!(
-        check(&tsc, "node-1", Some(&a), Some(&b), None)
+        check(&tsc, nid(1), Some(&a), Some(&b), None)
             .why()
             .contains("invtsc")
     );
@@ -205,7 +207,7 @@ fn cpu_modes() {
     let mut old = b.clone();
     old.libvirt.as_mut().unwrap().cpu_models = vec!["EPYC".into()];
     assert_eq!(
-        check(&hm, "node-1", Some(&a), Some(&old), None).mode,
+        check(&hm, nid(1), Some(&a), Some(&old), None).mode,
         Mode::Cold
     );
     // No <cpu>: nothing to ask, fine anywhere.
@@ -220,13 +222,7 @@ fn not_enough_memory_is_a_warning() {
         cpu: Some(Ok("identical".into())),
         available: Some(Bytes::from_mib(100)),
     };
-    let v = check(
-        &needs(VM).unwrap(),
-        "node-1",
-        Some(&a),
-        Some(&b),
-        Some(&live),
-    );
+    let v = check(&needs(VM).unwrap(), nid(1), Some(&a), Some(&b), Some(&live));
     assert_eq!(v.mode, Mode::Live);
     assert!(
         v.reasons
@@ -238,7 +234,7 @@ fn not_enough_memory_is_a_warning() {
 #[test]
 fn a_node_that_never_reported_is_cold_at_best() {
     let (a, _) = pair();
-    let v = check(&needs(VM).unwrap(), "node-1", Some(&a), None, None);
+    let v = check(&needs(VM).unwrap(), nid(1), Some(&a), None, None);
     assert_eq!(v.mode, Mode::Cold);
 }
 

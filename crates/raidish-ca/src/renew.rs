@@ -147,7 +147,7 @@ impl CaService {
             // Just renewed through a peer, and this view is behind; or a
             // certificate this CA never issued (it's left alone).
             if !self.renewer.said_unknown.swap(true, Ordering::Relaxed) {
-                println!(
+                tracing::info!(
                     "ca: this node's certificate ({}) isn't on record: not renewed",
                     facts.serial
                 );
@@ -178,9 +178,11 @@ impl CaService {
         let (issued, key_pem) = self.renew_self(&leaf).await.map_err(again)?;
         self.install(id, &issued.cert_pem, &key_pem)
             .map_err(again)?;
-        println!(
+        tracing::info!(
             "ca: renewed this node's certificate ({}): {} → {}",
-            why, facts.serial, issued.serial
+            why,
+            facts.serial,
+            issued.serial
         );
         if self.renewer.failing.swap(false, Ordering::Relaxed) {
             self.event(
@@ -260,7 +262,7 @@ impl CaService {
     }
 
     fn renew_failed(&self, e: &str, retry: Duration) {
-        eprintln!(
+        tracing::info!(
             "ca: renewing this node's certificate: {} (again in {}s)",
             e,
             retry.as_secs()

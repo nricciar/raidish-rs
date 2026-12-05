@@ -163,15 +163,44 @@ pub fn decode_response(msg: &[u8]) -> Option<(u8, u64)> {
     Some((msg[0], u64::from_le_bytes(msg[1..9].try_into().unwrap())))
 }
 
+/// One request off the wire, read in place.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WsRequest<'a> {
     data: &'a [u8],
+    /// From a caller who may only read (`read_only`): its epoch is
+    /// ignored, read as 0.
+    unfenced: bool,
+}
+
+/// The id of a request too short to parse, if it got that far (else 0):
+/// echoed in the refusal, so the client's request fails instead of
+/// waiting for a reply that never comes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn request_id(data: &[u8]) -> u64 {
+    data.get(15..23)
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> WsRequest<'a> {
     pub fn parse(data: &'a [u8]) -> Option<Self> {
-        (data.len() >= WS_REQUEST_HEADER_LEN).then_some(Self { data })
+        (data.len() >= WS_REQUEST_HEADER_LEN).then_some(Self {
+            data,
+            unfenced: false,
+        })
+    }
+
+    /// The same request from a caller who may only read: a write or a
+    /// flush is refused (`Forbidden`), and anything else carries no epoch
+    /// (read as 0), since only writers may raise the fencing floor.
+    pub fn read_only(self) -> Result<Self, WsStatus> {
+        match self.op() {
+            Some(WsOp::Write | WsOp::Flush) => Err(WsStatus::Forbidden),
+            _ => Ok(Self {
+                unfenced: true,
+                ..self
+            }),
+        }
     }
 
     pub fn op(&self) -> Option<WsOp> {
@@ -195,7 +224,10 @@ impl<'a> WsRequest<'a> {
     }
 
     pub fn epoch(&self) -> Epoch {
-        Epoch::from_le_bytes(self.data[23..31].try_into().unwrap())
+        match self.unfenced {
+            true => Epoch::default(),
+            false => Epoch::from_le_bytes(self.data[23..31].try_into().unwrap()),
+        }
     }
 
     /// The stamp, or None for a kind this version doesn't know.
@@ -212,6 +244,12 @@ impl<'a> WsRequest<'a> {
     /// Write payload, if it is exactly `count` blocks.
     pub fn write_data(&self) -> Option<&[u8]> {
         let payload = &self.data[WS_REQUEST_HEADER_LEN..];
-        (payload.len() == self.count() as usize * BLOCK_SIZE).then_some(payload)
+        // Checked: `count` is the peer's, and usize is 32 bits on wasm (H-9).
+        let want = (self.count() as usize).checked_mul(BLOCK_SIZE)?;
+        (payload.len() == want).then_some(payload)
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "tests/websocket_tests.rs"]
+mod tests;

@@ -12,6 +12,7 @@ use crate::session::{now_ms, tab_hidden};
 use crate::vms::{Console, ConsolePreview, REFRESH_MS, confirm, state, state_tag};
 use gloo_timers::callback::Interval;
 use raidish_types::api_types::Mode;
+use raidish_types::types::NodeId;
 use std::collections::VecDeque;
 use web_sys::HtmlTextAreaElement;
 use yew::prelude::*;
@@ -88,7 +89,7 @@ pub struct VmPage {
     /// Where it can move, and how.
     check: Option<api::CheckView>,
     /// Where it was (node, running) when that was asked.
-    checked_at: Option<(Option<String>, bool)>,
+    checked_at: Option<(Option<NodeId>, bool)>,
     _timer: Interval,
 }
 
@@ -154,7 +155,7 @@ impl Component for VmPage {
                         self.missing = self.vm.is_none();
                         // Where it can move: again once it's somewhere else
                         // (or started, or stopped).
-                        let at = self.vm.as_ref().map(|v| (v.node.clone(), v.running()));
+                        let at = self.vm.as_ref().map(|v| (v.node, v.running()));
                         if self.vm.is_some() && self.checked_at != at {
                             self.checked_at = at;
                             let n = name.clone();
@@ -440,14 +441,14 @@ impl VmPage {
         });
     }
 
-    fn nodes(&self, ctx: &Context<Self>) -> Vec<String> {
-        let mut nodes: Vec<String> = ctx
+    fn nodes(&self, ctx: &Context<Self>) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = ctx
             .props()
             .cluster
             .as_ref()
-            .map(|c| c.members.iter().map(|m| m.id.name()).collect())
+            .map(|c| c.members.iter().map(|m| m.id).collect())
             .unwrap_or_default();
-        nodes.sort_by_key(|n| (n.len(), n.clone()));
+        nodes.sort();
         nodes
     }
 
@@ -486,7 +487,7 @@ impl VmPage {
     }
 
     /// How a move to `node` would go, if known.
-    fn verdict(&self, node: &str) -> Option<&api::Verdict> {
+    fn verdict(&self, node: NodeId) -> Option<&api::Verdict> {
         self.check
             .as_ref()?
             .verdicts
@@ -495,13 +496,12 @@ impl VmPage {
     }
 
     fn move_dialog(&self, ctx: &Context<Self>, vm: &VmView) -> Option<Callback<MouseEvent>> {
-        let here = vm.node.clone().unwrap_or_default();
         // Not the nodes it can't run on at all.
-        let others: Vec<String> = self
+        let others: Vec<NodeId> = self
             .nodes(ctx)
             .into_iter()
-            .filter(|n| *n != here)
-            .filter(|n| self.verdict(n).is_none_or(|v| v.mode != Mode::No))
+            .filter(|n| Some(*n) != vm.node)
+            .filter(|n| self.verdict(*n).is_none_or(|v| v.mode != Mode::No))
             .collect();
         if others.is_empty() || vm.spec.disks.error().is_some() {
             return None;
@@ -509,13 +509,14 @@ impl VmPage {
         let running = vm.running();
         let labels: Vec<String> = others
             .iter()
-            .map(|n| match self.verdict(n).map(|v| v.mode) {
+            .map(|n| match self.verdict(*n).map(|v| v.mode) {
                 Some(Mode::Live) if running => format!("{} · live", n),
                 Some(Mode::Cold) if running => format!("{} · cold (shut down, started there)", n),
-                _ => n.clone(),
+                _ => n.name(),
             })
             .collect();
-        let opts: Vec<(&str, &str)> = others
+        let names: Vec<String> = others.iter().map(|n| n.name()).collect();
+        let opts: Vec<(&str, &str)> = names
             .iter()
             .zip(&labels)
             .map(|(n, l)| (n.as_str(), l.as_str()))
@@ -523,16 +524,16 @@ impl VmPage {
         // Live first.
         let first = others
             .iter()
-            .find(|n| self.verdict(n).is_some_and(|v| v.mode == Mode::Live))
+            .find(|n| self.verdict(**n).is_some_and(|v| v.mode == Mode::Live))
             .unwrap_or(&others[0])
-            .clone();
+            .name();
         let notes: Vec<(String, String)> = self
             .check
             .iter()
             .flat_map(|c| c.verdicts.iter())
             .filter(|v| running || v.mode == Mode::No)
             .filter(|v| v.mode != Mode::Live)
-            .map(|v| (v.node.clone(), v.why()))
+            .map(|v| (v.node.name(), v.why()))
             .collect();
         let spec = Spec::new(&format!("Move {}?", vm.spec.name), "Move")
             .message(html! { <>
@@ -755,7 +756,7 @@ impl VmPage {
                 <div class="placement">
                     <div class="fact-label">{ "Placement" }</div>
                     <div class="kv small">
-                        <span>{ "Node" }</span><span>{ vm.node.clone().unwrap_or_else(|| "none (its disks aren't served)".into()) }</span>
+                        <span>{ "Node" }</span><span>{ vm.node.map_or_else(|| "none (its disks aren't served)".into(), |n| n.name()) }</span>
                         <span>{ "Follows" }</span><span>{ vm.spec.disks.anchor().map_or("—".into(), |a| format!("volume {}", a)) }</span>
                         <span>{ "Keep running" }</span><span>{ if vm.want_running { "yes, restarted if it stops" } else { "no" } }</span>
                     </div>
@@ -793,7 +794,7 @@ impl VmPage {
                         html! {
                             <li title={all}>
                                 <span class={classes!("tag", cls)}>{ text }</span>
-                                <span class="mono">{ v.node.clone() }</span>
+                                <span class="mono">{ v.node.name() }</span>
                                 if !why.is_empty() { <span class="muted small">{ why }</span> }
                             </li>
                         }

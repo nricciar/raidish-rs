@@ -160,7 +160,7 @@ impl Vdev for Mirror {
         }
         self.acks.record(ok_mask(&self.members, &results));
         if failures > 0 {
-            eprintln!(
+            tracing::warn!(
                 "WARN: {} mirror member(s) failed writing blocks {}..{}",
                 failures,
                 start,

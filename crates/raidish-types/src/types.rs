@@ -372,6 +372,15 @@ impl NodeId {
     pub fn name(self) -> String {
         self.to_string()
     }
+
+    /// `nodes`' names, `", "`-separated (for messages).
+    pub fn join(nodes: &[NodeId]) -> String {
+        nodes
+            .iter()
+            .map(|n| n.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl fmt::Display for NodeId {
@@ -388,6 +397,95 @@ impl std::str::FromStr for NodeId {
             .and_then(|id| id.parse().ok())
             .map(NodeId)
             .ok_or_else(|| name_err("node", s, "node-<id>"))
+    }
+}
+
+/// Node ids as their names (`node-<id>`) in JSON: how fields that name a
+/// node (a lease holder's, a dataset's placement, a cordon) have always
+/// been written, while Raft's own ids stay numbers (`NodeId` itself is
+/// `#[serde(transparent)]`). For `#[serde(with = ...)]`.
+pub mod node_name {
+    use super::NodeId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(n: &NodeId, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(n)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<NodeId, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+
+    /// A node id as its name, inside another type.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Named(pub NodeId);
+
+    impl serde::Serialize for Named {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            serialize(&self.0, s)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Named {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            deserialize(d).map(Named)
+        }
+    }
+
+    /// `Option<NodeId>`.
+    pub mod opt {
+        use super::{Named, NodeId};
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub fn serialize<S: Serializer>(n: &Option<NodeId>, s: S) -> Result<S::Ok, S::Error> {
+            n.map(Named).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NodeId>, D::Error> {
+            Ok(Option::<Named>::deserialize(d)?.map(|n| n.0))
+        }
+    }
+
+    /// `Vec<NodeId>`.
+    pub mod vec {
+        use super::{Named, NodeId};
+        use serde::{Deserialize, Deserializer, Serializer};
+
+        pub fn serialize<S: Serializer>(v: &[NodeId], s: S) -> Result<S::Ok, S::Error> {
+            s.collect_seq(v.iter().map(|n| Named(*n)))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<NodeId>, D::Error> {
+            Ok(Vec::<Named>::deserialize(d)?
+                .into_iter()
+                .map(|n| n.0)
+                .collect())
+        }
+    }
+
+    /// `BTreeMap<NodeId, V>`.
+    pub mod keys {
+        use super::{Named, NodeId};
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+        use std::collections::BTreeMap;
+
+        pub fn serialize<S: Serializer, V: Serialize>(
+            m: &BTreeMap<NodeId, V>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            s.collect_map(m.iter().map(|(k, v)| (Named(*k), v)))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+            d: D,
+        ) -> Result<BTreeMap<NodeId, V>, D::Error> {
+            Ok(BTreeMap::<Named, V>::deserialize(d)?
+                .into_iter()
+                .map(|(k, v)| (k.0, v))
+                .collect())
+        }
     }
 }
 
@@ -446,9 +544,9 @@ pub enum LeaseResource {
     /// The NFSv4 state owner's (see `crate::nfs::v4`).
     Nfs4,
     /// A dataset's writer: who runs volume / service `name`.
-    Dataset(String),
+    Dataset(DatasetName),
     /// A node's agent, held for as long as it runs.
-    Node(String),
+    Node(NodeId),
     /// A writer process (an agent's, or a CLI tool's), named by node or
     /// process; metaslabs are lent to it.
     Writer(String),
@@ -457,12 +555,12 @@ pub enum LeaseResource {
 }
 
 impl LeaseResource {
-    pub fn dataset(name: impl Into<String>) -> Self {
-        LeaseResource::Dataset(name.into())
+    pub fn dataset(name: &DatasetName) -> Self {
+        LeaseResource::Dataset(name.clone())
     }
 
-    pub fn node(name: impl Into<String>) -> Self {
-        LeaseResource::Node(name.into())
+    pub fn node(node: NodeId) -> Self {
+        LeaseResource::Node(node)
     }
 
     pub fn writer(name: impl Into<String>) -> Self {
@@ -497,8 +595,8 @@ impl std::str::FromStr for LeaseResource {
             None if s == "pool" => LeaseResource::Pool,
             None if s == "nfs4" => LeaseResource::Nfs4,
             Some((_, "")) | None => return Err(bad()),
-            Some(("ds", n)) => LeaseResource::dataset(n),
-            Some(("node", n)) => LeaseResource::node(n),
+            Some(("ds", n)) => LeaseResource::Dataset(n.parse().map_err(|_| bad())?),
+            Some(("node", n)) => LeaseResource::Node(n.parse().map_err(|_| bad())?),
             Some(("writer", n)) => LeaseResource::writer(n),
             Some(("obj", id)) => LeaseResource::Object(FileId(id.parse().map_err(|_| bad())?)),
             Some(_) => return Err(bad()),
@@ -544,9 +642,13 @@ pub enum HolderRole {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holder {
     pub role: HolderRole,
-    /// The node it runs on (`node-<id>`), if it's a node's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node: Option<String>,
+    /// The node it runs on, if it's a node's.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "node_name::opt"
+    )]
+    pub node: Option<NodeId>,
     /// Where that node's frontend listens (an agent's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
@@ -556,10 +658,10 @@ pub struct Holder {
 }
 
 impl Holder {
-    pub fn new(role: HolderRole, node: Option<&str>) -> Self {
+    pub fn new(role: HolderRole, node: Option<NodeId>) -> Self {
         Holder {
             role,
-            node: node.map(str::to_string),
+            node,
             ..Default::default()
         }
     }
@@ -575,8 +677,8 @@ impl Holder {
     }
 
     /// Its node, if it has one and is `role`.
-    pub fn node_as(&self, role: HolderRole) -> Option<&str> {
-        self.node.as_deref().filter(|_| self.role == role)
+    pub fn node_as(&self, role: HolderRole) -> Option<NodeId> {
+        self.node.filter(|_| self.role == role)
     }
 }
 
@@ -814,6 +916,30 @@ name_type!(
     /// A VM's name (its libvirt domain's, and its definition's in the pool).
     VmName,
     check_vm
+);
+
+fn check_network(name: &str) -> Result<(), NameError> {
+    let first_ok = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if first_ok && name.len() <= 64 && plain_chars(name, &[]) {
+        Ok(())
+    } else {
+        Err(name_err(
+            "network",
+            name,
+            "1 to 64 of A-Z a-z 0-9 . _ -, starting with a letter, digit or _",
+        ))
+    }
+}
+
+name_type!(
+    /// A libvirt network, as the new-VM form takes it: plain characters
+    /// only, so `vm_def::template` needs no escaping. A definition sent as
+    /// XML may name any network libvirt has (the server parses it).
+    NetworkName,
+    check_network
 );
 
 fn check_snapshot(name: &str) -> Result<(), NameError> {
@@ -1063,7 +1189,8 @@ pub struct DatasetProps {
     /// Nodes (by name) that may run the dataset, most preferred first. It
     /// runs on the first live one and stays there (no fail-back) until
     /// moved. Empty: any node.
-    pub nodes: Vec<String>,
+    #[serde(with = "node_name::vec")]
+    pub nodes: Vec<NodeId>,
     /// A volume's: export it and attach the kernel device wherever it runs.
     /// None: only run by hand (`nbd` / `nvme`).
     pub automount: Option<Transport>,
@@ -1071,7 +1198,8 @@ pub struct DatasetProps {
     pub enabled: bool,
     /// Asked to move to this node (`volume move`): it goes there while that
     /// node is live, and the node clears this once it runs the volume.
-    pub move_to: Option<String>,
+    #[serde(with = "node_name::opt")]
+    pub move_to: Option<NodeId>,
     /// An `etcd` dataset's: the port every node takes its clients on (they
     /// reach it wherever it runs, see `crate::frontend`).
     #[serde(default)]
@@ -1094,7 +1222,7 @@ impl Default for DatasetProps {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotInfo {
     /// `volume@snapshot`.
-    pub name: String,
+    pub name: SnapshotRef,
     pub txg: Txg,
     /// Names these contents in any pool (kept by send/receive).
     pub guid: u64,
@@ -1103,13 +1231,13 @@ pub struct SnapshotInfo {
     /// Bytes only it references (freed if it's destroyed).
     pub unique_bytes: u64,
     /// Volumes cloned from it.
-    pub clones: Vec<String>,
+    pub clones: Vec<DatasetName>,
 }
 
 impl SnapshotInfo {
     /// The snapshot's own name (after the `@`).
     pub fn short(&self) -> &str {
-        self.name.split_once('@').map_or(&self.name, |(_, s)| s)
+        self.name.snap.as_str()
     }
 }
 

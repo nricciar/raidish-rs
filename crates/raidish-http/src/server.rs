@@ -34,9 +34,10 @@ pub async fn listen(
         .cluster_members(port)
         .map_err(|e| format!("cluster: {}", e))?;
     // The node's name comes from its id: the pool position of its first disk.
-    let name = members.me.name();
+    let node_id = members.me;
+    let name = node_id.name();
     let data_dir = config.data_dir(&name);
-    println!(
+    tracing::info!(
         "cluster: node {} ({}), {} member{}",
         members.me,
         name,
@@ -111,7 +112,7 @@ pub async fn listen(
     node.observe_pki(trust.clone());
     // What happens on this node goes to the activity log (through
     // whichever node is the committer).
-    let events = crate::events::EventSink::new(&name);
+    let events = crate::events::EventSink::new(node_id);
     let ca = raidish_ca::CaService::start(
         node.clone(),
         raidish_ca::CaOptions {
@@ -135,7 +136,7 @@ pub async fn listen(
     let files: crate::files_api::WriterSlot = Default::default();
     let mut nfs_backend = None;
     let vms = config.vm.as_ref().map(|c| {
-        println!("vm: running VMs through libvirt ({})", c.virsh().uri);
+        tracing::info!("vm: running VMs through libvirt ({})", c.virsh().uri);
         Arc::new(crate::vm::VmRuntime::new(
             c,
             crate::agent::Agent::nbd_target(&config.automount),
@@ -176,7 +177,7 @@ pub async fn listen(
     let facts: crate::node_facts::FactsHandle = Default::default();
     {
         let collector = crate::node_facts::Collector {
-            node: name.clone(),
+            node: node_id,
             peers: node.members.peers.clone(),
             vm: vms.clone(),
             roots: match &node_tls {
@@ -215,14 +216,14 @@ pub async fn listen(
                 node.clone(),
                 access.clone(),
                 cluster::lease::LeaseClient::local(node.clone()),
-                name.clone(),
+                node_id,
                 events.clone(),
                 rx,
             ));
             committer_task = Some((tx, task));
         }
         let mut agent = crate::agent::Agent::new(
-            name.clone(),
+            node_id,
             node.clone(),
             admin.clone(),
             access,
@@ -258,12 +259,12 @@ pub async fn listen(
             let ensure = node.clone();
             tokio::spawn(async move {
                 while let Err(e) = ensure.ensure_service_key().await {
-                    eprintln!("services: making the service key: {}", e);
+                    tracing::warn!("services: making the service key: {}", e);
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
             });
             let fe = crate::frontend::Frontend::new(
-                name.clone(),
+                node_id,
                 services.clone(),
                 auth,
                 service_tls,
@@ -287,18 +288,14 @@ pub async fn listen(
                 crate::nfs::backend::Backend::new(
                     std::sync::Arc::new(move || slot.read().clone()),
                     Some(std::sync::Arc::new(leases)),
-                    name.clone(),
+                    node_id,
                 )
                 .with_peers(peers.clone()),
             );
             match crate::nfs::start(&nfs.addr(), backend.clone(), Some(peers.clone())).await {
                 Ok((addr, v4)) => {
-                    println!("nfs: serving NFSv3 and NFSv4.1 on {}", addr);
-                    tokio::spawn(crate::nfs::peers::own_v4_state(
-                        v4.clone(),
-                        peers,
-                        name.clone(),
-                    ));
+                    tracing::info!("nfs: serving NFSv3 and NFSv4.1 on {}", addr);
+                    tokio::spawn(crate::nfs::peers::own_v4_state(v4.clone(), peers, node_id));
                     nfs_backend = Some((backend, v4));
                 }
                 Err(e) => return Err(format!("nfs: {}: {}", nfs.addr(), e)),
@@ -309,7 +306,7 @@ pub async fn listen(
     if let Some(t) = &node_tls {
         warn_expiry(t);
     }
-    println!("dashboard: {}://localhost:{}/", crate::tls::scheme(), port);
+    tracing::info!("dashboard: {}://localhost:{}/", crate::tls::scheme(), port);
     // The agent's drain, plus time for it to stop what's left.
     let agent_limit = config.automount.drain_timeout() + std::time::Duration::from_secs(90);
     let shutdown = async move {
@@ -318,7 +315,7 @@ pub async fn listen(
         if let Some(task) = agent_task
             && tokio::time::timeout(agent_limit, task).await.is_err()
         {
-            eprintln!(
+            tracing::info!(
                 "agent: didn't stop in {}s; stopping anyway",
                 agent_limit.as_secs()
             );
@@ -327,28 +324,30 @@ pub async fn listen(
             let _ = tx.send(true);
             let limit = std::time::Duration::from_secs(15);
             if tokio::time::timeout(limit, task).await.is_err() {
-                eprintln!("committer: didn't stop in time; stopping anyway");
+                tracing::info!("committer: didn't stop in time; stopping anyway");
             }
         }
     };
     api::listen(
-        disks,
-        pool,
-        address,
-        port,
-        node,
-        floor,
-        pool_map,
-        slot,
-        agent_state,
-        files,
-        node_tls.as_ref(),
-        auth,
-        nfs_backend,
-        vms,
-        facts,
-        events,
-        ca,
+        api::ServerDeps {
+            disks,
+            pool,
+            address,
+            port,
+            cluster: node,
+            floor,
+            pool_map,
+            committer: slot,
+            agent: agent_state,
+            files,
+            tls: node_tls.as_ref(),
+            auth,
+            nfs: nfs_backend,
+            vms,
+            facts,
+            events,
+            ca,
+        },
         shutdown,
     )
     .await;
@@ -370,7 +369,7 @@ fn warn_expiry(tls: &crate::tls::TlsConfig) {
         .and_then(|c| raidish_auth::ca::facts(c).ok())
         .map(|f| ::time::Duration::milliseconds((f.not_after_ms - f.not_before_ms) as i64))
         .unwrap_or(::time::Duration::days(90));
-    println!(
+    tracing::info!(
         "tls: serving as '{}' ({}), certificate expires {}",
         info.name,
         info.role.map(|r| r.to_string()).unwrap_or("?".into()),
@@ -378,7 +377,7 @@ fn warn_expiry(tls: &crate::tls::TlsConfig) {
     );
     let soon: ::time::Duration = std::cmp::min(life / 3, ::time::Duration::days(30));
     if left < soon {
-        eprintln!(
+        tracing::warn!(
             "WARNING: this node's certificate ('{}') {} on {}: nodes renew their own, \
              so see why not in `raidish ca status` and this log; `raidish ca renew --node` \
              renews it now",

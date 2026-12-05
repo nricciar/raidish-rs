@@ -225,3 +225,46 @@ async fn a_dropped_file_writer_gives_its_space_back() {
     fs.commit_txg().await.unwrap();
     assert!(fs.find_orphaned_blocks().await.unwrap().is_empty());
 }
+
+/// H-31: the pool's errors are `std::error::Error`s whose causes can be
+/// walked: a disk's I/O error under a RAID-Z error under a filesystem one.
+#[test]
+fn h31_errors_chain_to_their_cause() {
+    use std::error::Error;
+    let io = std::io::Error::other("platter fell off");
+    let e =
+        FileSystemError::RaidZError(crate::raidz::RaidZError::DiskError(DiskError::IoError(io)));
+    let mut chain = vec![e.to_string()];
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        chain.push(c.to_string());
+        cause = c.source();
+    }
+    assert_eq!(chain.len(), 4, "{:?}", chain);
+    assert_eq!(chain[3], "platter fell off");
+    assert!(FileSystemError::FileNotFound.source().is_none());
+    // Usable where any error is: boxed, with `?`.
+    let boxed: Box<dyn Error + Send + Sync> = FileSystemError::NotFormatted.into();
+    assert_eq!(boxed.to_string(), "Not formatted");
+}
+
+/// H-9: a pool's members are sized from those that answer: one offline
+/// doesn't fail it (and with none answering, it fails).
+#[tokio::test]
+async fn h9_capacity_is_found_with_a_member_offline() {
+    use crate::coords::PoolDiskIdx;
+    use crate::disks::DISK_LABEL_BLOCKS;
+    let (_a, a) = create_test_disk_file().await;
+    let (_b, b) = create_test_disk_file().await;
+    let gone = a.with_extension("missing");
+    let p = [
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        gone.to_str().unwrap(),
+    ];
+    let disks = crate::disks::DiskSet::new(&p).await;
+    let all: Vec<PoolDiskIdx> = PoolDiskIdx::all(3).collect();
+    let want = (100 * 1024 * 1024 / BLOCK_SIZE) as u64 - DISK_LABEL_BLOCKS;
+    assert_eq!(disks.shard_capacity(&all).await.unwrap(), want);
+    assert!(disks.shard_capacity(&all[2..]).await.is_err());
+}

@@ -169,7 +169,7 @@ pub struct NewVm {
     /// A volume holding an install ISO, attached as a cdrom.
     pub iso: Option<DatasetName>,
     /// A libvirt network for one virtio NIC; None: no network.
-    pub network: Option<String>,
+    pub network: Option<crate::types::NetworkName>,
 }
 
 /// A libvirt memory amount: `n` in `unit` (KiB if none, as libvirt has

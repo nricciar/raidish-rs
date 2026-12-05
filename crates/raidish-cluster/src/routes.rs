@@ -15,7 +15,7 @@ use raidish_auth::http::{Json, Query, Refusal};
 use serde::Deserialize;
 use std::sync::Arc;
 
-use crate::types::NodeId;
+use raidish_types::types::NodeId;
 type Shared = Arc<Cluster>;
 
 /// Refuses Raft RPCs from a node that speaks another Raft protocol version
@@ -35,7 +35,7 @@ impl FromRequestParts<Shared> for SameLayout {
         if version.and_then(|v| v.parse().ok()) != Some(super::RAFT_PROTOCOL) {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!(
+                tracing::warn!(
                     "cluster: refusing Raft traffic in protocol {:?}: this node speaks {} \
                      (every node must run the same raidish)",
                     version,
@@ -58,7 +58,7 @@ impl FromRequestParts<Shared> for SameLayout {
         }
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            eprintln!(
+            tracing::warn!(
                 "cluster: refusing Raft traffic from a node whose pool config disagrees \
                  (layout {:?} vs ours {}, sent to {} but we are {}): every node \
                  must list the same disks in the same order",
@@ -73,7 +73,7 @@ impl FromRequestParts<Shared> for SameLayout {
 }
 
 pub async fn append(
-    _auth: crate::auth::IsNode,
+    _auth: raidish_auth::auth::IsNode,
     _layout: SameLayout,
     State(cluster): State<Shared>,
     rpc: Json<AppendEntriesRequest<TypeConfig>>,
@@ -82,7 +82,7 @@ pub async fn append(
 }
 
 pub async fn vote(
-    _auth: crate::auth::IsNode,
+    _auth: raidish_auth::auth::IsNode,
     _layout: SameLayout,
     State(cluster): State<Shared>,
     rpc: Json<VoteRequest<NodeId>>,
@@ -106,7 +106,7 @@ pub async fn vote(
 }
 
 pub async fn snapshot(
-    _auth: crate::auth::IsNode,
+    _auth: raidish_auth::auth::IsNode,
     _layout: SameLayout,
     State(cluster): State<Shared>,
     rpc: Json<InstallSnapshotRequest<TypeConfig>>,
@@ -121,11 +121,11 @@ pub struct Forwarded {
 }
 
 pub async fn lease(
-    auth: crate::auth::CanWrite,
+    auth: raidish_auth::auth::CanWrite,
     Query(Forwarded { forwarded }): Query<Forwarded>,
     State(cluster): State<Shared>,
     op: Json<LeaseOp>,
-) -> Json<Result<Response, String>> {
+) -> Json<Result<Response, crate::ClusterError>> {
     // CA changes are proposed by a node's CA service in-process, and reach
     // here only as a node forwarding one to the leader. Anyone else must
     // go through the CA's own endpoints (which check what they propose).
@@ -134,15 +134,15 @@ pub async fn lease(
     if matches!(*op, LeaseOp::Pki(_))
         && !(forwarded && auth.0.role == raidish_auth::pki::Role::Node)
     {
-        return Json(Err(
-            "CA changes go through /api/v1/pki, not the lease API".into()
-        ));
+        return Json(Err(crate::ClusterError::Forbidden(
+            "CA changes go through /api/v1/pki, not the lease API".into(),
+        )));
     }
     Json(cluster.lease(&op, forwarded).await)
 }
 
 pub async fn status(
-    _auth: crate::auth::CanRead,
+    _auth: raidish_auth::auth::CanRead,
     State(cluster): State<Shared>,
 ) -> Json<super::Status> {
     Json(cluster.status())
@@ -151,10 +151,10 @@ pub async fn status(
 /// A follower's read index (see `Cluster::linearizable_state`): the leader's
 /// commit index once it has confirmed it leads. Never forwarded further.
 pub async fn read_index(
-    _auth: crate::auth::IsNode,
+    _auth: raidish_auth::auth::IsNode,
     _layout: SameLayout,
     State(cluster): State<Shared>,
-) -> Json<Result<Option<u64>, String>> {
+) -> Json<Result<Option<u64>, crate::ClusterError>> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     Json(cluster.read_index(true, deadline).await)
 }

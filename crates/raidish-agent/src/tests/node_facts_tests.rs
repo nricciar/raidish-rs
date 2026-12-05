@@ -6,6 +6,11 @@ use crate::api_types::version_nums;
 use crate::pki::{Ca, Role};
 use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
 
+/// Node `k`.
+fn n(k: u64) -> crate::types::NodeId {
+    crate::types::NodeId::from_raw(k)
+}
+
 const CPUINFO: &str = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 9 5900X 12-Core Processor\n\n\
 processor\t: 1\nvendor_id\t: AuthenticAMD\nmodel name\t: AMD Ryzen 9 5900X 12-Core Processor\n";
 
@@ -80,12 +85,12 @@ fn reads_domcapabilities_and_machines() {
 #[test]
 fn facts_compare_without_their_timestamps() {
     let mut a = NodeFacts {
-        node: "node-0".into(),
+        node: n(0),
         collected_at: 1,
         ..Default::default()
     };
     a.peers.insert(
-        "node-1".into(),
+        n(1),
         PeerFacts {
             peer_io: Some(probe_ok(None)),
             ..Default::default()
@@ -94,7 +99,7 @@ fn facts_compare_without_their_timestamps() {
     let mut b = a.clone();
     b.collected_at = 99;
     b.peers
-        .get_mut("node-1")
+        .get_mut(&n(1))
         .unwrap()
         .peer_io
         .as_mut()
@@ -109,23 +114,23 @@ fn facts_compare_without_their_timestamps() {
 fn a_migrations_tls_failure_is_kept_until_one_works() {
     let st = FactsState::default();
     st.note_migration(
-        "node-1",
+        n(1),
         &Err("operation failed: job 'migration out' failed: no route".into()),
     );
     assert!(st.migrate_tls.lock().is_empty());
     st.note_migration(
-        "node-1",
+        n(1),
         &Err("internal error: unable to execute QEMU command 'object-add': Unable to access credentials /etc/pki/qemu/ca-cert.pem".into()),
     );
-    assert!(st.migrate_tls.lock().contains_key("node-1"));
+    assert!(st.migrate_tls.lock().contains_key(&n(1)));
     let tls = "Cannot load x509 certificate";
-    st.note_migration("node-2", &Err(tls.into()));
+    st.note_migration(n(2), &Err(tls.into()));
     assert_eq!(
-        st.migrate_tls.lock().get("node-2").map(|s| s.0.as_str()),
+        st.migrate_tls.lock().get(&n(2)).map(|s| s.0.as_str()),
         Some(tls)
     );
-    st.note_migration("node-2", &Ok(()));
-    assert!(!st.migrate_tls.lock().contains_key("node-2"));
+    st.note_migration(n(2), &Ok(()));
+    assert!(!st.migrate_tls.lock().contains_key(&n(2)));
 }
 
 // ---- the TLS probe -------------------------------------------------------

@@ -320,7 +320,7 @@ impl Vms {
                     if vm.restart_pending { <span class="tag warn" title="its XML changed since it started: restart to apply">{ "RESTART PENDING" }</span> }
                 </td>
                 <td>{ state_tag(vm) }</td>
-                <td>{ vm.node.clone().unwrap_or_else(|| "—".into()) }</td>
+                <td>{ vm.node.map_or_else(|| "—".into(), |n| n.name()) }</td>
                 <td class="num">{ vm.vcpus().map_or("—".into(), |v| v.to_string()) }</td>
                 <td class="num">{ vm.memory().map_or("—".into(), |m| fmt::bytes(m.get())) }</td>
                 <td class="small muted">{ match disks { 0 => "—".to_string(), 1 => "1 disk".into(), n => format!("{} disks", n) } }</td>

@@ -36,6 +36,7 @@ impl Pki {
     }
 
     /// An HTTPS client trusting the CA.
+    #[cfg(feature = "http")]
     pub fn http(&self) -> reqwest::Client {
         let pem = std::fs::read(self.dir.join("n1").join("ca.pem")).unwrap();
         reqwest::Client::builder()
@@ -46,6 +47,7 @@ impl Pki {
     }
 }
 
+#[cfg(feature = "http")]
 /// Requests to an axum app in process (no socket), for route tests.
 #[derive(Clone)]
 pub struct Client {
@@ -53,6 +55,7 @@ pub struct Client {
 }
 
 /// One request being built (see [`Client`]).
+#[cfg(feature = "http")]
 pub struct Req {
     app: axum::Router,
     req: axum::http::request::Builder,
@@ -60,12 +63,14 @@ pub struct Req {
 }
 
 /// What came back.
+#[cfg(feature = "http")]
 pub struct Resp {
     pub status: axum::http::StatusCode,
     pub headers: axum::http::HeaderMap,
     pub body: axum::body::Bytes,
 }
 
+#[cfg(feature = "http")]
 impl Client {
     /// `app` as served, minus TLS: `auth` as the server would have it.
     pub fn new(app: axum::Router, auth: crate::auth::AuthState) -> Client {
@@ -100,6 +105,7 @@ impl Client {
     }
 }
 
+#[cfg(feature = "http")]
 impl Req {
     pub fn header(mut self, k: &str, v: impl AsRef<str>) -> Req {
         self.req = self.req.header(k, v.as_ref());
@@ -138,6 +144,7 @@ impl Req {
     }
 }
 
+#[cfg(feature = "http")]
 impl Resp {
     pub fn status(&self) -> axum::http::StatusCode {
         self.status
@@ -177,6 +184,7 @@ pub fn free_port() -> u16 {
     port
 }
 
+#[cfg(feature = "http")]
 /// Serve `app` on 127.0.0.1:`port` (as [`crate::http::spawn`]): with the
 /// listener [`free_port`] holds for it, or bound again (a server
 /// restarted on its port).

@@ -231,7 +231,9 @@ impl<D: PoolDevice> FileSystem<D, Committer> {
         if let Some(h) = root.head_mut() {
             h.props = props;
         }
-        let id = self.create_dataset_locked(tx, name, format, root).await?;
+        let r = self.create_dataset_locked(tx, name, format, root).await;
+        // Undone here on an error, not left to the tx's drop (H-9).
+        let id = tx.check(r).await?;
         self.commit_locked(tx).await?;
         Ok(id)
     }

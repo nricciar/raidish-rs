@@ -94,7 +94,7 @@ async fn a_snapshot_keeps_the_contents() {
     assert_eq!(read(&fs, "vol", VOL as usize).await, want);
     let list = fs.list_snapshots(&ds("vol")).await.unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].name, "vol@s1");
+    assert_eq!(list[0].name.to_string(), "vol@s1");
     // What the overwrites and the zeroing replaced is the snapshot's alone.
     assert!(
         list[0].unique_bytes >= 3 * MB && list[0].unique_bytes < 4 * MB,
@@ -192,7 +192,10 @@ async fn clones_share_until_written() {
     fs.sync().await.unwrap();
     assert_eq!(read(&fs, "copy@c1", VOL as usize).await, theirs);
     let list = fs.list_snapshots(&ds("vol")).await.unwrap();
-    assert_eq!(list[0].clones, vec!["copy".to_string()]);
+    assert_eq!(
+        list[0].clones,
+        vec![crate::types::DatasetName::from_static("copy")]
+    );
 
     assert!(matches!(
         fs.destroy_snapshot(&ds("vol"), "s").await,

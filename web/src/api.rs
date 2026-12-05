@@ -298,12 +298,12 @@ pub async fn vm_action(name: &str, action: &str) -> Result<(), String> {
 }
 
 pub async fn vm_move(name: &str, node: &str) -> Result<(), String> {
+    let node = node
+        .parse()
+        .map_err(|e: raidish_types::types::NameError| e.to_string())?;
     send_json(
         Request::post(&format!("/api/v1/vms/{}/move", enc(name))),
-        &MoveTo {
-            node: node.to_string(),
-            live: false,
-        },
+        &MoveTo { node, live: false },
     )
     .await
     .map(drop)
@@ -328,11 +328,6 @@ pub async fn vm_create_simple(new: NewVm, disk_bytes: u64) -> Result<(), String>
             "bad VM name '{}' (letters, digits, '-', '_', '.')",
             new.name
         ));
-    }
-    if let Some(n) = &new.network
-        && !valid_vm_name(n)
-    {
-        return Err(format!("bad network name '{}'", n));
     }
     create_volume(&new.disk, disk_bytes)
         .await

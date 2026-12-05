@@ -1,8 +1,8 @@
-use crate::cluster::lease::{HeldLease, LeaseClient};
-use crate::cluster::state::{ClusterState, LeaseOp, POOL, Request, Response};
-use crate::cluster::*;
-use crate::test_util::wait_until;
-use crate::types::{Epoch, Holding, LeaseRef, MetaslabIdx, NodeId, ep, ms};
+use crate::lease::{HeldLease, LeaseClient};
+use crate::state::{ClusterState, LeaseOp, POOL, Request, Response};
+use crate::*;
+use raidish_core::test_util::wait_until;
+use raidish_types::types::{Epoch, Holding, LeaseRef, MetaslabIdx, NodeId, ep, ms};
 
 fn nid(i: u64) -> NodeId {
     NodeId::from_raw(i)
@@ -16,7 +16,7 @@ fn acquire(owner: &str, now_ms: u64, ttl_ms: u64) -> Request {
     LeaseOp::Acquire {
         resource: POOL,
         owner: owner.into(),
-        holder: crate::types::Holder::default().with_detail(format!("test {}", owner)),
+        holder: raidish_types::types::Holder::default().with_detail(format!("test {}", owner)),
         ttl_ms,
     }
     .stamp(now_ms)
@@ -36,7 +36,7 @@ fn renew(owner: &str, epoch: Epoch, now_ms: u64, ttl_ms: u64) -> Request {
 /// replay), nor wrap into a lease that never expires.
 #[test]
 fn a_huge_ttl_is_clamped() {
-    use crate::cluster::state::MAX_LEASE_TTL_MS;
+    use crate::state::MAX_LEASE_TTL_MS;
     let mut s = ClusterState::default();
     let now = 1_000;
     let Response::Granted { epoch, expires_ms } = s.apply(&acquire("a", now, u64::MAX)) else {
@@ -159,9 +159,9 @@ fn epochs_increase_across_resources() {
     let mut s = ClusterState::default();
     s.apply(&acquire("a", 0, 10));
     let other = LeaseOp::Acquire {
-        resource: crate::types::res("ds/vm1"),
+        resource: raidish_types::types::res("ds/vm1"),
         owner: "b".into(),
-        holder: crate::types::Holder::default().with_detail(String::new()),
+        holder: raidish_types::types::Holder::default().with_detail(String::new()),
         ttl_ms: 10,
     }
     .stamp(0);
@@ -208,15 +208,7 @@ fn node_id_raft_state_encodes_as_before() {
 
 // ---- membership from the pool config ----
 
-use crate::cluster::members::{Members, derive, is_local_base};
-
-fn urls(ports: &[u16]) -> Vec<String> {
-    ports
-        .iter()
-        .enumerate()
-        .map(|(i, p)| format!("http://127.0.0.1:{}/api/v1/disks/{}", p, i))
-        .collect()
-}
+use crate::members::{Members, derive, is_local_base};
 
 #[test]
 fn members_from_mixed_pool() {
@@ -300,62 +292,9 @@ fn url_pointing_here_is_this_node() {
     );
 }
 
-// ---- an in-process cluster ----
+// ---- an in-process cluster (`crate::testing`) ----
 
-struct TestNode {
-    cluster: Arc<Cluster>,
-    floor: Arc<crate::fence::ServerFence>,
-    shutdown: Arc<tokio::sync::Notify>,
-    url: String,
-}
-
-use raidish_auth::testing::free_port;
-
-/// Start a node whose pool config is `paths` (every node gets the same
-/// URLs; each finds itself by port).
-async fn start_node(name: &str, paths: &[String], port: u16, dir: &std::path::Path) -> TestNode {
-    let floor = Arc::new(crate::fence::ServerFence::default());
-    let members = derive(paths, "test", |b| is_local_base(b, port)).unwrap();
-    let cluster = Cluster::start(name, members, dir.join(name), floor.clone())
-        .await
-        .unwrap();
-    let shutdown = Arc::new(tokio::sync::Notify::new());
-    let stop = shutdown.clone();
-    raidish_auth::testing::spawn_on(
-        port,
-        None,
-        raidish_auth::http::finish(
-            routes::router(cluster.clone()),
-            crate::auth::AuthState(None),
-        ),
-        async move { stop.notified().await },
-    )
-    .await
-    .unwrap();
-    TestNode {
-        cluster,
-        floor,
-        shutdown,
-        url: format!("http://127.0.0.1:{}", port),
-    }
-}
-
-async fn stop_node(node: &TestNode) {
-    node.shutdown.notify_one();
-    let _ = node.cluster.raft.shutdown().await;
-}
-
-fn leader_of(nodes: &[&TestNode]) -> Option<String> {
-    nodes
-        .iter()
-        .find_map(|n| n.cluster.raft.metrics().borrow().current_leader)
-        .and_then(|id| {
-            nodes
-                .iter()
-                .find(|n| n.cluster.members.me == id)
-                .map(|n| n.cluster.name.clone())
-        })
-}
+use crate::testing::{TestNode, free_port, leader_of, start_node, stop_node, urls};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_nodes_elect_grant_and_fail_over() {
@@ -378,14 +317,14 @@ async fn three_nodes_elect_grant_and_fail_over() {
     let a = HeldLease::acquire(
         client.clone(),
         POOL,
-        crate::types::Holder::default().with_detail("writer a"),
+        raidish_types::types::Holder::default().with_detail("writer a"),
     )
     .await
     .unwrap();
     let err = HeldLease::acquire(
         client.clone(),
         POOL,
-        crate::types::Holder::default().with_detail("writer b"),
+        raidish_types::types::Holder::default().with_detail("writer b"),
     )
     .await
     .err()
@@ -420,7 +359,7 @@ async fn three_nodes_elect_grant_and_fail_over() {
     let b = HeldLease::acquire(
         survivors.clone(),
         POOL,
-        crate::types::Holder::default().with_detail("writer b"),
+        raidish_types::types::Holder::default().with_detail("writer b"),
     )
     .await
     .unwrap();
@@ -439,9 +378,9 @@ async fn three_nodes_elect_grant_and_fail_over() {
 
     // A lease that isn't renewed expires and can be taken over.
     let short = |owner: &str| LeaseOp::Acquire {
-        resource: crate::types::res("ds/short"),
+        resource: raidish_types::types::res("ds/short"),
         owner: owner.into(),
-        holder: crate::types::Holder::default().with_detail(owner),
+        holder: raidish_types::types::Holder::default().with_detail(owner),
         ttl_ms: 300,
     };
     let Response::Granted { epoch: c, .. } = survivors.call(&short("c")).await.unwrap() else {
@@ -500,8 +439,8 @@ async fn a_followers_lease_survives_losing_the_leader() {
     let held = Arc::new(
         HeldLease::acquire(
             client,
-            crate::types::res("node/follower"),
-            crate::types::Holder::default().with_detail("follower"),
+            raidish_types::types::res("node/node-9"),
+            raidish_types::types::Holder::default().with_detail("follower"),
         )
         .await
         .unwrap(),
@@ -513,7 +452,7 @@ async fn a_followers_lease_survives_losing_the_leader() {
     // Wait for a renewal, then stop the leader just before the next one.
     let expires = |n: &TestNode| {
         n.cluster
-            .lease_state(&crate::types::res("node/follower"))
+            .lease_state(&raidish_types::types::res("node/node-9"))
             .map_or(0, |l| l.expires_ms)
     };
     assert!(wait_until(5, || expires(follower) > 0).await);
@@ -557,7 +496,7 @@ async fn single_node_restarts_with_its_state() {
     let a = HeldLease::acquire(
         client.clone(),
         POOL,
-        crate::types::Holder::default().with_detail("a"),
+        raidish_types::types::Holder::default().with_detail("a"),
     )
     .await
     .unwrap();
@@ -571,7 +510,7 @@ async fn single_node_restarts_with_its_state() {
     let err = HeldLease::acquire(
         client.clone(),
         POOL,
-        crate::types::Holder::default().with_detail("b"),
+        raidish_types::types::Holder::default().with_detail("b"),
     )
     .await
     .err();
@@ -603,7 +542,7 @@ async fn node_with_a_different_layout_is_refused() {
     let a = HeldLease::acquire(
         client,
         POOL,
-        crate::types::Holder::default().with_detail("a"),
+        raidish_types::types::Holder::default().with_detail("a"),
     )
     .await
     .unwrap();
@@ -700,7 +639,7 @@ fn lend(
 ) -> Request {
     LeaseOp::Lend {
         idx,
-        writer: LeaseRef::new(crate::types::res(writer), writer_epoch),
+        writer: LeaseRef::new(raidish_types::types::res(writer), writer_epoch),
         pool: Holding::new("c", pool_epoch),
         after: Epoch::NONE,
     }
@@ -709,13 +648,13 @@ fn lend(
 
 #[test]
 fn metaslab_lend_and_return() {
-    use crate::cluster::state::Domain;
+    use crate::state::Domain;
     let mut s = ClusterState::default();
     s.apply(&acquire("c", 0, 1000)); // committer: epoch 1
     let w = LeaseOp::Acquire {
-        resource: crate::types::res("writer/2"),
+        resource: raidish_types::types::res("writer/2"),
         owner: "w".into(),
-        holder: crate::types::Holder::default().with_detail(String::new()),
+        holder: raidish_types::types::Holder::default().with_detail(String::new()),
         ttl_ms: 1000,
     }
     .stamp(0);
@@ -786,13 +725,13 @@ fn metaslab_lend_and_return() {
 /// NFSv4 client records are written only by the `nfs4` lease holder.
 #[test]
 fn nfs_client_records_are_fenced_by_the_nfs4_lease() {
-    use crate::cluster::state::NFS4;
+    use crate::state::NFS4;
     let mut s = ClusterState::default();
     let grant = s.apply(
         &LeaseOp::Acquire {
             resource: NFS4,
             owner: "n1".into(),
-            holder: crate::types::Holder::default().with_detail("nfs4 node-1"),
+            holder: raidish_types::types::Holder::default().with_detail("nfs4 node-1"),
             ttl_ms: 10_000,
         }
         .stamp(1000),
@@ -851,8 +790,8 @@ async fn a_held_lease_nobody_holds_any_more_is_given_back() {
     let a = Arc::new(
         HeldLease::acquire(
             client.clone(),
-            crate::types::res("writer/x"),
-            crate::types::Holder::default().with_detail("a"),
+            raidish_types::types::res("writer/x"),
+            raidish_types::types::Holder::default().with_detail("a"),
         )
         .await
         .unwrap(),
@@ -866,8 +805,8 @@ async fn a_held_lease_nobody_holds_any_more_is_given_back() {
     let b = loop {
         match HeldLease::acquire(
             client.clone(),
-            crate::types::res("writer/x"),
-            crate::types::Holder::default().with_detail("b"),
+            raidish_types::types::res("writer/x"),
+            raidish_types::types::Holder::default().with_detail("b"),
         )
         .await
         {
@@ -892,7 +831,7 @@ fn transfer(from: &str, from_epoch: Epoch, to: &str, now_ms: u64) -> Request {
         resource: POOL,
         from: Holding::new(from, from_epoch),
         to_owner: to.into(),
-        to_holder: crate::types::Holder::default().with_detail(format!("test {}", to)),
+        to_holder: raidish_types::types::Holder::default().with_detail(format!("test {}", to)),
         ttl_ms: 100,
     }
     .stamp(now_ms)
@@ -1004,8 +943,8 @@ async fn a_held_lease_transfers_without_being_lost() {
     let a = Arc::new(
         HeldLease::acquire(
             client.clone(),
-            crate::types::res("ds/vol"),
-            crate::types::Holder::default().with_detail("agent a"),
+            raidish_types::types::res("ds/vol"),
+            raidish_types::types::Holder::default().with_detail("agent a"),
         )
         .await
         .unwrap(),
@@ -1021,7 +960,7 @@ async fn a_held_lease_transfers_without_being_lost() {
     let epoch = a
         .transfer(
             &b_owner,
-            crate::types::Holder::default().with_detail("agent b"),
+            raidish_types::types::Holder::default().with_detail("agent b"),
         )
         .await
         .unwrap();
@@ -1030,7 +969,7 @@ async fn a_held_lease_transfers_without_being_lost() {
     // Having let go, the old holder can't transfer it again.
     let b = Arc::new(HeldLease::adopt(
         client.clone(),
-        crate::types::res("ds/vol"),
+        raidish_types::types::res("ds/vol"),
         &b_owner,
         epoch,
         asked,
@@ -1038,7 +977,7 @@ async fn a_held_lease_transfers_without_being_lost() {
     assert!(
         a.transfer(
             "someone else",
-            crate::types::Holder::default().with_detail("x")
+            raidish_types::types::Holder::default().with_detail("x")
         )
         .await
         .is_err()
@@ -1056,7 +995,7 @@ async fn a_held_lease_transfers_without_being_lost() {
     assert!(!b_lost.load(Ordering::SeqCst), "the new holder lost it");
     assert!(b.fresh());
     let status = client.status().await.unwrap();
-    let l = &status.state.leases[&crate::types::res("ds/vol")];
+    let l = &status.state.leases[&raidish_types::types::res("ds/vol")];
     assert_eq!(
         (l.owner.as_str(), l.epoch, l.holder.detail.as_str()),
         (b_owner.as_str(), epoch, "agent b")
@@ -1064,8 +1003,8 @@ async fn a_held_lease_transfers_without_being_lost() {
     assert!(!l.released);
     let err = HeldLease::acquire(
         client.clone(),
-        crate::types::res("ds/vol"),
-        crate::types::Holder::default().with_detail("agent c"),
+        raidish_types::types::res("ds/vol"),
+        raidish_types::types::Holder::default().with_detail("agent c"),
     )
     .await
     .err()
@@ -1077,9 +1016,9 @@ async fn a_held_lease_transfers_without_being_lost() {
     tokio::time::sleep(lease::LEASE_TTL / 2).await;
     let status = client.status().await.unwrap();
     assert!(status.state.holds(
-        &crate::types::res("ds/vol"),
+        &raidish_types::types::res("ds/vol"),
         &Holding::new(b_owner.clone(), epoch),
-        crate::cluster::now_ms()
+        crate::now_ms()
     ));
 
     for n in &nodes {
@@ -1092,8 +1031,8 @@ fn attached_sets_are_intent_kept_in_order() {
     let mut s = ClusterState::default();
     let set = |nodes: &[&str]| {
         LeaseOp::SetAttached {
-            volume: "vol".into(),
-            nodes: nodes.iter().map(|n| n.to_string()).collect(),
+            volume: raidish_types::types::DatasetName::from_static("vol"),
+            nodes: nodes.iter().map(|n| named(n)).collect(),
         }
         .stamp(0)
     };
@@ -1101,9 +1040,9 @@ fn attached_sets_are_intent_kept_in_order() {
         s.apply(&set(&["node-1", "node-2", "node-1"])),
         Response::Recorded
     );
-    assert_eq!(s.attached["vol"], vec!["node-1", "node-2"]);
+    assert_eq!(s.attached["vol"], vec![named("node-1"), named("node-2")]);
     s.apply(&set(&["node-2"]));
-    assert_eq!(s.attached["vol"], vec!["node-2"]);
+    assert_eq!(s.attached["vol"], vec![named("node-2")]);
     s.apply(&set(&[]));
     assert!(s.attached.is_empty());
     // A state from before attachments existed still reads.
@@ -1117,8 +1056,8 @@ fn nodes_attach_and_detach_one_at_a_time() {
     let mut s = ClusterState::default();
     let at = |node: &str, on: bool| {
         LeaseOp::Attach {
-            volume: "vol".into(),
-            node: node.into(),
+            volume: raidish_types::types::DatasetName::from_static("vol"),
+            node: named(node),
             on,
         }
         .stamp(0)
@@ -1127,10 +1066,10 @@ fn nodes_attach_and_detach_one_at_a_time() {
     s.apply(&at("node-2", true));
     // Sent to every endpoint: applying it twice changes nothing.
     s.apply(&at("node-2", true));
-    assert_eq!(s.attached["vol"], vec!["node-1", "node-2"]);
+    assert_eq!(s.attached["vol"], vec![named("node-1"), named("node-2")]);
     s.apply(&at("node-1", false));
     s.apply(&at("node-1", false));
-    assert_eq!(s.attached["vol"], vec!["node-2"]);
+    assert_eq!(s.attached["vol"], vec![named("node-2")]);
     s.apply(&at("node-2", false));
     assert!(s.attached.is_empty());
     // Detaching from nothing leaves nothing behind.
@@ -1155,7 +1094,7 @@ fn release_op() -> LeaseOp {
 /// sent copies to forward (each would be applied again).
 #[tokio::test]
 async fn lease_calls_ask_one_node_while_it_answers() {
-    use crate::test_util::fake_json_server;
+    use raidish_core::test_util::fake_json_server;
     use std::sync::atomic::Ordering::SeqCst;
     let quick = std::time::Duration::ZERO;
     let (a, a_hits) = fake_json_server(Some(released()), quick).await;
@@ -1176,7 +1115,7 @@ async fn lease_calls_ask_one_node_while_it_answers() {
 /// answers is asked first from then on; one that's slow is hedged against.
 #[tokio::test]
 async fn lease_calls_move_to_the_node_that_answers() {
-    use crate::test_util::fake_json_server;
+    use raidish_core::test_util::fake_json_server;
     use std::sync::atomic::Ordering::SeqCst;
     let quick = std::time::Duration::ZERO;
     let (dead, dead_hits) = fake_json_server(None, quick).await;
@@ -1214,15 +1153,19 @@ async fn lease_calls_move_to_the_node_that_answers() {
     // None answers: every node's reason.
     let client = LeaseClient::new(vec![dead.clone(), dead]);
     let e = client.call(&release_op()).await.unwrap_err();
-    assert_eq!(e.split("; ").count(), 2, "{}", e);
+    assert!(e.is_transient(), "{:?}", e);
+    let crate::ClusterError::Unreachable(why) = &e else {
+        panic!("{:?}", e)
+    };
+    assert_eq!(why.split("; ").count(), 2, "{}", e);
 }
 
 /// A Raft data directory is stamped with the protocol it's written in, and
 /// one of another version (or from before versions) isn't opened.
 #[test]
 fn raft_data_of_another_version_is_refused() {
-    use crate::cluster::store::Store;
-    let fence = || Arc::new(crate::fence::ServerFence::default());
+    use crate::store::Store;
+    let fence = || Arc::new(raidish_core::fence::ServerFence::default());
     let dir = tempfile::tempdir().unwrap();
     let fresh = dir.path().join("fresh");
     Store::open(&fresh, fence()).unwrap();
@@ -1250,7 +1193,7 @@ fn answer(r: Response) -> String {
 /// says it's still this holder's). Only a refusal puts it back as held.
 #[tokio::test]
 async fn a_transfer_in_doubt_isnt_fresh() {
-    use crate::test_util::fake_json_server;
+    use raidish_core::test_util::fake_json_server;
     let quick = std::time::Duration::ZERO;
     let held = |url: String| {
         HeldLease::adopt(
@@ -1261,7 +1204,7 @@ async fn a_transfer_in_doubt_isnt_fresh() {
             std::time::Instant::now(),
         )
     };
-    let to = || crate::types::Holder::default().with_detail("b");
+    let to = || raidish_types::types::Holder::default().with_detail("b");
     for (reply, fresh_after) in [
         (Some(answer(Response::Lost)), false),
         (Some(answer(Response::Refused("no".into()))), true),
@@ -1279,7 +1222,7 @@ async fn a_transfer_in_doubt_isnt_fresh() {
 /// holder isn't `fresh`, even though its last renewal is recent.
 #[tokio::test]
 async fn a_lost_lease_isnt_fresh() {
-    use crate::test_util::fake_json_server;
+    use raidish_core::test_util::fake_json_server;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let (url, _) = fake_json_server(Some(answer(Response::Lost)), std::time::Duration::ZERO).await;
     let l = std::sync::Arc::new(HeldLease::adopt(
@@ -1297,7 +1240,7 @@ async fn a_lost_lease_isnt_fresh() {
     assert!(wait_until(2, || lost.load(SeqCst)).await, "on_lost ran");
     assert!(!l.fresh(), "fresh after the lease was lost");
     assert!(
-        l.transfer("b", crate::types::Holder::default())
+        l.transfer("b", raidish_types::types::Holder::default())
             .await
             .is_err()
     );
@@ -1307,7 +1250,7 @@ async fn a_lost_lease_isnt_fresh() {
 /// when the renewals run out: it was let go of, not lost.
 #[tokio::test]
 async fn a_released_lease_isnt_reported_lost() {
-    use crate::test_util::fake_json_server;
+    use raidish_core::test_util::fake_json_server;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::Duration;
     // Nothing answers in time.
@@ -1335,7 +1278,7 @@ async fn a_released_lease_isnt_reported_lost() {
 /// of a TTL after `hold` (by then too late to try: lost unrenewed).
 #[tokio::test]
 async fn a_late_hold_renews_at_once() {
-    use crate::test_util::fake_json_server;
+    use raidish_core::test_util::fake_json_server;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let (url, hits) = fake_json_server(
         Some(answer(Response::Granted {
@@ -1361,64 +1304,6 @@ async fn a_late_hold_renews_at_once() {
     );
     assert!(l.fresh());
     assert!(!lost.load(SeqCst));
-}
-
-/// R1b / R2b: a linearizable read, from the leader or a follower, has
-/// everything committed before it; a disk server's fence becomes ready
-/// from one (learning the pool epoch); and with no quorum there's no
-/// read, so a fence that starts then stays `Starting`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn linearizable_reads_and_the_fence_barrier() {
-    use crate::fence::{Ready, ServerFence};
-    let dir = tempfile::tempdir().unwrap();
-    let ports = [free_port(), free_port(), free_port()];
-    let pool = urls(&ports);
-    let nodes = vec![
-        start_node("n1", &pool, ports[0], dir.path()).await,
-        start_node("n2", &pool, ports[1], dir.path()).await,
-        start_node("n3", &pool, ports[2], dir.path()).await,
-    ];
-    let all: Vec<&TestNode> = nodes.iter().collect();
-    assert!(wait_until(10, || leader_of(&all).is_some()).await);
-    let client = LeaseClient::new(vec![nodes[0].url.clone()]);
-    let held = HeldLease::acquire(client, POOL, crate::types::Holder::default())
-        .await
-        .unwrap();
-    let t = Duration::from_secs(5);
-    for n in &nodes {
-        let state = n.cluster.linearizable_state(t).await.unwrap();
-        assert_eq!(state.pool_epoch(), held.epoch, "on {}", n.cluster.name);
-        let fence = Arc::new(ServerFence::default());
-        assert_eq!(fence.readiness(), Ready::Starting);
-        fence.mark_unmapped();
-        tokio::time::timeout(t, crate::api::sync_fence(n.cluster.clone(), fence.clone()))
-            .await
-            .unwrap();
-        assert_eq!(fence.readiness(), Ready::Ready);
-        assert_eq!(fence.pool_floor(), held.epoch);
-    }
-
-    // Quorum lost: a lone node has no linearizable read.
-    stop_node(&nodes[1]).await;
-    stop_node(&nodes[2]).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(
-        nodes[0]
-            .cluster
-            .linearizable_state(Duration::from_secs(2))
-            .await
-            .is_err()
-    );
-    let fence = Arc::new(ServerFence::default());
-    fence.mark_unmapped();
-    let r = tokio::time::timeout(
-        Duration::from_secs(3),
-        crate::api::sync_fence(nodes[0].cluster.clone(), fence.clone()),
-    )
-    .await;
-    assert!(r.is_err(), "the barrier passed with no quorum");
-    assert_eq!(fence.readiness(), Ready::Starting);
-    stop_node(&nodes[0]).await;
 }
 
 /// A linearizable read asked for before there's a leader (a cluster just
@@ -1466,7 +1351,7 @@ async fn formed(
     let a = HeldLease::acquire(
         client,
         POOL,
-        crate::types::Holder::default().with_detail("a"),
+        raidish_types::types::Holder::default().with_detail("a"),
     )
     .await
     .unwrap();
@@ -1647,15 +1532,15 @@ async fn a_good_node_hearing_only_a_bad_peer_doesnt_sit_out() {
 /// itself, and ending it again is fine.
 #[test]
 fn migrations_are_recorded_once_and_ended_as_themselves() {
-    use crate::types::{DatasetName, VmName};
+    use raidish_types::types::{DatasetName, VmName};
     let mut s = ClusterState::default();
     let vm = VmName::from_static("mig");
     let vols = vec![DatasetName::from_static("mig")];
     let begin = |from: &str, to: &str| {
         LeaseOp::BeginMigration {
             vm: vm.clone(),
-            from: from.into(),
-            to: to.into(),
+            from: named(from),
+            to: named(to),
             volumes: vols.clone(),
         }
         .stamp(5)
@@ -1663,8 +1548,8 @@ fn migrations_are_recorded_once_and_ended_as_themselves() {
     let end = |from: &str, to: &str| {
         LeaseOp::EndMigration {
             vm: vm.clone(),
-            from: from.into(),
-            to: to.into(),
+            from: named(from),
+            to: named(to),
         }
         .stamp(6)
     };
@@ -1676,8 +1561,8 @@ fn migrations_are_recorded_once_and_ended_as_themselves() {
     ));
     let m = &s.migrations[&vm];
     assert_eq!(
-        (m.from.as_str(), m.to.as_str(), m.since_ms),
-        ("node-0", "node-1", 5)
+        (m.from, m.to, m.since_ms),
+        (named("node-0"), named("node-1"), 5)
     );
     assert!(matches!(
         s.apply(&end("node-1", "node-2")),
@@ -1712,12 +1597,12 @@ async fn h10_adopt_renewed_starts_clock_fresh_after_slow_transfer() {
     let all: Vec<&TestNode> = nodes.iter().collect();
     assert!(wait_until(10, || leader_of(&all).is_some()).await);
     let client = LeaseClient::new(nodes.iter().map(|n| n.url.clone()).collect());
-    let resource = crate::types::res("ds/handoff-h10");
+    let resource = raidish_types::types::res("ds/handoff-h10");
     let a = Arc::new(
         HeldLease::acquire(
             client.clone(),
             resource.clone(),
-            crate::types::Holder::default().with_detail("sender"),
+            raidish_types::types::Holder::default().with_detail("sender"),
         )
         .await
         .unwrap(),
@@ -1726,7 +1611,7 @@ async fn h10_adopt_renewed_starts_clock_fresh_after_slow_transfer() {
     let new_epoch = a
         .transfer(
             &b_owner,
-            crate::types::Holder::default().with_detail("receiver"),
+            raidish_types::types::Holder::default().with_detail("receiver"),
         )
         .await
         .unwrap();
@@ -1760,11 +1645,11 @@ async fn h10_adopt_renewed_starts_clock_fresh_after_slow_transfer() {
 /// `LeaseOp::Cordon`, and a state from before it reads as none.
 #[test]
 fn h27_cordons_are_recorded_and_lifted() {
-    use crate::cluster::state::Cordon;
+    use crate::state::Cordon;
     let mut s = ClusterState::default();
     let cordon = |node: &str, c| {
         LeaseOp::Cordon {
-            node: node.into(),
+            node: named(node),
             cordon: c,
         }
         .stamp(10)
@@ -1777,20 +1662,79 @@ fn h27_cordons_are_recorded_and_lifted() {
         s.apply(&cordon("node-2", Some(Cordon::Shutdown))),
         Response::Recorded
     );
-    assert_eq!(s.cordon("node-1"), Some(Cordon::Drain));
+    assert_eq!(s.cordon(named("node-1")), Some(Cordon::Drain));
     assert!(Cordon::Drain.drains() && Cordon::Shutdown.drains() && !Cordon::Cordon.drains());
     // Changed in place, then lifted.
     s.apply(&cordon("node-1", Some(Cordon::Cordon)));
-    assert_eq!(s.cordon("node-1"), Some(Cordon::Cordon));
+    assert_eq!(s.cordon(named("node-1")), Some(Cordon::Cordon));
     s.apply(&cordon("node-1", None));
-    assert_eq!(s.cordon("node-1"), None);
+    assert_eq!(s.cordon(named("node-1")), None);
     // Kept across a snapshot; absent from one taken before it existed.
     let json = serde_json::to_value(&s).unwrap();
     assert_eq!(json["cordoned"]["node-2"], "shutdown");
     let back: ClusterState = serde_json::from_value(json).unwrap();
-    assert_eq!(back.cordon("node-2"), Some(Cordon::Shutdown));
+    assert_eq!(back.cordon(named("node-2")), Some(Cordon::Shutdown));
     let mut old = serde_json::to_value(ClusterState::default()).unwrap();
     old.as_object_mut().unwrap().remove("cordoned");
     let old: ClusterState = serde_json::from_value(old).unwrap();
     assert!(old.cordoned.is_empty());
+}
+
+/// H-29: what `Status` carries is a `ClusterStateView`, which has no
+/// secret fields at all; the stored state keeps its flat JSON (the view's
+/// fields beside `service_key`), so existing logs and snapshots read.
+#[test]
+fn h29_the_status_view_has_no_secrets_and_the_stored_json_is_flat() {
+    let mut s = ClusterState::default();
+    s.apply(&acquire("a", 1_000, 10_000));
+    s.service_key = Some("00ff".into());
+    let stored = serde_json::to_value(&s).unwrap();
+    assert_eq!(stored["service_key"], "00ff");
+    assert!(stored["leases"]["pool"].is_object(), "{}", stored);
+    assert!(stored.get("view").is_none(), "{}", stored);
+    let back: ClusterState = serde_json::from_value(stored).unwrap();
+    assert_eq!(back, s);
+
+    let view = serde_json::to_value(&s.view).unwrap();
+    assert!(view.get("service_key").is_none(), "{}", view);
+    assert!(view.get("pki").is_none(), "{}", view);
+    assert!(view["leases"]["pool"].is_object());
+}
+
+/// A node by its name (`node-<id>`).
+fn named(name: &str) -> raidish_types::types::NodeId {
+    name.parse().unwrap()
+}
+
+/// H-31: what asking several nodes failed with, as one typed error: a
+/// refusal wins (it's the same everywhere, and not worth retrying), then
+/// "no leader" if that's all any said; only then unreachable, with each
+/// node's reason. Only the transient ones say "try again".
+#[test]
+fn h31_cluster_errors_combine_by_kind() {
+    use crate::ClusterError as E;
+    let down = |n: &str| E::Unreachable(format!("{}: connection refused", n));
+    assert_eq!(E::of_all(vec![]), E::NoEndpoints);
+    assert_eq!(E::of_all(vec![down("a")]), down("a"));
+    assert_eq!(E::of_all(vec![E::NoLeader, E::NoLeader]), E::NoLeader);
+    let forbidden = E::Forbidden("no".into());
+    assert_eq!(
+        E::of_all(vec![down("a"), forbidden.clone(), E::NoLeader]),
+        forbidden
+    );
+    let E::Unreachable(why) = E::of_all(vec![down("a"), E::NoLeader]) else {
+        panic!()
+    };
+    assert_eq!(
+        why,
+        "a: connection refused; no cluster leader (quorum lost?)"
+    );
+    assert!(E::NoLeader.is_transient());
+    assert!(E::timeout(std::time::Duration::from_secs(5)).is_transient());
+    assert!(!forbidden.is_transient());
+    assert!(!E::Raft("fatal".into()).is_transient());
+    // It crosses the wire (a forwarded op's answer) as itself.
+    let wire: Result<(), E> = Err(E::Timeout { after_ms: 5000 });
+    let back: Result<(), E> = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+    assert_eq!(back, wire);
 }

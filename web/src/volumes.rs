@@ -9,6 +9,7 @@ use crate::fmt;
 use crate::session::{Session, Shared};
 use crate::session::{hostname, now_ms, tab_hidden};
 use gloo_timers::callback::Interval;
+use raidish_types::types::NodeId;
 use std::collections::{BTreeSet, HashMap};
 use yew::prelude::*;
 
@@ -173,18 +174,20 @@ impl Component for Volumes {
                             });
                         }
                         Action::Settings(name, was) => {
-                            let nodes: Vec<String> = get("nodes")
+                            let nodes = get("nodes")
                                 .split([',', ' '])
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .map(String::from)
-                                .collect();
+                                .map(|s| s.parse::<NodeId>().map_err(|e| e.to_string()))
+                                .collect::<Result<Vec<_>, _>>()?;
                             let automount = match get("automount").as_str() {
                                 "" => None,
                                 t => Some(t.parse::<raidish_core::inode::Transport>()?),
                             };
-                            let move_to =
-                                Some(get("move_to").trim().to_string()).filter(|s| !s.is_empty());
+                            let move_to = match get("move_to").trim() {
+                                "" => None,
+                                n => Some(n.parse::<NodeId>().map_err(|e| e.to_string())?),
+                            };
                             let props = DatasetProps {
                                 nodes,
                                 automount,
@@ -387,13 +390,14 @@ impl Volumes {
         let lease = c
             .state
             .leases
-            .get(&raidish_types::types::LeaseResource::dataset(name))?;
+            .get(&raidish_types::types::LeaseResource::dataset(
+                &name.parse().ok()?,
+            ))?;
         (!lease.released && c.remaining_ms(lease, now_ms()) > 0.0).then(|| {
             lease
                 .holder
                 .node
-                .clone()
-                .unwrap_or_else(|| lease.holder.to_string())
+                .map_or_else(|| lease.holder.to_string(), |n| n.name())
         })
     }
 
@@ -447,14 +451,18 @@ impl Volumes {
                             ],
                         ))
                         .field(
-                            Field::text("nodes", "Nodes", &p.nodes.join(", "))
+                            Field::text("nodes", "Nodes", &NodeId::join(&p.nodes))
                                 .placeholder("any node")
                                 .hint("node names that may run it, most preferred first"),
                         )
                         .field(
-                            Field::text("move_to", "Move to", p.move_to.as_deref().unwrap_or(""))
-                                .placeholder("stay where it is")
-                                .hint("a node to move it to while that node is up"),
+                            Field::text(
+                                "move_to",
+                                "Move to",
+                                &p.move_to.map(|n| n.name()).unwrap_or_default(),
+                            )
+                            .placeholder("stay where it is")
+                            .hint("a node to move it to while that node is up"),
                         ),
                     Action::Settings(n.clone(), p.clone()),
                 )
@@ -502,10 +510,10 @@ impl Volumes {
                     <div class="kv small">
                         <span>{ "Block size" }</span><span>{ fmt::bytes(vol.info.volblocksize as u64) }</span>
                         <span>{ "Placement" }</span><span>{
-                            if vol.info.props.nodes.is_empty() { "any node".to_string() } else { vol.info.props.nodes.join(" → ") }
+                            if vol.info.props.nodes.is_empty() { "any node".to_string() } else { vol.info.props.nodes.iter().map(|n| n.name()).collect::<Vec<_>>().join(" → ") }
                         }</span>
                         if let Some(m) = &vol.info.props.move_to {
-                            <span>{ "Moving to" }</span><span>{ m }</span>
+                            <span>{ "Moving to" }</span><span>{ m.name() }</span>
                         }
                         <span>{ "Fragmentation" }</span>
                         <span>{ self.frag_view(ctx, &name) }</span>

@@ -320,18 +320,27 @@ async fn d1_a_repair_a_disk_cant_flush_is_reported_lost() {
         .repair_shards(PoolDiskIdx::new(1).unwrap(), DiskShard::new(100), &[blk(7)])
         .await
         .unwrap();
-    assert!(disks.take_repairs_lost(), "not flushed yet");
+    assert!(!disks.take_repairs_lost().is_empty(), "not flushed yet");
     dev.flush().await.unwrap();
-    assert!(!disks.take_repairs_lost(), "flushed");
+    assert!(disks.take_repairs_lost().is_empty(), "flushed");
 
     disks
         .repair_shards(PoolDiskIdx::new(1).unwrap(), DiskShard::new(100), &[blk(8)])
         .await
         .unwrap();
+    // H-9: per disk: disk 0's repair flushed, only disk 1's is lost.
+    disks
+        .repair_shards(PoolDiskIdx::new(0).unwrap(), DiskShard::new(100), &[blk(8)])
+        .await
+        .unwrap();
     fp.disk(1).fail_flushes(Some(FaultError::Io));
     dev.flush().await.unwrap();
-    assert!(disks.take_repairs_lost(), "its disk's flush failed");
-    assert!(!disks.take_repairs_lost(), "reported once");
+    assert_eq!(
+        disks.take_repairs_lost(),
+        vec![PoolDiskIdx::new(1).unwrap()],
+        "its disk's flush failed"
+    );
+    assert!(disks.take_repairs_lost().is_empty(), "reported once");
 }
 
 /// Two flushes of a disk overlapping both cover the same repair: that's
@@ -356,17 +365,20 @@ async fn d1_overlapping_flushes_count_a_repair_once() {
     );
     x.unwrap();
     y.unwrap();
-    assert!(!disks.take_repairs_lost(), "flushed");
+    assert!(disks.take_repairs_lost().is_empty(), "flushed");
     disks
         .repair_shards(PoolDiskIdx::new(1).unwrap(), DiskShard::new(100), &[blk(8)])
         .await
         .unwrap();
-    assert!(disks.take_repairs_lost(), "a new repair, not flushed yet");
+    assert!(
+        !disks.take_repairs_lost().is_empty(),
+        "a new repair, not flushed yet"
+    );
     disks
         .flush_disk(PoolDiskIdx::new(1).unwrap())
         .await
         .unwrap();
-    assert!(!disks.take_repairs_lost(), "and that one flushed");
+    assert!(disks.take_repairs_lost().is_empty(), "and that one flushed");
 }
 
 /// D1 on raidz1 over 3 disks: a full stripe that disk 0 missed is durable
@@ -878,8 +890,16 @@ async fn zil_setup() -> ZilSetup {
     let auth = Arc::new(LocalAuthority::default());
     let epoch = lease(&auth, &POOL, "c").await;
     let fs = Arc::new(fp.load().await);
-    let committer =
-        Arc::new(Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await);
+    let committer = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     ZilSetup {
         fp,
         auth,
@@ -901,7 +921,12 @@ impl ZilWriter {
             writer: LeaseRef::new(crate::types::res("writer/1"), epoch),
         });
         let fs = FileSystem::load_writer(s.fp.dev(), sink).await.unwrap();
-        let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+        let ds_epoch = lease(
+            &s.auth,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await;
         fs.attach_dataset_leased(&dsn("a"), Holding::new("o1", ds_epoch), None, None)
             .await
             .unwrap();
@@ -915,7 +940,13 @@ impl ZilWriter {
     /// The process dies: its leases lapse, nothing is detached.
     async fn die(self, s: &ZilSetup) {
         drop(self.fs);
-        release(&s.auth, &dataset_resource("a"), "o1", self.ds_epoch).await;
+        release(
+            &s.auth,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+            self.ds_epoch,
+        )
+        .await;
         release(&s.auth, "writer/1", "1", self.epoch).await;
     }
 
@@ -937,7 +968,15 @@ async fn committer_claims_are_exact_and_log_only_resends_are_acked() {
     let c = &s.committer;
     let e1 = lease(&s.auth, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
-    let ds = Holding::new("o1", lease(&s.auth, &dataset_resource("a"), "o1").await);
+    let ds = Holding::new(
+        "o1",
+        lease(
+            &s.auth,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await,
+    );
     let lent = c.lend(&w1, 64).await.unwrap();
     let free = *lent.free.iter().max_by_key(|e| e.len).unwrap();
     assert!(free.len >= 16, "{:?}", lent.free);
@@ -1067,7 +1106,15 @@ async fn h5_committer_refuses_frees_not_in_the_replaced_tree() {
 
     let e1 = lease(&s.auth, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
-    let ds = Holding::new("o1", lease(&s.auth, &dataset_resource("a"), "o1").await);
+    let ds = Holding::new(
+        "o1",
+        lease(
+            &s.auth,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await,
+    );
     let lent = c.lend(&w1, 64).await.unwrap();
     let root = cfs.open_dataset(&dsn("a")).await.unwrap().obj.root_ptr();
     let freeing = |ptr| DatasetCommit {
@@ -1133,7 +1180,12 @@ async fn s4a_a_commit_fallback_writes_no_unflushed_log_records() {
         .await
         .unwrap();
     let w = ZilWriter::start(&s).await;
-    let ds_b = lease(&s.auth, &dataset_resource("b"), "o1").await;
+    let ds_b = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("b")),
+        "o1",
+    )
+    .await;
     w.fs.attach_dataset_leased(&dsn("b"), Holding::new("o1", ds_b), None, None)
         .await
         .unwrap();
@@ -1323,7 +1375,7 @@ struct LossyAuthority {
 
 #[async_trait::async_trait]
 impl Authority for LossyAuthority {
-    async fn propose(&self, op: LeaseOp) -> Result<Response, String> {
+    async fn propose(&self, op: LeaseOp) -> Result<Response, raidish_cluster::ClusterError> {
         let r = self.inner.propose(op).await;
         let pass = self.pass.load(std::sync::atomic::Ordering::SeqCst);
         if pass > 0 {
@@ -1335,11 +1387,13 @@ impl Authority for LossyAuthority {
         if lose > 0 {
             self.lose
                 .store(lose - 1, std::sync::atomic::Ordering::SeqCst);
-            return Err("answer lost".into());
+            return Err(raidish_cluster::ClusterError::Unreachable(
+                "answer lost".into(),
+            ));
         }
         r
     }
-    fn state(&self) -> crate::cluster::state::ClusterState {
+    fn state(&self) -> crate::cluster::state::ClusterStateView {
         self.inner.state()
     }
 }
@@ -1361,7 +1415,14 @@ async fn r4d_lost_answers_to_a_lend_or_return_dont_wedge_the_metaslab() {
         lose: Default::default(),
     });
     let fs = Arc::new(fp.load().await);
-    let c = Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await;
+    let c = Committer::new(
+        fs,
+        auth.clone(),
+        "c".into(),
+        epoch,
+        crate::types::NodeId::from_raw(0),
+    )
+    .await;
     let e1 = lease(&inner, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
     let grant = |idx| inner.state().metaslabs.get(&idx).cloned();
@@ -1449,7 +1510,7 @@ struct HeldReturnAuthority {
 
 #[async_trait::async_trait]
 impl Authority for HeldReturnAuthority {
-    async fn propose(&self, op: LeaseOp) -> Result<Response, String> {
+    async fn propose(&self, op: LeaseOp) -> Result<Response, raidish_cluster::ClusterError> {
         let is_return = matches!(op, LeaseOp::Return { .. } | LeaseOp::Reclaim { .. });
         let r = self.inner.propose(op).await;
         if is_return && self.arm.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1459,7 +1520,7 @@ impl Authority for HeldReturnAuthority {
         }
         r
     }
-    fn state(&self) -> crate::cluster::state::ClusterState {
+    fn state(&self) -> crate::cluster::state::ClusterStateView {
         self.inner.state()
     }
 }
@@ -1484,7 +1545,16 @@ async fn i12_a_late_return_doesnt_undo_the_next_lend() {
         held: tokio::sync::watch::Sender::new(false),
     });
     let fs = Arc::new(fp.load().await);
-    let c = Arc::new(Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await);
+    let c = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     let w1 = LeaseRef::new(
         crate::types::res("writer/1"),
         lease(&inner, "writer/1", "1").await,
@@ -1566,7 +1636,16 @@ async fn i12_reclaim_judges_a_lend_by_the_state_it_finds() {
         held: tokio::sync::watch::Sender::new(false),
     });
     let fs = Arc::new(fp.load().await);
-    let c = Arc::new(Committer::new(fs, auth.clone(), "c".into(), epoch, "n0".into()).await);
+    let c = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     let mut lent = Vec::new();
     for name in ["writer/a", "writer/b"] {
         let e = lease(&inner, name, name).await;
@@ -1645,7 +1724,9 @@ async fn i12_reclaim_judges_a_lend_by_the_state_it_finds() {
 /// `patch`: a view that lags (a committer on a Raft follower).
 struct StaleView {
     inner: Arc<LocalAuthority>,
-    patch: parking_lot::Mutex<Option<Box<dyn Fn(&mut crate::cluster::state::ClusterState) + Send>>>,
+    patch: parking_lot::Mutex<
+        Option<Box<dyn Fn(&mut crate::cluster::state::ClusterStateView) + Send>>,
+    >,
     /// Answers to lose (after applying) from now on.
     lose: std::sync::atomic::AtomicUsize,
 }
@@ -1658,7 +1739,7 @@ impl StaleView {
             lose: Default::default(),
         })
     }
-    fn lag(&self, f: impl Fn(&mut crate::cluster::state::ClusterState) + Send + 'static) {
+    fn lag(&self, f: impl Fn(&mut crate::cluster::state::ClusterStateView) + Send + 'static) {
         *self.patch.lock() = Some(Box::new(f));
     }
     fn catch_up(&self) {
@@ -1668,7 +1749,7 @@ impl StaleView {
 
 #[async_trait::async_trait]
 impl Authority for StaleView {
-    async fn propose(&self, op: LeaseOp) -> Result<Response, String> {
+    async fn propose(&self, op: LeaseOp) -> Result<Response, raidish_cluster::ClusterError> {
         let r = self.inner.propose(op).await;
         use std::sync::atomic::Ordering::SeqCst;
         if self
@@ -1676,11 +1757,13 @@ impl Authority for StaleView {
             .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return Err("answer lost".into());
+            return Err(raidish_cluster::ClusterError::Unreachable(
+                "answer lost".into(),
+            ));
         }
         r
     }
-    fn state(&self) -> crate::cluster::state::ClusterState {
+    fn state(&self) -> crate::cluster::state::ClusterStateView {
         let mut s = self.inner.state();
         if let Some(f) = self.patch.lock().as_ref() {
             f(&mut s);
@@ -1707,7 +1790,16 @@ async fn stale_setup() -> (
     let epoch = lease(&inner, &POOL, "c").await;
     let view = StaleView::new(inner.clone());
     let fs = Arc::new(fp.load().await);
-    let c = Arc::new(Committer::new(fs, view.clone(), "c".into(), epoch, "n0".into()).await);
+    let c = Arc::new(
+        Committer::new(
+            fs,
+            view.clone(),
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
     (fp, inner, view, c)
 }
 
@@ -1796,7 +1888,15 @@ async fn i13_a_lagging_view_cant_take_a_live_writers_metaslab() {
     let (_fp, inner, view, c) = stale_setup().await;
     let e1 = lease(&inner, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
-    let ds = Holding::new("o1", lease(&inner, &dataset_resource("a"), "o1").await);
+    let ds = Holding::new(
+        "o1",
+        lease(
+            &inner,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await,
+    );
     let lent = c.lend(&w1, 64).await.unwrap();
     let free = *lent.free.iter().max_by_key(|e| e.len).unwrap();
 
@@ -1832,7 +1932,15 @@ async fn i13_a_gone_writers_metaslabs_stay_while_its_log_stands() {
     let (_fp, inner, _view, c) = stale_setup().await;
     let e1 = lease(&inner, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
-    let ds = Holding::new("o1", lease(&inner, &dataset_resource("a"), "o1").await);
+    let ds = Holding::new(
+        "o1",
+        lease(
+            &inner,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await,
+    );
     let lent = c.lend(&w1, 64).await.unwrap();
     let free = *lent.free.iter().max_by_key(|e| e.len).unwrap();
     let log = log_at(free.start, &w1, &ds);
@@ -1875,8 +1983,25 @@ async fn i13_reclaim_sees_a_log_written_while_it_ran() {
     });
     let pool = inner.state().leases[&crate::types::res(POOL)].epoch;
     let fs = Arc::new(_fp.load().await);
-    let c = Arc::new(Committer::new(fs, auth.clone(), "c".into(), pool, "n0".into()).await);
-    let ds = Holding::new("o1", lease(&inner, &dataset_resource("a"), "o1").await);
+    let c = Arc::new(
+        Committer::new(
+            fs,
+            auth.clone(),
+            "c".into(),
+            pool,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
+    );
+    let ds = Holding::new(
+        "o1",
+        lease(
+            &inner,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await,
+    );
     let mut lent = Vec::new();
     for (name, owner) in [("writer/a", "a"), ("writer/b", "b")] {
         let w = LeaseRef::new(crate::types::res(name), lease(&inner, name, owner).await);
@@ -1936,7 +2061,15 @@ async fn i13_a_resent_reclaim_minds_the_log_too() {
     let (_fp, inner, view, c) = stale_setup().await;
     let e1 = lease(&inner, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
-    let ds = Holding::new("o1", lease(&inner, &dataset_resource("a"), "o1").await);
+    let ds = Holding::new(
+        "o1",
+        lease(
+            &inner,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await,
+    );
     let mut lent = [
         c.lend(&w1, 64).await.unwrap(),
         c.lend(&w1, 64).await.unwrap(),
@@ -1987,9 +2120,31 @@ async fn i14a_a_late_claim_doesnt_replay_a_newer_holders_log() {
     let (_fp, inner, view, c) = stale_setup().await;
     let e1 = lease(&inner, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
-    let old = Holding::new("o1", lease(&inner, &dataset_resource("a"), "o1").await);
-    release(&inner, &dataset_resource("a"), "o1", old.epoch).await;
-    let new = Holding::new("o2", lease(&inner, &dataset_resource("a"), "o2").await);
+    let old = Holding::new(
+        "o1",
+        lease(
+            &inner,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o1",
+        )
+        .await,
+    );
+    release(
+        &inner,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        old.epoch,
+    )
+    .await;
+    let new = Holding::new(
+        "o2",
+        lease(
+            &inner,
+            &dataset_resource(&crate::types::DatasetName::from_static("a")),
+            "o2",
+        )
+        .await,
+    );
     let lent = c.lend(&w1, 64).await.unwrap();
     let free = *lent.free.iter().max_by_key(|e| e.len).unwrap();
     let log = log_at(free.start, &w1, &new);
@@ -2005,7 +2160,10 @@ async fn i14a_a_late_claim_doesnt_replay_a_newer_holders_log() {
     .unwrap();
 
     // The view still has the old holder holding it.
-    let (res, held) = (dataset_resource("a"), old.clone());
+    let (res, held) = (
+        dataset_resource(&crate::types::DatasetName::from_static("a")),
+        old.clone(),
+    );
     view.lag(move |s| {
         let l = s.leases.get_mut(&res).unwrap();
         l.owner = held.owner.clone();
@@ -2026,8 +2184,13 @@ async fn i14a_a_late_claim_doesnt_replay_a_newer_holders_log() {
 #[tokio::test]
 async fn i14b_a_delete_on_a_lagging_view_is_refused() {
     let (_fp, inner, view, c) = stale_setup().await;
-    lease(&inner, &dataset_resource("a"), "agent").await;
-    let res = dataset_resource("a");
+    lease(
+        &inner,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "agent",
+    )
+    .await;
+    let res = dataset_resource(&crate::types::DatasetName::from_static("a"));
     view.lag(move |s| {
         s.leases.remove(&res);
     });
@@ -2041,11 +2204,22 @@ async fn i14b_a_delete_on_a_lagging_view_is_refused() {
     view.catch_up();
     assert!(c.fs().open_dataset(&dsn("a")).await.is_ok(), "still there");
     // Once it isn't running, it goes, and the lease is let go after.
-    let held = inner.state().leases[&dataset_resource("a")].clone();
-    release(&inner, &dataset_resource("a"), "agent", held.epoch).await;
+    let held = inner.state().leases
+        [&dataset_resource(&crate::types::DatasetName::from_static("a"))]
+        .clone();
+    release(
+        &inner,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "agent",
+        held.epoch,
+    )
+    .await;
     c.delete_volume(&dsn("a")).await.unwrap();
     assert!(c.fs().open_dataset(&dsn("a")).await.is_err());
-    assert!(inner.state().leases[&dataset_resource("a")].released);
+    assert!(
+        inner.state().leases[&dataset_resource(&crate::types::DatasetName::from_static("a"))]
+            .released
+    );
 }
 
 /// S6a: a commit whose dataset lease is lost while it waits for the tx is
@@ -2058,7 +2232,12 @@ async fn s6a_a_lease_lost_while_waiting_for_the_tx_refuses_the_commit() {
     let c = s.committer.clone();
     let e1 = lease(&s.auth, "writer/1", "1").await;
     let w1 = LeaseRef::new(crate::types::res("writer/1"), e1);
-    let ds_epoch = lease(&s.auth, &dataset_resource("a"), "o1").await;
+    let ds_epoch = lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+    )
+    .await;
     let ds = Holding::new("o1", ds_epoch);
     let lent = c.lend(&w1, 64).await.unwrap();
     let free = *lent.free.iter().max_by_key(|e| e.len).unwrap();
@@ -2093,8 +2272,19 @@ async fn s6a_a_lease_lost_while_waiting_for_the_tx_refuses_the_commit() {
         tokio::spawn(async move { c.commit(&commit).await })
     };
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    release(&s.auth, &dataset_resource("a"), "o1", ds_epoch).await;
-    lease(&s.auth, &dataset_resource("a"), "o2").await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        ds_epoch,
+    )
+    .await;
+    lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o2",
+    )
+    .await;
     drop(tx);
     let r = pending.await.unwrap();
     assert!(matches!(r, Err(CommitError::Refused { .. })), "{:?}", r);
@@ -2491,8 +2681,19 @@ async fn d4_misses_a_refused_commit_carried_are_reported_again() {
     w.fs.sync().await.unwrap();
     // The volume's lease moves on; then the writer's next sync, whose
     // writes disk 1 fails, is refused before anything is applied.
-    release(&s.auth, &dataset_resource("a"), "o1", w.ds_epoch).await;
-    lease(&s.auth, &dataset_resource("a"), "o2").await;
+    release(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o1",
+        w.ds_epoch,
+    )
+    .await;
+    lease(
+        &s.auth,
+        &dataset_resource(&crate::types::DatasetName::from_static("a")),
+        "o2",
+    )
+    .await;
     s.fp.disk(1).fail_writes(Some(FaultError::Io));
     w.fs.block_write(&dsn("a"), 0, &pattern(100_000, 2))
         .await
@@ -3111,4 +3312,38 @@ async fn h6_a_rewind_open_does_not_repair_space_maps_before_settle() {
         after_writes, before_writes,
         "a refused rewind open must not have written space-map repairs to disk"
     );
+}
+
+/// H-9: a scan that a member refuses for who sent it (fenced: another
+/// writer holds the pool) stops there, as any vdev op does, rather than
+/// noting every record as unreadable and running on.
+#[tokio::test]
+async fn h9_a_fenced_scan_fails_rather_than_running_on() {
+    let fp = FaultPool::mirror(2).await;
+    let fs = fp.format().await;
+    fs.write_file(std::path::Path::new("/f"), &pattern(100_000, 1))
+        .await
+        .unwrap();
+    fs.sync().await.unwrap();
+    // Only the file's data is refused: the scan's own commit and the
+    // metadata it walks read as usual, so it's the walk that's refused.
+    let (layout, _) = fs.layout().await;
+    let data = layout
+        .spans
+        .iter()
+        .find(|s| s.kind == raidish_core::inspect::BlockKind::Data)
+        .expect("the file's data");
+    let on_disk = data.start + DISK_LABEL_BLOCKS;
+    fp.disk(1).target_blocks(Some(on_disk..on_disk + data.len));
+    fp.disk(1).fail_reads(Some(FaultError::StaleEpoch));
+    let r = fs.scrub().await;
+    assert!(
+        matches!(&r, Err(e) if e.is_fencing()),
+        "{:?}",
+        r.map(|r| r.to_string())
+    );
+    // An ordinary read failure is still just a disk the scan couldn't read.
+    fp.disk(1).fail_reads(Some(FaultError::Io));
+    let report = fs.scrub().await.unwrap();
+    assert!(report.shards.is_unreadable(1), "{}", report);
 }

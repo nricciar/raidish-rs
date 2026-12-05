@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 /// What the background work needs of the agent.
 #[derive(Clone)]
 pub(crate) struct Ctx {
-    pub node: String,
+    pub node: crate::types::NodeId,
     pub shared: Arc<super::handoff::Shared>,
     pub attacher: Arc<dyn Attacher>,
     pub events: EventSink,
@@ -32,7 +32,7 @@ pub(crate) struct Ctx {
 /// What a background task does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Work {
-    HandOff { to: String },
+    HandOff { to: crate::types::NodeId },
     Stop,
 }
 
@@ -99,7 +99,7 @@ impl Background {
         self.tasks = rest;
         for t in mine {
             if let Err(e) = flatten(t.handle.await) {
-                eprintln!("agent: {:?} of '{}': {}", t.work, t.name, e);
+                tracing::warn!("agent: {:?} of '{}': {}", t.work, t.name, e);
             }
         }
     }
@@ -131,13 +131,13 @@ pub(crate) async fn stop_clean(
     if attach.device().is_some()
         && let Err(e) = cx.attacher.detach(&name, export.transport).await
     {
-        eprintln!("agent: detaching '{}': {}", name, e);
+        tracing::warn!("agent: detaching '{}': {}", name, e);
     }
     // Cut short, the export drains in the background (`ExportHandle`).
     let synced = match or_lost(export.close(), &lost, &writer_lost).await {
         Some(closed) => {
             if let Err(e) = closed {
-                eprintln!("agent: unexporting '{}': {}", name, e);
+                tracing::warn!("agent: unexporting '{}': {}", name, e);
             }
             or_lost(w.fs.detach_dataset(&name), &lost, &writer_lost).await
         }
@@ -147,7 +147,7 @@ pub(crate) async fn stop_clean(
         Some(synced) => {
             if let Err(e) = synced {
                 // Its intent log is replayed once the lease is released.
-                eprintln!("agent: last sync of '{}': {}", name, e);
+                tracing::warn!("agent: last sync of '{}': {}", name, e);
                 w.fs.abandon_dataset(&name);
             }
             lease.release().await;

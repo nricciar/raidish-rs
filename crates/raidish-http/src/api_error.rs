@@ -39,6 +39,22 @@ impl std::fmt::Display for ApiError {
     }
 }
 
+impl std::error::Error for ApiError {}
+
+/// Asking the cluster failed: `503` when it may go through later, `403`
+/// refused, `500` otherwise.
+impl From<raidish_cluster::ClusterError> for ApiError {
+    fn from(e: raidish_cluster::ClusterError) -> Self {
+        use raidish_cluster::ClusterError as E;
+        let status = match &e {
+            _ if e.is_transient() => Status::SERVICE_UNAVAILABLE,
+            E::Forbidden(_) => Status::FORBIDDEN,
+            _ => Status::INTERNAL_SERVER_ERROR,
+        };
+        ApiError::new(status, e.to_string())
+    }
+}
+
 impl From<FileSystemError> for ApiError {
     fn from(e: FileSystemError) -> Self {
         ApiError::of(e.kind(), e.to_string())

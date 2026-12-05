@@ -114,7 +114,9 @@ async fn full_then_incremental() {
     assert_eq!(read(&dst, "vol@s2").await, read(&src, "vol@s2").await);
     assert_eq!(read(&dst, "vol").await, read(&src, "vol@s2").await);
     let guids = |l: Vec<crate::snapshot::SnapshotInfo>| -> Vec<(String, u64)> {
-        l.into_iter().map(|s| (s.name, s.guid)).collect()
+        l.into_iter()
+            .map(|s| (s.name.to_string(), s.guid))
+            .collect()
     };
     assert_eq!(
         guids(dst.list_snapshots(&ds("vol")).await.unwrap()),

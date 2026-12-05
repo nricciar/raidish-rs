@@ -1560,6 +1560,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e2e65a1a2e43cfcb47a895c4c8b10d1f4a61097f9f254f183aee60cad9c651d"
 
 [[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
 name = "matchit"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1624,6 +1633,15 @@ checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
 dependencies = [
  "memchr",
  "minimal-lexical",
+]
+
+[[package]]
+name = "nu-ansi-term"
+version = "0.50.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2163,12 +2181,16 @@ dependencies = [
  "raidish-http",
  "raidish-services",
  "raidish-types",
+ "raidish-util",
  "raidish-vm",
  "reqwest",
  "rustls",
  "serde",
  "serde_json",
+ "term_size",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 
@@ -2194,6 +2216,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -2210,6 +2233,7 @@ dependencies = [
  "hyper-util",
  "parking_lot",
  "raidish-types",
+ "raidish-util",
  "rcgen",
  "reqwest",
  "ring",
@@ -2226,6 +2250,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tower 0.5.2",
+ "tracing",
  "url",
  "x509-parser",
  "zeroize",
@@ -2246,6 +2271,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
@@ -2261,6 +2287,7 @@ dependencies = [
  "raidish-auth",
  "raidish-cluster",
  "raidish-types",
+ "raidish-util",
  "reqwest",
  "rustls",
  "serde",
@@ -2268,6 +2295,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "url",
  "x509-parser",
  "zeroize",
@@ -2285,13 +2313,16 @@ dependencies = [
  "openraft",
  "parking_lot",
  "raidish-auth",
+ "raidish-core",
  "raidish-types",
+ "raidish-util",
  "reqwest",
  "ring",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -2313,6 +2344,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2338,9 +2370,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "term_size",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "tungstenite",
  "url",
  "wasm-bindgen",
@@ -2362,12 +2394,13 @@ dependencies = [
  "raidish-committer",
  "raidish-core",
  "raidish-types",
- "raidish-vm",
+ "raidish-util",
  "reqwest",
  "tokio",
  "tokio-stream",
  "tonic",
  "tonic-build",
+ "tracing",
 ]
 
 [[package]]
@@ -2387,6 +2420,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-build",
+ "tracing",
 ]
 
 [[package]]
@@ -2398,7 +2432,6 @@ dependencies = [
  "blake3",
  "futures",
  "futures-util",
- "openraft",
  "parking_lot",
  "raidish-agent",
  "raidish-auth",
@@ -2419,6 +2452,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
  "tungstenite",
 ]
 
@@ -2435,10 +2469,12 @@ dependencies = [
  "raidish-committer",
  "raidish-core",
  "raidish-types",
+ "raidish-util",
  "reqwest",
  "serde",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
 ]
 
@@ -2467,7 +2503,7 @@ dependencies = [
  "raidish-core",
  "raidish-etcd",
  "raidish-types",
- "raidish-vm",
+ "raidish-util",
  "reqwest",
  "ring",
  "rustls",
@@ -2481,6 +2517,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tonic",
+ "tracing",
 ]
 
 [[package]]
@@ -2494,6 +2531,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "raidish-util"
+version = "0.1.0"
+dependencies = [
+ "quick-xml",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "raidish-vm"
 version = "0.1.0"
 dependencies = [
@@ -2501,6 +2547,7 @@ dependencies = [
  "quick-xml",
  "raidish-core",
  "raidish-types",
+ "raidish-util",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3029,6 +3076,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3220,6 +3276,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.114",
+]
+
+[[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -3557,6 +3622,22 @@ checksum = "97d095ae15e245a057c8e8451bab9b3ee1e1f68e9ba2b4fbc18d0ac5237835f2"
 dependencies = [
  "pin-project",
  "tracing",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+dependencies = [
+ "matchers",
+ "nu-ansi-term",
+ "once_cell",
+ "regex-automata",
+ "sharded-slab",
+ "thread_local",
+ "tracing",
+ "tracing-core",
 ]
 
 [[package]]

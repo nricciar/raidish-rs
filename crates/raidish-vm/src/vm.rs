@@ -740,6 +740,13 @@ fn check_device(d: &El) -> Result<(), VmError> {
         }
         "interface" => {
             type_in(d, &["network", "bridge", "direct", "user"])?;
+            // A libvirt network by its plain name (H-29), as `NetworkName`.
+            if d.attr("type") == Some("network")
+                && let Some(n) = d.child("source").and_then(|s| s.attr("network"))
+                && let Err(e) = crate::types::NetworkName::try_from(n)
+            {
+                return invalid(e);
+            }
             kids_in(d, NIC_KIDS)
         }
         "input" => type_in(d, &["tablet", "mouse", "keyboard"]),

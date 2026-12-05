@@ -253,6 +253,8 @@ impl std::fmt::Display for CommitError {
     }
 }
 
+impl std::error::Error for CommitError {}
+
 impl CommitError {
     /// Refused as `kind`, saying `msg`.
     pub fn refused(kind: ErrorKind, msg: impl Into<String>) -> Self {
@@ -669,7 +671,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         for idx in lent {
             self.drop_lent(idx).await;
             if let Err(e) = w.sink.return_metaslab(idx).await {
-                eprintln!("writer: returning metaslab {}: {}", idx, e);
+                tracing::warn!("writer: returning metaslab {}: {}", idx, e);
             }
         }
     }
@@ -742,7 +744,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
                 }
                 self.drop_lent(idx).await;
                 if let Err(e) = w.sink.return_metaslab(idx).await {
-                    eprintln!("writer: returning metaslab {}: {}", idx, e);
+                    tracing::warn!("writer: returning metaslab {}: {}", idx, e);
                 }
             }
         }
@@ -1031,9 +1033,10 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         match self.settle_commit(vol, sent, outcome).await {
             Err(e) if known => {
                 // Not applied, and settled: the next sync builds anew.
-                eprintln!(
+                tracing::warn!(
                     "dataset '{}': an earlier commit wasn't applied: {}",
-                    vol.name, e
+                    vol.name,
+                    e
                 );
                 Ok(())
             }
@@ -1063,7 +1066,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
             self.misses_reported(&misses);
             self.note_open_txg(c.txg.next()).await;
             if let Err(e) = self.reload_root_index().await {
-                eprintln!("writer: reloading the root index: {}", e);
+                tracing::warn!("writer: reloading the root index: {}", e);
             }
         }
         r

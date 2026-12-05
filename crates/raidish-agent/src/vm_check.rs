@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 pub use crate::api_types::{Mode, Reason, ReasonLevel, Verdict};
 
 /// A fresh (live) verdict for `node`.
-fn new_verdict(node: &str) -> Verdict {
+fn new_verdict(node: crate::types::NodeId) -> Verdict {
     Verdict {
-        node: node.to_string(),
+        node,
         mode: Mode::Live,
         reasons: Vec::new(),
     }
@@ -173,7 +173,7 @@ pub struct Live {
 /// `target` None: it hasn't reported its facts.
 pub fn check(
     n: &Needs,
-    to: &str,
+    to: crate::types::NodeId,
     source: Option<&NodeFacts>,
     target: Option<&NodeFacts>,
     live: Option<&Live>,
@@ -250,7 +250,7 @@ pub fn check(
             ));
         }
     }
-    match s.peers.get(to) {
+    match s.peers.get(&to) {
         Some(p) => {
             match &p.libvirt {
                 Some(pr) if !pr.ok => v.cold(format!(

@@ -11,6 +11,7 @@ testutil = ["raidish-types/testutil", "raidish-core/testutil"]
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
+raidish-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "process", "io-util"] }
 serde = { workspace = true }
 quick-xml = { workspace = true }

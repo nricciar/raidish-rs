@@ -6,7 +6,7 @@
 use super::state::{self, StopStep};
 use super::{VmBook, anchor_here};
 use crate::placement::Placement;
-use crate::types::{DatasetName, VmName};
+use crate::types::{DatasetName, NodeId, VmName};
 use crate::vm::{DomOwner, DomState, LocalVm};
 use crate::volumes::VolumeView;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ pub(crate) enum VmAction {
     /// migration can be started), else `stop`.
     Unwanted {
         vm: VmName,
-        migrate_to: Option<String>,
+        migrate_to: Option<NodeId>,
         stop: StopStep,
     },
 }
@@ -88,7 +88,7 @@ pub(crate) fn plan_domain(
     // Asked to move: live if it can be, instead of shutting down (not once
     // the shutdown is sent).
     let migrate_to = match stop.shutdown_sent {
-        None => migration_target(p, book, here, v, restarting, stop.cold_to.as_deref()),
+        None => migration_target(p, book, here, v, restarting, stop.cold_to),
         Some(_) => None,
     };
     out.push(VmAction::Unwanted {
@@ -110,21 +110,21 @@ pub(crate) fn migration_target(
     here: &dyn VolumeView,
     v: &LocalVm,
     restarting: bool,
-    cold_to: Option<&str>,
-) -> Option<String> {
+    cold_to: Option<NodeId>,
+) -> Option<NodeId> {
     if !p.peer_on || v.state != DomState::Running {
         return None;
     }
     let spec = book.specs.get(&v.name).filter(|s| s.usable())?;
     let anchor_name = spec.anchor()?;
     let anchor = p.volume(anchor_name)?;
-    let to = anchor.props.move_to.clone()?;
+    let to = anchor.props.move_to?;
     let refused = to == p.me
         || !p.live.contains(&to)
-        || p.target(anchor_name, &anchor.props).as_deref() != Some(to.as_str())
-        || !p.state.vms.contains_key(v.name.as_str())
+        || p.target(anchor_name, &anchor.props) != Some(to)
+        || !p.state.vms.contains_key(&v.name)
         || restarting
         || !spec.volumes().iter().all(|x| here.writes(x))
-        || cold_to == Some(to.as_str());
+        || cold_to == Some(to);
     (!refused).then_some(to)
 }

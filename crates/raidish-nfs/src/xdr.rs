@@ -10,6 +10,8 @@ impl std::fmt::Display for XdrError {
     }
 }
 
+impl std::error::Error for XdrError {}
+
 pub type XdrResult<T> = Result<T, XdrError>;
 
 fn pad(n: usize) -> usize {

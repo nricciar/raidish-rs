@@ -30,7 +30,7 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::types::NodeId;
+use raidish_types::types::NodeId;
 type Node = openraft::BasicNode;
 type SErr = StorageError<NodeId>;
 
@@ -266,7 +266,7 @@ fn open_log(dir: &Path) -> Result<(LogMem, Files), String> {
     let bytes = std::fs::read(&path).map_err(what)?;
     let (recs, good) = decode_wal(&bytes).map_err(|e| format!("{}: {}", dir.display(), e))?;
     if good < bytes.len() {
-        eprintln!(
+        tracing::warn!(
             "cluster: {}: dropping a torn last record ({} bytes)",
             path.display(),
             bytes.len() - good
@@ -318,7 +318,7 @@ pub struct Store {
     /// The applied state, for readers outside Raft (status, fencing).
     view: Arc<RwLock<ClusterState>>,
     /// This node's disk server fencing, fed every applied state.
-    fence: Arc<dyn crate::types::FenceObserver>,
+    fence: Arc<dyn raidish_types::types::FenceObserver>,
     /// Told of every change to the CA (see `PkiObserver`).
     pki_observers: Arc<RwLock<Vec<Arc<dyn PkiObserver>>>>,
 }
@@ -405,31 +405,30 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 /// itself may not survive a crash). Any failure is an error: Raft must not
 /// act on state it hasn't stored (audit R4a).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)?;
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::File::open(dir)?.sync_all()
+    raidish_util::fs::write_atomic(path, bytes, 0o600)
 }
 
 impl Store {
     /// Open (or create) the store in `dir`.
-    pub fn open(dir: &Path, fence: Arc<dyn crate::types::FenceObserver>) -> Result<Self, String> {
+    pub fn open(
+        dir: &Path,
+        fence: Arc<dyn raidish_types::types::FenceObserver>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
         restrict(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
         check_version(dir)?;
+        // What writes a crash cut short left (nothing else writes here
+        // yet): never read, only in the way.
+        for f in [
+            "vote.json",
+            VOTE_FLOOR_FILE,
+            WAL_FILE,
+            "state.json",
+            "snapshot.json",
+            VERSION_FILE,
+        ] {
+            raidish_util::fs::remove_tmps(&dir.join(f));
+        }
         let err = |e: SErr| format!("{}: {}", dir.display(), e);
         let vote = read_json(&dir.join("vote.json")).map_err(err)?;
         let vote_floor = read_json(&dir.join(VOTE_FLOOR_FILE))
@@ -519,7 +518,10 @@ impl Store {
     }
 
     /// One lease of the applied state (cheaper than `state()`).
-    pub fn lease(&self, resource: &crate::types::LeaseResource) -> Option<super::state::Lease> {
+    pub fn lease(
+        &self,
+        resource: &raidish_types::types::LeaseResource,
+    ) -> Option<super::state::Lease> {
         self.view.read().leases.get(resource).cloned()
     }
 
@@ -583,7 +585,7 @@ impl Store {
     }
 }
 
-pub fn observe(fence: &dyn crate::types::FenceObserver, state: &ClusterState) {
+pub fn observe(fence: &dyn raidish_types::types::FenceObserver, state: &ClusterState) {
     fence.observe_grants(
         state.pool_epoch(),
         &mut state.metaslabs.iter().map(|(&i, g)| (i, g.fence())),
@@ -861,11 +863,16 @@ mod tests {
     use std::time::Duration;
 
     struct NoFence;
-    impl crate::types::FenceObserver for NoFence {
+    impl raidish_types::types::FenceObserver for NoFence {
         fn observe_grants(
             &self,
-            _: crate::types::Epoch,
-            _: &mut dyn Iterator<Item = (crate::types::MetaslabIdx, crate::types::Grant)>,
+            _: raidish_types::types::Epoch,
+            _: &mut dyn Iterator<
+                Item = (
+                    raidish_types::types::MetaslabIdx,
+                    raidish_types::types::Grant,
+                ),
+            >,
         ) {
         }
     }
@@ -916,6 +923,25 @@ mod tests {
         assert_eq!(state.last_log_id, Some(log_id(2, 5)));
         assert!(!dir.path().join(OLD_LOG_FILE).exists());
         assert!(!dir.path().join(OLD_COMMITTED_FILE).exists());
+    }
+
+    /// What a crash mid-write left (the log's rewrite's temp file among
+    /// them) is gone once the store is opened again.
+    #[tokio::test]
+    async fn open_removes_what_a_crash_left() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()));
+        let left: Vec<_> = [WAL_FILE, "state.json", VOTE_FLOOR_FILE]
+            .iter()
+            .map(|f| dir.path().join(format!("{}.1.0.tmp", f)))
+            .collect();
+        for p in &left {
+            std::fs::write(p, b"half").unwrap();
+        }
+        drop(open(dir.path()));
+        for p in &left {
+            assert!(!p.exists(), "{} left", p.display());
+        }
     }
 
     /// An append writes one record at the end of the log file; what's
@@ -1102,11 +1128,16 @@ mod tests {
     #[test]
     fn an_observer_may_read_the_store() {
         struct Reads(std::sync::OnceLock<Store>);
-        impl crate::types::FenceObserver for Reads {
+        impl raidish_types::types::FenceObserver for Reads {
             fn observe_grants(
                 &self,
-                _: crate::types::Epoch,
-                _: &mut dyn Iterator<Item = (crate::types::MetaslabIdx, crate::types::Grant)>,
+                _: raidish_types::types::Epoch,
+                _: &mut dyn Iterator<
+                    Item = (
+                        raidish_types::types::MetaslabIdx,
+                        raidish_types::types::Grant,
+                    ),
+                >,
             ) {
                 if let Some(s) = self.0.get() {
                     let _ = s.vote_floor();

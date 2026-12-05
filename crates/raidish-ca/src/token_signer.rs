@@ -102,12 +102,12 @@ impl CaService {
             .await
         {
             Ok(Response::Recorded) => {
-                println!("ca: token signer {} made", issued.serial);
+                tracing::info!("ca: token signer {} made", issued.serial);
                 Ok(true)
             }
             Ok(Response::Refused(e)) => Err(CaError::new(409, e)),
             Ok(other) => Err(CaError::new(500, format!("unexpected answer {:?}", other))),
-            Err(e) => Err(CaError::new(503, e)),
+            Err(e) => Err(e.into()),
         }
     }
 

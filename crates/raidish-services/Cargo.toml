@@ -5,14 +5,15 @@ edition = "2024"
 description = "RAIDish network services: S3, SQS, SigV4, and the frontend serving them and etcd."
 
 [dependencies]
+tracing = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
 raidish-cluster = { workspace = true }
 raidish-committer = { workspace = true }
 raidish-etcd = { workspace = true }
-raidish-vm = { workspace = true }
+raidish-util = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "sync", "io-util"] }
 tokio-stream = { workspace = true, features = ["io-util", "net"] }
 futures = { workspace = true }
@@ -43,7 +44,7 @@ percent-encoding = { workspace = true }
 [dev-dependencies]
 raidish-types = { workspace = true, features = ["testutil"] }
 raidish-core = { workspace = true, features = ["testutil"] }
-raidish-auth = { workspace = true, features = ["testutil"] }
+raidish-auth = { workspace = true, features = ["http", "testutil"] }
 raidish-cluster = { workspace = true, features = ["testutil"] }
 raidish-committer = { workspace = true, features = ["testutil"] }
 tempfile = { workspace = true }

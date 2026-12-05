@@ -5,7 +5,7 @@ use crate::disks::DiskSet;
 use crate::fenced_disks::{Expiry, FencedDisks};
 use crate::fs::FileSystem;
 use crate::vdev::Pool;
-use crate::websocket::{WsOp, WsRequest, WsStatus, encode_response};
+use crate::websocket::{WsOp, WsRequest, WsStatus, encode_response, request_id};
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{FromRef, FromRequestParts, Path, State};
 use axum::http::StatusCode as Status;
@@ -37,31 +37,52 @@ fn http_status(s: WsStatus) -> Status {
     }
 }
 
+/// What a node's API serves, and with (H-32: named, where `listen` took
+/// 17 arguments in a row).
+pub struct ServerDeps<'a> {
+    pub disks: Arc<DiskSet>,
+    pub pool: Option<Pool>,
+    pub address: &'a str,
+    pub port: u16,
+    pub cluster: Arc<Cluster>,
+    pub floor: Arc<EpochFloor>,
+    pub pool_map: Option<crate::inspect::PoolMap>,
+    pub committer: crate::committer::CommitterSlot,
+    pub agent: crate::agent::AgentState,
+    pub files: crate::files_api::WriterSlot,
+    pub tls: Option<&'a crate::tls::TlsConfig>,
+    pub auth: crate::auth::AuthState,
+    pub nfs: Option<crate::nfs::peers::NfsServers>,
+    pub vms: Option<Arc<crate::vm::VmRuntime>>,
+    pub facts: crate::node_facts::FactsHandle,
+    pub events: crate::events::EventSink,
+    pub ca: Arc<raidish_ca::CaService>,
+}
+
 /// Start an HTTP/WebSocket server that exposes `disks` (by their index in
 /// the set). Only local disks are served; remote ones are refused. `pool`,
 /// if configured, backs the read-only file endpoint. `cluster` is this
 /// node's control-plane member (its routes share the port).
-#[allow(clippy::too_many_arguments)]
-pub async fn listen(
-    disks: Arc<DiskSet>,
-    pool: Option<Pool>,
-    address: &str,
-    port: u16,
-    cluster: Arc<Cluster>,
-    floor: Arc<EpochFloor>,
-    pool_map: Option<crate::inspect::PoolMap>,
-    committer: crate::committer::CommitterSlot,
-    agent: crate::agent::AgentState,
-    files: crate::files_api::WriterSlot,
-    tls: Option<&crate::tls::TlsConfig>,
-    auth: crate::auth::AuthState,
-    nfs: Option<crate::nfs::peers::NfsServers>,
-    vms: Option<Arc<crate::vm::VmRuntime>>,
-    facts: crate::node_facts::FactsHandle,
-    events: crate::events::EventSink,
-    ca: Arc<raidish_ca::CaService>,
-    shutdown: impl std::future::Future<Output = ()>,
-) {
+pub async fn listen(deps: ServerDeps<'_>, shutdown: impl std::future::Future<Output = ()>) {
+    let ServerDeps {
+        disks,
+        pool,
+        address,
+        port,
+        cluster,
+        floor,
+        pool_map,
+        committer,
+        agent,
+        files,
+        tls,
+        auth,
+        nfs,
+        vms,
+        facts,
+        events,
+        ca,
+    } = deps;
     // Serving blocks doesn't need a formatted pool (that's how a remote
     // client formats it in the first place).
     let disks = Arc::new(FencedDisks::new(disks.caddies().clone(), floor.clone()));
@@ -85,13 +106,13 @@ pub async fn listen(
         Some(pool) => match FileSystem::load_readonly(pool).await {
             Ok(fs) => Some(Arc::new(fs)),
             Err(e) => {
-                println!("serving raw disks only ({})", e);
+                tracing::warn!("serving raw disks only ({})", e);
                 None
             }
         },
     };
     let files = crate::files_api::FilesState {
-        node: cluster.name.clone(),
+        node: cluster.members.me,
         writer: files,
         read_only,
         // This node's own member (followers forward to the leader).
@@ -144,7 +165,7 @@ pub(crate) async fn stop_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
-    println!("shutting down");
+    tracing::info!("shutting down");
 }
 
 /// Everything the node's routes use.
@@ -257,7 +278,7 @@ pub(crate) async fn sync_fence(cluster: Arc<Cluster>, fence: Arc<EpochFloor>) {
                 fence.mark_synced();
                 return;
             }
-            Err(e) => eprintln!(
+            Err(e) => tracing::warn!(
                 "fence: waiting for the cluster before admitting writes: {}",
                 e
             ),
@@ -519,26 +540,17 @@ pub(crate) async fn handle_ws_message_as(
     received: tokio::time::Instant,
     closed: Arc<std::sync::atomic::AtomicBool>,
 ) -> Vec<u8> {
-    let mut owned;
-    let mut data = data;
-    if !can_write && data.len() >= crate::websocket::WS_REQUEST_HEADER_LEN {
-        let id = u64::from_le_bytes(data[15..23].try_into().unwrap());
-        if matches!(WsOp::try_from(data[0]), Ok(WsOp::Write | WsOp::Flush)) {
-            return encode_response(WsStatus::Forbidden, id, &[]);
-        }
-        owned = data.to_vec();
-        owned[23..31].fill(0);
-        data = &owned;
-    }
     let Some(request) = WsRequest::parse(data) else {
-        // Echo the id if there's one, so the client's request fails instead
-        // of waiting for a reply that never comes.
-        let id = data
-            .get(15..23)
-            .map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
-        return encode_response(WsStatus::InvalidRequest, id, &[]);
+        return encode_response(WsStatus::InvalidRequest, request_id(data), &[]);
     };
     let id = request.id();
+    let request = match can_write {
+        true => request,
+        false => match request.read_only() {
+            Ok(r) => r,
+            Err(status) => return encode_response(status, id, &[]),
+        },
+    };
     // Half the client's budget: the rest covers the reply's way back, and
     // the request's way here (which the server can't see).
     let deadline = request.budget().map(|b| received + b / 2);

@@ -5,9 +5,11 @@ edition = "2024"
 description = "The RAIDish cluster CA: staged bootstrap, the signer, join and the PKI routes."
 
 [dependencies]
+tracing = { workspace = true }
+raidish-util = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
 raidish-cluster = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "fs", "sync"] }
 serde = { workspace = true }
@@ -24,7 +26,7 @@ url = { workspace = true }
 
 [dev-dependencies]
 raidish-types = { workspace = true, features = ["testutil"] }
-raidish-auth = { workspace = true, features = ["testutil"] }
+raidish-auth = { workspace = true, features = ["http", "testutil"] }
 raidish-cluster = { workspace = true, features = ["testutil"] }
 tempfile = { workspace = true }
 x509-parser = { workspace = true }

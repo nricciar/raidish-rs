@@ -12,7 +12,7 @@ use crate::cluster::state::{NFS4, Response};
 use crate::cluster::{Cluster, LeaseOp, now_ms};
 use crate::committer::object_resource;
 use crate::disk::FileId;
-use crate::types::{Epoch, Holder, HolderRole, Holding};
+use crate::types::{Epoch, Holder, HolderRole, Holding, NodeId};
 use crate::vdev::Pool;
 use async_trait::async_trait;
 use axum::extract::State;
@@ -120,7 +120,7 @@ impl ClusterPeers {
 
     async fn post<T: serde::Serialize, R: serde::de::DeserializeOwned>(
         &self,
-        node: &str,
+        node: NodeId,
         path: &str,
         req: &T,
     ) -> Result<R, String> {
@@ -142,38 +142,38 @@ impl ClusterPeers {
         bincode::deserialize(&bytes).map_err(|e| e.to_string())
     }
 
-    /// The base URL of node `name` (`node-<id>`).
-    fn url_of(&self, name: &str) -> Option<String> {
-        self.cluster.members.peer_url(name).map(str::to_string)
+    /// The base URL of node `node`.
+    fn url_of(&self, node: NodeId) -> Option<String> {
+        self.cluster.members.peer_url(node).map(str::to_string)
     }
 }
 
 #[async_trait]
 impl Peers for ClusterPeers {
-    fn holder(&self, id: FileId) -> Option<String> {
+    fn holder(&self, id: FileId) -> Option<NodeId> {
         let l = self.cluster.lease_state(&object_resource(id))?;
         if !l.is_live(now_ms()) {
             return None;
         }
-        l.holder.node_as(HolderRole::Nfs).map(String::from)
+        l.holder.node_as(HolderRole::Nfs)
     }
 
-    async fn forward(&self, node: &str, req: &Forward) -> Result<Forwarded, String> {
+    async fn forward(&self, node: NodeId, req: &Forward) -> Result<Forwarded, String> {
         self.post(node, "/api/v1/nfs/forward", req).await
     }
 }
 
 #[async_trait]
 impl V4Cluster for ClusterPeers {
-    fn owner(&self) -> Option<String> {
+    fn owner(&self) -> Option<NodeId> {
         let l = self.cluster.lease_state(&NFS4)?;
         if !l.is_live(now_ms()) {
             return None;
         }
-        l.holder.node_as(HolderRole::Nfs4).map(String::from)
+        l.holder.node_as(HolderRole::Nfs4)
     }
 
-    async fn forward(&self, node: &str, req: &V4Forward) -> Result<V4Forwarded, String> {
+    async fn forward(&self, node: NodeId, req: &V4Forward) -> Result<V4Forwarded, String> {
         self.post(node, "/api/v1/nfs/v4", req).await
     }
 
@@ -191,7 +191,7 @@ impl V4Cluster for ClusterPeers {
             .iter()
             .map(|(id, h)| v4::Device {
                 id: id.get(),
-                node: id.name(),
+                node: *id,
                 addr: self.resolve(h),
                 port: self.port,
             })
@@ -207,7 +207,7 @@ impl V4Cluster for ClusterPeers {
             present,
             nfs: Holding::new(owner, epoch),
         };
-        match self.leases.call(&op).await? {
+        match self.leases.call(&op).await.map_err(|e| e.to_string())? {
             Response::Recorded => Ok(()),
             other => Err(format!("{:?}", other)),
         }
@@ -219,13 +219,13 @@ impl V4Cluster for ClusterPeers {
 pub async fn own_v4_state(
     server: Arc<v4::Server<Pool, Writer>>,
     peers: Arc<ClusterPeers>,
-    node: String,
+    node: NodeId,
 ) {
     loop {
         let held = match HeldLease::acquire(
             peers.leases.clone(),
             NFS4,
-            Holder::new(HolderRole::Nfs4, Some(&node)),
+            Holder::new(HolderRole::Nfs4, Some(node)),
         )
         .await
         {
@@ -239,11 +239,11 @@ pub async fn own_v4_state(
         let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = lost.clone();
         held.hold(move |msg| {
-            eprintln!("nfs: {}; handing the NFSv4 state over", msg);
+            tracing::info!("nfs: {}; handing the NFSv4 state over", msg);
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let records = peers.records();
-        println!(
+        tracing::info!(
             "nfs: this node owns the NFSv4 state (epoch {}; {} client(s) may reclaim)",
             held.epoch,
             records.len()

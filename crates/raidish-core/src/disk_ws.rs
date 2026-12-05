@@ -147,7 +147,7 @@ impl WsConn {
                                 ));
                             }
                         }
-                        None => eprintln!("websocket: malformed response"),
+                        None => tracing::warn!("websocket: malformed response"),
                     },
                     Ok(Message::Close(_)) | Err(_) => break,
                     Ok(_) => {}
@@ -166,7 +166,7 @@ impl WsConn {
                         return;
                     }
                     if conn.state.idle_for() > opts.idle_timeout {
-                        eprintln!(
+                        tracing::warn!(
                             "websocket: no traffic for {:?}; dropping connection",
                             opts.idle_timeout
                         );
@@ -372,7 +372,7 @@ impl RemoteDisk {
         match WsConn::connect(&disk.url, opts).await {
             Ok(conn) => disk.install(conn),
             Err(e) => {
-                eprintln!("disk {} ({}): offline: {}", disk_id, disk.url, e);
+                tracing::warn!("disk {} ({}): offline: {}", disk_id, disk.url, e);
                 disk.ensure_reconnect();
             }
         }
@@ -416,7 +416,7 @@ impl RemoteDisk {
                 .as_ref()
                 .is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), this.as_ptr()));
             if installed {
-                eprintln!("disk {} ({}): connection lost", disk.disk_id, disk.url);
+                tracing::warn!("disk {} ({}): connection lost", disk.disk_id, disk.url);
                 disk.ensure_reconnect();
             }
         });
@@ -446,7 +446,7 @@ impl RemoteDisk {
                     // loop, which would connect again and replace this one.
                     disk.install(conn);
                     disk.generation.send_modify(|g| *g += 1);
-                    eprintln!("disk {} ({}): reconnected", disk.disk_id, disk.url);
+                    tracing::info!("disk {} ({}): reconnected", disk.disk_id, disk.url);
                     disk.reconnected();
                     return;
                 }

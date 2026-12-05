@@ -176,7 +176,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
                 return Err(err::ISDIR);
             }
             let sid = ctx.stateid(sid)?;
-            if sid != Stateid::BYPASS {
+            if sid != Stateid::Bypass {
                 self.check_io(ctx, &sid, id, false)?;
             }
             self.backend

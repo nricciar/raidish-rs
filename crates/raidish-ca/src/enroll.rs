@@ -85,9 +85,12 @@ impl CaService {
             },
         )
         .await?;
-        println!(
+        tracing::info!(
             "ca: {} made enrollment token {} for '{}' ({})",
-            admin.name, token.id, cn, req.profile
+            admin.name,
+            token.id,
+            cn,
+            req.profile
         );
         Ok(ClientEnrollmentCreated {
             id: token.id.clone(),
@@ -165,9 +168,11 @@ impl CaService {
             crate::service::issued_cert(&signer, &identity, &issued, None),
         )
         .await?;
-        println!(
+        tracing::info!(
             "ca: '{}' enrolled ({}, certificate {})",
-            identity.cn, identity.profile, issued.serial
+            identity.cn,
+            identity.profile,
+            issued.serial
         );
         Ok(Enrolled {
             issued: answer(&pki, &signer, issued),

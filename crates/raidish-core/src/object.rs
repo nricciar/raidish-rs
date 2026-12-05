@@ -213,15 +213,31 @@ pub(crate) fn unallocate_now(
         } else if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(async move { give(&mut *ms.write().await) });
         } else {
-            eprintln!(
+            tracing::warn!(
                 "unallocating {{{}:{}}}: dropped outside a runtime",
-                start, len
+                start,
+                len
             );
         }
     }
 }
 
 pub(crate) type Indirect = Vec<Option<BlockPtr>>;
+
+/// An indirect block off disk: exactly `INDIRECT_FANOUT` slots, or it's
+/// malformed (H-9: a short one, checksum and all, was indexed past its
+/// end).
+pub(crate) fn decode_indirect(data: &[u8]) -> Result<Indirect, FileSystemError> {
+    let ind: Indirect = bincode::deserialize(data)?;
+    if ind.len() != INDIRECT_FANOUT as usize {
+        return Err(FileSystemError::InvalidArgument(format!(
+            "malformed indirect block: {} slots, not {}",
+            ind.len(),
+            INDIRECT_FANOUT
+        )));
+    }
+    Ok(ind)
+}
 
 #[derive(Debug, Clone)]
 pub enum Dirty {
@@ -480,6 +496,23 @@ impl ObjTree {
         }
     }
 
+    /// Keep indirect `ind` (written or read at `key`) for the next look,
+    /// within `INDIRECT_CACHE_ENTRIES`: past it the cache starts over. Every
+    /// path in goes through here (H-9: the write paths' inserts had no
+    /// bound, so a long write grew it without end).
+    pub(crate) fn cache_indirect(&self, key: (crate::coords::PoolLba, Txg), ind: Arc<Indirect>) {
+        let mut cache = self.cache.lock();
+        if cache.len() >= INDIRECT_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, ind);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_indirects(&self) -> usize {
+        self.cache.lock().len()
+    }
+
     /// The logical size in bytes (dirty writes included).
     pub fn size(&self) -> u64 {
         self.size.load(Ordering::SeqCst)
@@ -669,13 +702,9 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         if let Some(ind) = obj.cache.lock().get(&key) {
             return Ok(ind.clone());
         }
-        let ind: Indirect = bincode::deserialize(&self.read_record(ptr).await?)?;
+        let ind = decode_indirect(&self.read_record(ptr).await?)?;
         let ind = Arc::new(ind);
-        let mut cache = obj.cache.lock();
-        if cache.len() >= INDIRECT_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, ind.clone());
+        obj.cache_indirect(key, ind.clone());
         Ok(ind)
     }
 
@@ -1155,7 +1184,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         while let Some((ptr, level)) = stack.pop() {
             out.push(ptr.extent());
             if level > 0 {
-                let ind: Indirect = bincode::deserialize(&self.read_record(&ptr).await?)?;
+                let ind = decode_indirect(&self.read_record(&ptr).await?)?;
                 stack.extend(ind.into_iter().flatten().map(|c| (c, level - 1)));
             }
         }
@@ -1179,11 +1208,13 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 out.push((base, ptr));
                 continue;
             }
-            let ind: Indirect = bincode::deserialize(&self.read_record(&ptr).await?)?;
-            let span = INDIRECT_FANOUT.pow((level - 1) as u32);
+            let ind = decode_indirect(&self.read_record(&ptr).await?)?;
+            // Saturating: a corrupt tree may claim any height (H-9).
+            let span = span(level - 1);
             for (slot, child) in ind.into_iter().enumerate().rev() {
                 if let Some(c) = child {
-                    stack.push((c, level - 1, base + slot as u64 * span));
+                    let start = base.saturating_add((slot as u64).saturating_mul(span));
+                    stack.push((c, level - 1, start));
                 }
             }
         }
@@ -1252,11 +1283,11 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 continue;
             }
             let ind = self.load_indirect(obj, &ptr).await?;
-            let span = INDIRECT_FANOUT.pow((level - 1) as u32);
+            let span = span(level - 1);
             for (slot, child) in ind.iter().enumerate().rev() {
-                let start = base + slot as u64 * span;
+                let start = base.saturating_add((slot as u64).saturating_mul(span));
                 if let Some(c) = child
-                    && start + span > first
+                    && start.saturating_add(span) > first
                 {
                     stack.push((c.clone(), level - 1, start));
                 }
@@ -1309,9 +1340,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
                 ind[0] = Some(ptr);
                 let new = self.write_record(&bincode::serialize(&ind)?).await?;
                 allocated.push(new.clone());
-                obj.cache
-                    .lock()
-                    .insert((new.lba, new.birth_txg), Arc::new(ind));
+                obj.cache_indirect((new.lba, new.birth_txg), Arc::new(ind));
                 root.ptr = Some(new);
             }
             root.levels += 1;
@@ -1541,9 +1570,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
                 } else {
                     let ptr = self.write_record(&bincode::serialize(&ind)?).await?;
                     allocated.push(ptr.clone());
-                    obj.cache
-                        .lock()
-                        .insert((ptr.lba, ptr.birth_txg), Arc::new(ind));
+                    obj.cache_indirect((ptr.lba, ptr.birth_txg), Arc::new(ind));
                     Some(ptr)
                 };
                 next.insert(parent, new);

@@ -132,7 +132,7 @@ pub async fn create_key(
     let service_key = cluster
         .ensure_service_key()
         .await
-        .map_err(|e| (Status::SERVICE_UNAVAILABLE, e))?;
+        .map_err(|e| (Status::SERVICE_UNAVAILABLE, e.to_string()))?;
     let serial = peer.as_ref().map(|Extension(p)| p.serial());
     make_key(&caller, serial, &req, &service_key).map(Json)
 }

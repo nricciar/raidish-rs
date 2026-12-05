@@ -125,6 +125,13 @@ pub async fn volumes(_auth: CanRead, here: Here) -> Answer<Vec<VolumeInfo>> {
     Json(here!(here).volumes().await)
 }
 
+pub async fn volume_snapshots(
+    _auth: CanRead,
+    here: Here,
+) -> Answer<Vec<(VolumeInfo, Vec<SnapshotInfo>)>> {
+    Json(here!(here).volumes_with_snapshots().await)
+}
+
 pub async fn create(_auth: CanWrite, here: Here, req: Json<CreateVolume>) -> Answer<()> {
     Json(here!(here).create_volume(&req.name, req.size_bytes).await)
 }
@@ -273,7 +280,7 @@ pub async fn delete_vm(
     Json(here!(here).delete_vm(name, change).await)
 }
 
-pub async fn node_facts(_auth: CanRead, here: Here) -> Answer<BTreeMap<String, NodeFacts>> {
+pub async fn node_facts(_auth: CanRead, here: Here) -> Answer<crate::api_types::NodesFacts> {
     Json(here!(here).node_facts().await)
 }
 
@@ -293,6 +300,7 @@ pub fn router(slot: CommitterSlot) -> axum::Router {
         .route(&format!("{p}/commit_fs"), post(commit_fs))
         .route(&format!("{p}/claim"), post(claim))
         .route(&format!("{p}/volumes"), get(volumes).post(create))
+        .route(&format!("{p}/volume_snapshots"), get(volume_snapshots))
         .route(
             &format!("{p}/volumes/{{name}}"),
             axum::routing::delete(remove),

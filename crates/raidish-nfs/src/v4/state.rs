@@ -29,37 +29,82 @@ pub const MAX_CACHED_REPLY: u32 = 64 * 1024;
 pub const SHARE_READ: u32 = 1;
 pub const SHARE_WRITE: u32 = 2;
 
-/// A stateid: `seqid` and 12 opaque bytes.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-pub struct Stateid {
+/// A stateid as a client sends one (RFC 8881 §8.2.3): one of the special
+/// ones, told apart at the XDR boundary ([`Stateid::from_wire`]), or one
+/// this server issued. Only an issued one names state: everything that
+/// looks state up takes an [`Issued`] ([`Stateid::issued`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Stateid {
+    /// All zeros: no state (anonymous I/O, refused only where an open
+    /// denies it).
+    Anonymous,
+    /// All ones: a READ that bypasses share reservations; as anonymous
+    /// for anything else.
+    Bypass,
+    /// `other` zero, seqid 1: "the current stateid" of the COMPOUND
+    /// (RFC 8881 §16.2.3.1.2), resolved before use.
+    Current,
+    /// `other` zero, seqid all ones: what CLOSE hands back.
+    Invalid,
+    /// Another special `other` (all zeros or all ones) with a reserved
+    /// seqid: always `BAD_STATEID`.
+    Reserved,
+    /// One this server issued.
+    Issued(Issued),
+}
+
+/// A stateid this server issued: `other` names the state (its first four
+/// bytes are this server's instance), `seqid` its version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Issued {
     pub seqid: u32,
     pub other: [u8; 12],
 }
 
 impl Stateid {
-    pub const ANONYMOUS: Stateid = Stateid {
-        seqid: 0,
-        other: [0; 12],
-    };
-    pub const BYPASS: Stateid = Stateid {
-        seqid: u32::MAX,
-        other: [0xff; 12],
-    };
-    /// "The current stateid" of the COMPOUND (RFC 8881 §16.2.3.1.2).
-    pub const CURRENT: Stateid = Stateid {
-        seqid: 1,
-        other: [0; 12],
-    };
-    /// What CLOSE hands back.
-    pub const INVALID: Stateid = Stateid {
-        seqid: u32::MAX,
-        other: [0; 12],
-    };
+    /// What `seqid` and `other` on the wire name.
+    pub fn from_wire(seqid: u32, other: [u8; 12]) -> Stateid {
+        const ZEROS: [u8; 12] = [0; 12];
+        const ONES: [u8; 12] = [0xff; 12];
+        match (other, seqid) {
+            (ZEROS, 0) => Stateid::Anonymous,
+            (ZEROS, 1) => Stateid::Current,
+            (ZEROS, u32::MAX) => Stateid::Invalid,
+            (ONES, u32::MAX) => Stateid::Bypass,
+            (ZEROS | ONES, _) => Stateid::Reserved,
+            (other, seqid) => Stateid::Issued(Issued { seqid, other }),
+        }
+    }
 
-    pub fn is_special(&self) -> bool {
-        self.other == [0; 12] || self.other == [0xff; 12]
+    /// `seqid` and `other` as they go on the wire.
+    pub fn to_wire(&self) -> (u32, [u8; 12]) {
+        match self {
+            Stateid::Anonymous => (0, [0; 12]),
+            Stateid::Current => (1, [0; 12]),
+            Stateid::Invalid => (u32::MAX, [0; 12]),
+            Stateid::Bypass => (u32::MAX, [0xff; 12]),
+            // Never sent; what it was read as doesn't matter.
+            Stateid::Reserved => (2, [0; 12]),
+            Stateid::Issued(i) => (i.seqid, i.other),
+        }
+    }
+
+    /// An issued one, at `seqid`.
+    pub fn issued(seqid: u32, other: [u8; 12]) -> Stateid {
+        Stateid::Issued(Issued { seqid, other })
+    }
+
+    /// The state it names: `BAD_STATEID` for a special one.
+    pub fn as_issued(&self) -> Result<&Issued, NfsStat> {
+        match self {
+            Stateid::Issued(i) => Ok(i),
+            _ => Err(err::BAD_STATEID),
+        }
+    }
+
+    /// No state: I/O as anyone (anonymous, or bypass).
+    pub fn is_anonymous(&self) -> bool {
+        matches!(self, Stateid::Anonymous | Stateid::Bypass)
     }
 }
 
@@ -129,13 +174,9 @@ enum Kind {
 #[derive(Debug, Clone, Copy)]
 pub enum OpenUndo {
     /// It made this state.
-    New(Stateid),
+    New(Issued),
     /// It upgraded the owner's open to `sid`, from `access` / `deny`.
-    Upgraded {
-        sid: Stateid,
-        access: u32,
-        deny: u32,
-    },
+    Upgraded { sid: Issued, access: u32, deny: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -591,7 +632,7 @@ impl StateTable {
         &self,
         inner: &Inner,
         client: u64,
-        sid: &Stateid,
+        sid: &Issued,
         file: Option<FileId>,
     ) -> Result<(), NfsStat> {
         if sid.other[..4] != self.instance.to_be_bytes() {
@@ -622,7 +663,7 @@ impl StateTable {
         write: bool,
     ) -> Result<(), NfsStat> {
         let inner = self.inner.lock();
-        if sid.is_special() {
+        if sid.is_anonymous() {
             // Anonymous I/O: refused if an open denies it.
             let denied = inner.on_file(file).any(|(_, s)| match &s.kind {
                 Kind::Open { deny, .. } => deny & if write { SHARE_WRITE } else { SHARE_READ } != 0,
@@ -630,7 +671,7 @@ impl StateTable {
             });
             return if denied { Err(err::LOCKED) } else { Ok(()) };
         }
-        let (f, may_write) = self.grant(&inner, client, sid)?;
+        let (f, may_write) = self.grant(&inner, client, sid.as_issued()?)?;
         if f != file {
             return Err(err::BAD_STATEID);
         }
@@ -644,14 +685,12 @@ impl StateTable {
     /// whether it may write there. For a follower that runs I/O on a
     /// request the owner of the state sequenced (it checks with this).
     pub fn io_grant(&self, client: u64, sid: &Stateid) -> Result<(FileId, bool), NfsStat> {
-        if sid.is_special() {
-            return Err(err::BAD_STATEID);
-        }
+        let sid = sid.as_issued()?;
         let inner = self.inner.lock();
         self.grant(&inner, client, sid)
     }
 
-    fn grant(&self, inner: &Inner, client: u64, sid: &Stateid) -> Result<(FileId, bool), NfsStat> {
+    fn grant(&self, inner: &Inner, client: u64, sid: &Issued) -> Result<(FileId, bool), NfsStat> {
         self.check(inner, client, sid, None)?;
         let s = &inner.states[&sid.other];
         let write = match &s.kind {
@@ -668,7 +707,10 @@ impl StateTable {
     /// TEST_STATEID for one stateid.
     pub fn test(&self, client: u64, sid: &Stateid) -> NfsStat {
         let inner = self.inner.lock();
-        match self.check(&inner, client, sid, None) {
+        match sid
+            .as_issued()
+            .and_then(|sid| self.check(&inner, client, sid, None))
+        {
             Ok(()) => err::OK,
             Err(e) => e,
         }
@@ -676,6 +718,7 @@ impl StateTable {
 
     /// FREE_STATEID: a lock stateid holding nothing.
     pub fn free(&self, client: u64, sid: &Stateid) -> Result<(), NfsStat> {
+        let sid = sid.as_issued()?;
         let mut inner = self.inner.lock();
         self.check(&inner, client, sid, None)?;
         match &inner.states[&sid.other].kind {
@@ -762,7 +805,7 @@ impl StateTable {
                 *d |= deny;
             }
             s.seqid += 1;
-            let sid = Stateid {
+            let sid = Issued {
                 seqid: s.seqid,
                 other: o,
             };
@@ -771,7 +814,7 @@ impl StateTable {
                 access: was.0,
                 deny: was.1,
             };
-            return Ok((sid, undo));
+            return Ok((Stateid::Issued(sid), undo));
         }
         let other = self.other(&mut inner);
         inner.states.insert(
@@ -788,8 +831,8 @@ impl StateTable {
             },
         );
         inner.files.entry(file).or_default().push(other);
-        let sid = Stateid { seqid: 1, other };
-        Ok((sid, OpenUndo::New(sid)))
+        let sid = Issued { seqid: 1, other };
+        Ok((Stateid::Issued(sid), OpenUndo::New(sid)))
     }
 
     /// Take back an open that the OPEN making it couldn't finish: the
@@ -830,6 +873,7 @@ impl StateTable {
         access: u32,
         deny: u32,
     ) -> Result<Stateid, NfsStat> {
+        let sid = sid.as_issued()?;
         let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         let s = inner.states.get_mut(&sid.other).unwrap();
@@ -845,14 +889,12 @@ impl StateTable {
         *a = access;
         *d = deny;
         s.seqid += 1;
-        Ok(Stateid {
-            seqid: s.seqid,
-            other: sid.other,
-        })
+        Ok(Stateid::issued(s.seqid, sid.other))
     }
 
     /// CLOSE (refused while the owner still holds locks on the file).
     pub fn close(&self, client: u64, sid: &Stateid, file: FileId) -> Result<(), NfsStat> {
+        let sid = sid.as_issued()?;
         let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         if !matches!(inner.states[&sid.other].kind, Kind::Open { .. }) {
@@ -901,6 +943,7 @@ impl StateTable {
         file: FileId,
         rw: bool,
     ) -> Result<Stateid, NfsStat> {
+        let by = by.as_issued()?;
         let mut inner = self.inner.lock();
         self.check(&inner, client, by, Some(file))?;
         let existing = inner.on_file(file).find_map(|(o, s)| match s.kind {
@@ -929,15 +972,13 @@ impl StateTable {
             *r |= rw;
         }
         s.seqid += 1;
-        Ok(Stateid {
-            seqid: s.seqid,
-            other,
-        })
+        Ok(Stateid::issued(s.seqid, other))
     }
 
     /// LAYOUTRETURN of a file's layout (layouts are whole-file: any return
     /// drops it).
     pub fn layout_return(&self, client: u64, sid: &Stateid, file: FileId) -> Result<(), NfsStat> {
+        let sid = sid.as_issued()?;
         let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         if !matches!(inner.states[&sid.other].kind, Kind::Layout { .. }) {
@@ -1018,7 +1059,8 @@ impl StateTable {
         inner.grace_check(client, reclaim)?;
         let (other, owner) = match by {
             Locker::New { open, owner } => {
-                self.check(&inner, client, &open, Some(file))?;
+                let open = open.as_issued()?;
+                self.check(&inner, client, open, Some(file))?;
                 if !matches!(inner.states[&open.other].kind, Kind::Open { .. }) {
                     return Err(err::BAD_STATEID);
                 }
@@ -1050,7 +1092,8 @@ impl StateTable {
                 }
             }
             Locker::Existing(sid) => {
-                self.check(&inner, client, &sid, Some(file))?;
+                let sid = sid.as_issued()?;
+                self.check(&inner, client, sid, Some(file))?;
                 match &inner.states[&sid.other].kind {
                     Kind::Lock { owner, .. } => (sid.other, owner.clone()),
                     _ => return Err(err::BAD_STATEID),
@@ -1065,10 +1108,7 @@ impl StateTable {
             set_range(held, r, Some(write));
         }
         s.seqid += 1;
-        Ok(Ok(Stateid {
-            seqid: s.seqid,
-            other,
-        }))
+        Ok(Ok(Stateid::issued(s.seqid, other)))
     }
 
     /// LOCKT: what would be in the way of `owner`'s lock.
@@ -1092,6 +1132,7 @@ impl StateTable {
         file: FileId,
         r: Range,
     ) -> Result<Stateid, NfsStat> {
+        let sid = sid.as_issued()?;
         let mut inner = self.inner.lock();
         self.check(&inner, client, sid, Some(file))?;
         let s = inner.states.get_mut(&sid.other).unwrap();
@@ -1100,10 +1141,7 @@ impl StateTable {
         };
         set_range(held, r, None);
         s.seqid += 1;
-        Ok(Stateid {
-            seqid: s.seqid,
-            other: sid.other,
-        })
+        Ok(Stateid::issued(s.seqid, sid.other))
     }
 
     /// Drop all state on a file (it was removed).
@@ -1195,6 +1233,52 @@ mod tests {
         assert_eq!(t.expire(), vec![b"c".to_vec()]);
     }
 
+    /// H-18: a stateid is told apart at the XDR boundary: the special ones
+    /// (RFC 8881 §8.2.3) are their own variants, and only an issued one
+    /// names state. A reserved special one (a zero or all-ones `other`
+    /// with another seqid) is refused, where it used to pass as anonymous.
+    #[test]
+    fn h18_stateids_are_typed_at_the_wire() {
+        let (zeros, ones) = ([0u8; 12], [0xffu8; 12]);
+        for (seqid, other, want) in [
+            (0, zeros, Stateid::Anonymous),
+            (1, zeros, Stateid::Current),
+            (u32::MAX, zeros, Stateid::Invalid),
+            (u32::MAX, ones, Stateid::Bypass),
+            (5, zeros, Stateid::Reserved),
+            (0, ones, Stateid::Reserved),
+            (7, [3; 12], Stateid::issued(7, [3; 12])),
+            (0, [3; 12], Stateid::issued(0, [3; 12])),
+        ] {
+            let got = Stateid::from_wire(seqid, other);
+            assert_eq!(got, want, "{} {:?}", seqid, other);
+            if got != Stateid::Reserved {
+                assert_eq!(got.to_wire(), (seqid, other));
+            }
+            assert_eq!(
+                got.as_issued().is_ok(),
+                matches!(got, Stateid::Issued(_)),
+                "{:?}",
+                got
+            );
+        }
+        let t = StateTable::new();
+        let a = 1;
+        assert_eq!(t.check_io(a, &Stateid::Anonymous, fid(8), true), Ok(()));
+        assert_eq!(t.check_io(a, &Stateid::Bypass, fid(8), false), Ok(()));
+        for special in [Stateid::Reserved, Stateid::Invalid, Stateid::Current] {
+            assert_eq!(
+                t.check_io(a, &special, fid(8), false),
+                Err(err::BAD_STATEID),
+                "{:?}",
+                special
+            );
+            assert_eq!(t.io_grant(a, &special), Err(err::BAD_STATEID));
+            assert_eq!(t.test(a, &special), err::BAD_STATEID);
+            assert_eq!(t.free(a, &special), Err(err::BAD_STATEID));
+        }
+    }
+
     #[test]
     fn ranges_split_and_merge() {
         let mut held = Vec::new();
@@ -1278,11 +1362,16 @@ mod tests {
         assert!(t.test_lock(b, b"lb", fid(7), r(100, 200), true).is_none());
         assert_eq!(t.close(a, &oa, fid(7)), Err(err::LOCKS_HELD));
         let la = t.unlock(a, &la, fid(7), r(0, 100)).unwrap();
-        assert_eq!(la.seqid, 2);
+        assert_eq!(la.as_issued().unwrap().seqid, 2);
         assert!(t.test_lock(b, b"lb", fid(7), r(0, 10), true).is_none());
         // An old seqid is refused, the current one (or 0) works.
         assert_eq!(
-            t.check_io(a, &Stateid { seqid: 0, ..oa }, fid(7), true),
+            t.check_io(
+                a,
+                &Stateid::issued(0, oa.as_issued().unwrap().other),
+                fid(7),
+                true
+            ),
             Ok(())
         );
         t.close(a, &oa, fid(7)).unwrap();
@@ -1292,10 +1381,10 @@ mod tests {
             .open(b, b"ob2", fid(8), SHARE_READ, SHARE_WRITE, false)
             .unwrap();
         assert_eq!(
-            t.check_io(a, &Stateid::ANONYMOUS, fid(8), true),
+            t.check_io(a, &Stateid::Anonymous, fid(8), true),
             Err(err::LOCKED)
         );
-        assert_eq!(t.check_io(a, &Stateid::ANONYMOUS, fid(8), false), Ok(()));
+        assert_eq!(t.check_io(a, &Stateid::Anonymous, fid(8), false), Ok(()));
     }
 
     #[test]

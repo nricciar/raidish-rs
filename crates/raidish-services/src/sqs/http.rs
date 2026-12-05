@@ -1283,15 +1283,19 @@ async fn move_dead<R: Mutable>(
                     })
                     .await
                 {
-                    eprintln!(
+                    tracing::warn!(
                         "sqs '{}': dropping a message moved to '{}': {:?}",
-                        q.tree.name, target, e
+                        q.tree.name,
+                        target,
+                        e
                     );
                 }
             }
-            Err(e) => eprintln!(
+            Err(e) => tracing::warn!(
                 "sqs '{}': moving a message to its dead-letter queue '{}': {}",
-                q.tree.name, target, e.message
+                q.tree.name,
+                target,
+                e.message
             ),
         }
     }

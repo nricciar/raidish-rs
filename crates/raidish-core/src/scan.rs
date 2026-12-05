@@ -255,10 +255,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         // dropped meanwhile isn't reused under a repair.
         if walked.is_ok() {
             walked = match self.dataset_logs().await {
-                Ok(logs) => {
-                    self.scan_logs(&logs, &|_| repair, &mut report).await;
-                    Ok(())
-                }
+                Ok(logs) => self.scan_logs(&logs, &|_| repair, &mut report).await,
                 Err(e) => Err(e),
             };
         }
@@ -272,15 +269,19 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
 
         // A disk is cleared only once what was repaired on it is durable:
         // flushed, and no repair lost to a flush that failed (audit D1).
+        // Per disk (H-9): one whose repairs a failed flush lost isn't
+        // cleared (and says so), the others still can be.
         if repair && report.is_clean() && report.repaired() > 0 {
             let flushed = self.dev.flush().await;
-            if pool.disks().take_repairs_lost() || flushed.is_err() {
-                report.errors.push(format!(
-                    "repairs not made durable (a disk's flush failed): {}",
-                    flushed
-                        .err()
-                        .map_or_else(|| "lost".to_string(), |e| e.to_string())
-                ));
+            for disk in pool.disks().take_repairs_lost() {
+                let d = disk.as_usize();
+                if report.shards.write_failed.len() <= d {
+                    report.shards.write_failed.resize(d + 1, false);
+                }
+                report.shards.write_failed[d] = true;
+            }
+            if let Err(e) = flushed {
+                tracing::warn!("scan: flushing repairs: {}", e);
             }
         }
         // Only a committer repairs (`scrub_repair`, `resilver`).
@@ -307,7 +308,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 }
                 if pool.disks().is_fenced(disk) {
                     if let Err(e) = self.write_disk_label(disk).await {
-                        eprintln!("disk {}: label write failed: {}", d, e);
+                        tracing::warn!("disk {}: label write failed: {}", d, e);
                         continue;
                     }
                     pool.disks().set_fenced(disk, false);
@@ -356,7 +357,10 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 report.pruned += 1;
                 continue;
             }
-            let Some(data) = self.scan_record(&node.ptr, repair(&node.ptr), report).await else {
+            let Some(data) = self
+                .scan_record(&node.ptr, repair(&node.ptr), report)
+                .await?
+            else {
                 report.errors.push(format!(
                     "{} ({:?}): record at {} unreadable",
                     node.owner, node.kind, node.ptr.lba
@@ -383,13 +387,14 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         logs: &[(DatasetName, crate::inode::DatasetLog)],
         repair: &(dyn Fn(crate::coords::PoolLba) -> bool + Send + Sync),
         report: &mut ScanReport,
-    ) {
+    ) -> Result<(), FileSystemError> {
         let pool = self.dev.pool();
         for (name, log) in logs {
             for (i, region) in log.regions.iter().enumerate() {
                 let from = if i == 0 { log.from_seq } else { 0 };
                 let records = match self.region_records(region, from).await {
                     Ok(records) => records,
+                    Err(e) if e.is_fencing() => return Err(e),
                     Err(e) => {
                         report.errors.push(format!(
                             "volume '{}': intent log region at {}: {}",
@@ -405,25 +410,38 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                     report.log_records += 1;
                     match pool.verify_blocks(rec.lba, &padded, repair(rec.lba)).await {
                         Ok(check) => report.shards.add(&check),
-                        Err(e) => report.errors.push(format!(
-                            "volume '{}': intent log record at {}: {}",
-                            name, rec.lba, e
-                        )),
+                        Err(e) => {
+                            let e = FileSystemError::from(e);
+                            if e.is_fencing() {
+                                return Err(e);
+                            }
+                            report.errors.push(format!(
+                                "volume '{}': intent log record at {}: {}",
+                                name, rec.lba, e
+                            ))
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Read one record (checksum verified, rebuilt from parity if needed),
-    /// then check all its shards against the verified contents.
+    /// then check all its shards against the verified contents. None: it
+    /// can't be read. A fencing refusal fails the scan (H-9), as it fails
+    /// any vdev op: it's about who asked, not about the record.
     async fn scan_record(
         &self,
         ptr: &BlockPtr,
         repair: bool,
         report: &mut ScanReport,
-    ) -> Option<Vec<u8>> {
-        let data = self.read_record_healing(ptr, false).await.ok()?;
+    ) -> Result<Option<Vec<u8>>, FileSystemError> {
+        let data = match self.read_record_healing(ptr, false).await {
+            Ok(data) => data,
+            Err(e) if e.is_fencing() => return Err(e),
+            Err(_) => return Ok(None),
+        };
         report.records += 1;
         report.bytes += ptr.lsize as u64;
         // Exactly what `write_record_blocks` wrote: the data zero-padded
@@ -439,10 +457,14 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         {
             Ok(check) => report.shards.add(&check),
             Err(e) => {
+                let e = FileSystemError::from(e);
+                if e.is_fencing() {
+                    return Err(e);
+                }
                 report.errors.push(format!("record at {}: {}", ptr.lba, e));
             }
         }
-        Some(data)
+        Ok(Some(data))
     }
 
     /// Verify the fixed label regions: superblock, uberblock ring and space
@@ -577,16 +599,18 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
                     logs.push((name, log));
                 }
             }
-            self.scan_logs(&logs, &in_lent, &mut report).await;
+            self.scan_logs(&logs, &in_lent, &mut report).await?;
         }
         // The repairs are what lets the committer's resilver clear the disk;
         // make them durable before it can look.
         if report.repaired() > 0 {
             self.dev.flush().await?;
-            if pool.disks().take_repairs_lost() {
-                return Err(FileSystemError::Unavailable(
-                    "repairs in lent space not made durable (a disk's flush failed)".into(),
-                ));
+            let lost = pool.disks().take_repairs_lost();
+            if !lost.is_empty() {
+                return Err(FileSystemError::Unavailable(format!(
+                    "repairs in lent space not made durable on disk(s) {:?} (a flush failed)",
+                    lost.iter().map(|d| d.as_usize()).collect::<Vec<_>>()
+                )));
             }
         }
         Ok(Some(report))

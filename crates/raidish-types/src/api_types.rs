@@ -171,26 +171,26 @@ impl std::fmt::Display for EventKind {
 pub enum Subject {
     Pool,
     Cluster,
-    Node(String),
+    Node(crate::types::NodeId),
     /// A pool disk, by index.
     Disk(usize),
-    Vm(String),
+    Vm(crate::types::VmName),
     /// A dataset: a volume, bucket, queue... (None: of a format not known).
-    Dataset(Option<DatasetFormat>, String),
+    Dataset(Option<DatasetFormat>, crate::types::DatasetName),
 }
 
 impl Subject {
-    pub fn node(n: impl std::fmt::Display) -> Self {
-        Subject::Node(n.to_string())
+    pub fn node(n: crate::types::NodeId) -> Self {
+        Subject::Node(n)
     }
-    pub fn vm(n: impl std::fmt::Display) -> Self {
-        Subject::Vm(n.to_string())
+    pub fn vm(n: &crate::types::VmName) -> Self {
+        Subject::Vm(n.clone())
     }
-    pub fn volume(n: impl std::fmt::Display) -> Self {
-        Subject::Dataset(Some(DatasetFormat::Block), n.to_string())
+    pub fn volume(n: &crate::types::DatasetName) -> Self {
+        Subject::Dataset(Some(DatasetFormat::Block), n.clone())
     }
-    pub fn dataset(f: Option<DatasetFormat>, n: impl std::fmt::Display) -> Self {
-        Subject::Dataset(f, n.to_string())
+    pub fn dataset(f: Option<DatasetFormat>, n: &crate::types::DatasetName) -> Self {
+        Subject::Dataset(f, n.clone())
     }
 }
 
@@ -243,14 +243,16 @@ impl FromStr for Subject {
             None if s == "cluster" => Ok(Subject::Cluster),
             None => Err(bad()),
             Some((_, "")) => Err(bad()),
-            Some(("node", n)) => Ok(Subject::node(n)),
+            Some(("node", n)) => n.parse().map(Subject::Node).map_err(|_| bad()),
             Some(("disk", d)) => d.parse().map(Subject::Disk).map_err(|_| bad()),
-            Some(("vm", n)) => Ok(Subject::vm(n)),
-            Some((k, n)) => DATASET_FORMATS
-                .into_iter()
-                .find(|f| format_slug(*f) == k)
-                .map(|f| Subject::dataset(f, n))
-                .ok_or_else(bad),
+            Some(("vm", n)) => n.parse().map(Subject::Vm).map_err(|_| bad()),
+            Some((k, n)) => {
+                let f = DATASET_FORMATS
+                    .into_iter()
+                    .find(|f| format_slug(*f) == k)
+                    .ok_or_else(bad)?;
+                n.parse().map(|n| Subject::Dataset(f, n)).map_err(|_| bad())
+            }
         }
     }
 }
@@ -264,7 +266,8 @@ pub struct NewEvent {
     /// When (ms since the epoch, the reporting node's clock).
     pub ts_ms: u64,
     /// The node it happened on (or that noticed it).
-    pub node: String,
+    #[serde(with = "crate::types::node_name")]
+    pub node: crate::types::NodeId,
     pub level: Level,
     pub kind: EventKind,
     pub subject: Subject,
@@ -309,8 +312,8 @@ use std::collections::BTreeMap;
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct NodeFacts {
-    /// `node-1`.
-    pub node: String,
+    #[serde(with = "crate::types::node_name")]
+    pub node: crate::types::NodeId,
     /// When collected (ms since the epoch).
     pub collected_at: u64,
     /// The raidish version that collected them.
@@ -322,7 +325,8 @@ pub struct NodeFacts {
     /// None: no `vm:` section, this node runs no VMs.
     pub libvirt: Option<LibvirtFacts>,
     /// The other nodes, as this one reaches them.
-    pub peers: BTreeMap<String, PeerFacts>,
+    #[serde(with = "crate::types::node_name::keys")]
+    pub peers: BTreeMap<crate::types::NodeId, PeerFacts>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -490,7 +494,8 @@ impl std::fmt::Display for ReasonLevel {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Verdict {
-    pub node: String,
+    #[serde(with = "crate::types::node_name")]
+    pub node: crate::types::NodeId,
     pub mode: Mode,
     pub reasons: Vec<Reason>,
 }
@@ -507,7 +512,8 @@ pub struct VmView {
     /// Should it run (the cluster's intent)?
     pub want_running: bool,
     /// The node holding its anchor volume (where it runs, or would).
-    pub node: Option<String>,
+    #[serde(with = "crate::types::node_name::opt")]
+    pub node: Option<crate::types::NodeId>,
     /// libvirt's state on that node; None: not running there.
     pub state: Option<DomState>,
     /// The node couldn't be asked: `state` is unknown.
@@ -548,27 +554,52 @@ pub struct VmDef {
 /// Move a VM (`POST /api/v1/vms/<name>/move`).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct MoveTo {
-    pub node: String,
+    #[serde(with = "crate::types::node_name")]
+    pub node: crate::types::NodeId,
     /// Refuse unless it can move live.
     #[serde(default)]
     pub live: bool,
 }
 
+/// Every node's facts, by node (`GET /api/v1/pool/nodes/facts`): keyed by
+/// the nodes' names in JSON.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(transparent)]
+pub struct NodesFacts(
+    #[serde(with = "crate::types::node_name::keys")] pub BTreeMap<crate::types::NodeId, NodeFacts>,
+);
+
+impl std::ops::Deref for NodesFacts {
+    type Target = BTreeMap<crate::types::NodeId, NodeFacts>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for NodesFacts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 /// Every node's facts, and which nodes are up (`GET /api/v1/nodes/facts`).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FactsView {
-    pub nodes: BTreeMap<String, NodeFacts>,
+    #[serde(with = "crate::types::node_name::keys")]
+    pub nodes: BTreeMap<crate::types::NodeId, NodeFacts>,
     /// Nodes up now; the others' facts are as they last were.
-    pub live: Vec<String>,
+    #[serde(with = "crate::types::node_name::vec")]
+    pub live: Vec<crate::types::NodeId>,
 }
 
 /// Where a VM could move, and how (`GET /api/v1/vms/<name>/check`).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct CheckView {
-    pub vm: String,
+    pub vm: crate::types::VmName,
     /// Where it runs now (a move from there is checked as live); None: not
     /// running, so a move is where it starts next.
-    pub running_on: Option<String>,
+    #[serde(with = "crate::types::node_name::opt")]
+    pub running_on: Option<crate::types::NodeId>,
     pub verdicts: Vec<Verdict>,
 }
 
@@ -802,7 +833,8 @@ impl Attach {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct AgentStatus {
-    pub node: String,
+    #[serde(with = "crate::types::node_name")]
+    pub node: crate::types::NodeId,
     pub volumes: Vec<RunningVolume>,
     /// Why VMs that should run here don't (as of the last tick).
     #[serde(default)]
@@ -816,9 +848,9 @@ pub struct AgentStatus {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrainProgress {
     /// Asked to move, not gone yet (a VM's volumes by its anchor).
-    pub moving: Vec<String>,
+    pub moving: Vec<crate::types::DatasetName>,
     /// Nowhere else to go: they stay until the node stops.
-    pub stuck: Vec<String>,
+    pub stuck: Vec<crate::types::DatasetName>,
     /// Nothing is left that could move off.
     pub done: bool,
 }

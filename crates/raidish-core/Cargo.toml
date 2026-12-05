@@ -10,6 +10,7 @@ description = "The RAIDish storage core: disks, vdevs, the object store, the fil
 testutil = ["dep:tempfile", "raidish-types/testutil"]
 
 [dependencies]
+tracing = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 reed-solomon-simd = { workspace = true }
@@ -34,7 +35,6 @@ serde_json = { workspace = true }
 tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
 tungstenite = { workspace = true }
 rustls = { workspace = true, features = ["std", "tls12", "ring", "logging"] }
-term_size = { workspace = true }
 libc = { workspace = true }
 bytes = { workspace = true }
 

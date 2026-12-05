@@ -313,7 +313,7 @@ pub fn init(cfg: Option<&TlsConfig>) -> Result<(), String> {
             if let (Some(cert), Some(key)) = (c.cert_path(), c.key_path())
                 && let Some(what) = finish_swap(&cert, &key)
             {
-                eprintln!("tls: {}", what);
+                tracing::info!("tls: {}", what);
             }
             if c.live.is_none()
                 && let Some((chain, key)) = c.identity()?
@@ -337,37 +337,14 @@ fn new_path(p: &std::path::Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn tmp_path(p: &std::path::Path) -> PathBuf {
-    let mut s = p.as_os_str().to_owned();
-    s.push(".tmp");
-    PathBuf::from(s)
-}
-
-/// `path` whole or not at all (a `.tmp` beside it, renamed).
+/// `path` whole or not at all (see `raidish_util::fs::write_atomic`).
 fn write_new(path: &std::path::Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let tmp = tmp_path(path);
-    let say = |e: std::io::Error| format!("{}: {}", tmp.display(), e);
-    let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(say)?;
-    f.write_all(bytes).map_err(say)?;
-    f.sync_all().map_err(say)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(say)?;
-    std::fs::rename(&tmp, path).map_err(say)
+    raidish_util::fs::write_atomic(path, bytes, mode)
+        .map_err(|e| format!("{}: {}", path.display(), e))
 }
 
 fn sync_dir(path: &std::path::Path) {
-    if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty())
-        && let Ok(f) = std::fs::File::open(d)
-    {
-        let _ = f.sync_all();
-    }
+    let _ = raidish_util::fs::sync_dir(path);
 }
 
 /// Replace the certificate and key files together (a renewal). Two files
@@ -399,8 +376,8 @@ pub fn swap_identity(
 pub fn finish_swap(cert: &std::path::Path, key: &std::path::Path) -> Option<String> {
     let (cert_new, key_new) = (new_path(cert), new_path(key));
     // Half-written: never one of the pair.
-    let _ = std::fs::remove_file(tmp_path(&key_new));
-    let _ = std::fs::remove_file(tmp_path(&cert_new));
+    raidish_util::fs::remove_tmps(&key_new);
+    raidish_util::fs::remove_tmps(&cert_new);
     match (key_new.exists(), cert_new.exists()) {
         (true, true) => {
             std::fs::rename(&key_new, key).ok()?;
@@ -442,6 +419,7 @@ pub fn scheme() -> &'static str {
     if enabled() { "https" } else { "http" }
 }
 
+#[cfg(feature = "http")]
 /// A reqwest client builder that speaks the process's TLS.
 fn http_builder() -> reqwest::ClientBuilder {
     let b = reqwest::Client::builder();
@@ -454,6 +432,7 @@ fn http_builder() -> reqwest::ClientBuilder {
 /// How long any API client waits to connect to a node.
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[cfg(feature = "http")]
 /// An HTTP client for talking to `listen` nodes (this process's TLS
 /// identity, if it has one): `CONNECT_TIMEOUT` to connect, and `timeout`
 /// for the whole of a request (None: as long as it takes, for a stream).
@@ -467,6 +446,7 @@ pub fn http_client(timeout: Option<std::time::Duration>) -> Result<reqwest::Clie
     .map_err(|e| format!("HTTP client: {}", e))
 }
 
+#[cfg(feature = "http")]
 /// The websocket connector for `connect_async_tls_with_config`.
 pub fn ws_connector() -> Option<tokio_tungstenite::Connector> {
     client().map(tokio_tungstenite::Connector::Rustls)

@@ -1,0 +1,13 @@
+[package]
+name = "raidish-util"
+version = "0.1.0"
+edition = "2024"
+description = "RAIDish's small shared helpers: an XML element tree (`xml`) and running helper programs (`proc`)."
+
+[dependencies]
+tokio = { workspace = true, features = ["process"] }
+quick-xml = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process"] }

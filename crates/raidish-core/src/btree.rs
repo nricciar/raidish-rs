@@ -131,6 +131,43 @@ pub(crate) enum Node {
     },
 }
 
+impl Node {
+    /// Its shape (H-9): keys strictly ascending, and a branch has one more
+    /// child than keys. A node that decodes but isn't one is corrupt, not
+    /// something to search (or index a child past the end of).
+    pub(crate) fn check(&self) -> Result<(), String> {
+        let ascending = |keys: &mut dyn Iterator<Item = &Vec<u8>>| {
+            let mut last: Option<&Vec<u8>> = None;
+            for k in keys {
+                if last.is_some_and(|l| l >= k) {
+                    return false;
+                }
+                last = Some(k);
+            }
+            true
+        };
+        match self {
+            Node::Leaf(entries) => match ascending(&mut entries.iter().map(|(k, _)| k)) {
+                true => Ok(()),
+                false => Err("leaf keys out of order".into()),
+            },
+            Node::Branch { keys, children } => {
+                if children.len() != keys.len() + 1 {
+                    return Err(format!(
+                        "branch with {} keys and {} children",
+                        keys.len(),
+                        children.len()
+                    ));
+                }
+                match ascending(&mut keys.iter()) {
+                    true => Ok(()),
+                    false => Err("branch keys out of order".into()),
+                }
+            }
+        }
+    }
+}
+
 /// Keys and values as serde byte strings rather than sequences of `u8`.
 /// bincode encodes both the same way (a u64 length, then the bytes), so
 /// the on-disk format is unchanged; but a byte string decodes with one
@@ -374,7 +411,10 @@ impl<'a, D: PoolDevice, R: Role> Txn<'a, D, R> {
             .page(id)
             .await?
             .ok_or_else(|| corrupt(format!("node {} is missing", id)))?;
-        decode(&buf, &format!("node {}", id))
+        let n: Node = decode(&buf, &format!("node {}", id))?;
+        n.check()
+            .map_err(|m| corrupt(format!("node {}: {}", id, m)))?;
+        Ok(n)
     }
 
     fn put_node(&mut self, id: u64, n: &Node) -> Result<(), FileSystemError> {

@@ -65,10 +65,7 @@ impl NfsConfig {
         if let Some(a) = &self.advertise {
             return Some(a.clone());
         }
-        std::fs::read_to_string("/etc/hostname")
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
+        raidish_util::host::hostname()
     }
 
     pub fn addr(&self) -> String {

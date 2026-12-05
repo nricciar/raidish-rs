@@ -283,7 +283,7 @@ impl<D: PoolDevice> FileSystem<D, Writer> {
         match self.send_file_update(f, sent).await {
             Err(FileSystemError::Unavailable(m)) => Err(FileSystemError::Unavailable(m)),
             Err(e) => {
-                eprintln!("file {}: an earlier update wasn't applied: {}", f.id, e);
+                tracing::warn!("file {}: an earlier update wasn't applied: {}", f.id, e);
                 Ok(())
             }
             Ok(()) => Ok(()),
@@ -302,9 +302,14 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
         let n = self
             .object_modify(&f.obj, offset, data.len(), Some(data))
             .await?;
-        if self.datasets_dirty_bytes() + self.files_dirty_bytes() > crate::volume::DIRTY_LIMIT_BYTES
-        {
-            self.commit_txg().await?;
+        let over = || {
+            self.datasets_dirty_bytes() + self.files_dirty_bytes()
+                > crate::volume::DIRTY_LIMIT_BYTES
+        };
+        if over() {
+            // As `block_write`: writers that piled up behind a commit don't
+            // each run another once it has drained (H-9).
+            self.commit_if(over).await?;
         }
         Ok(n)
     }
@@ -397,7 +402,7 @@ impl<D: PoolDevice, R: Mutable> FileSystem<D, R> {
             match result {
                 Ok(()) => {}
                 Err(FileSystemError::Conflict(m)) => {
-                    eprintln!("file {}: dropping unsynced writes: {}", f.id, m);
+                    tracing::warn!("file {}: dropping unsynced writes: {}", f.id, m);
                     // Nothing of it may be written any more.
                     if let Some(t) = &taken {
                         f.obj.end_sync(t, Some(t));

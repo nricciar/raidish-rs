@@ -139,12 +139,12 @@ impl CaService {
         match opened {
             Ok(dek) => {
                 if let Err(e) = self.set_dek(dek, pki.seal.epoch, src.by()) {
-                    eprintln!("ca: this node's key: {}", e.msg);
+                    tracing::warn!("ca: this node's key: {}", e.msg);
                     return;
                 }
-                println!("ca: unsealed by {}", src.by());
+                tracing::info!("ca: unsealed by {}", src.by());
                 if let NodeKeySource::File(p) = src {
-                    eprintln!(
+                    tracing::warn!(
                         "ca: WARNING: unsealed from a plain file ({}): a copy of this node's \
                          disk opens the CA. Keep the key in a systemd credential instead \
                          (ca.unseal_credential)",
@@ -152,7 +152,7 @@ impl CaService {
                     );
                 }
             }
-            Err(e) => eprintln!(
+            Err(e) => tracing::warn!(
                 "ca: WARNING: this node's key didn't unseal the CA (slot {}): {}. Not tried \
                  again until a new node-key slot for {} or a restart",
                 fresh.join(", "),
@@ -183,7 +183,7 @@ impl CaService {
             false => "passphrase",
         };
         self.set_dek(dek, epoch, by)?;
-        println!("ca: unsealed");
+        tracing::info!("ca: unsealed");
         Ok(())
     }
 
@@ -203,7 +203,7 @@ impl CaService {
         };
         let removed = remove_slots.len();
         self.commit(PkiOp::Seal { remove_slots }).await?;
-        println!("ca: sealed (every node)");
+        tracing::info!("ca: sealed (every node)");
         self.event(
             EventKind::CaSealed,
             Subject::Cluster,
@@ -285,7 +285,7 @@ impl CaService {
         let id = slot.id.clone();
         let what = format!("key slot {} ({}) added", id, slot.kind);
         self.commit_at(&pki, PkiOp::AddSlot(Box::new(slot))).await?;
-        println!("ca: {}", what);
+        tracing::info!("ca: {}", what);
         self.event(EventKind::CaSlotAdded, Subject::Cluster, what, by);
         // A staged CA has no observer: a slot for this node is tried now.
         self.node_key_wake.notify_one();
@@ -326,7 +326,7 @@ impl CaService {
         }
         self.commit(PkiOp::RemoveSlot { id: id.to_string() })
             .await?;
-        println!("ca: key slot {} removed", id);
+        tracing::info!("ca: key slot {} removed", id);
         self.event(
             EventKind::CaSlotRemoved,
             Subject::Cluster,
@@ -380,11 +380,11 @@ impl CaService {
                     let held = match self.keep_dek(new, pki.seal.epoch + 1, "rekey") {
                         Ok(()) => true,
                         Err(e) => {
-                            eprintln!("ca: rekeyed, but not holding the new DEK: {}", e.msg);
+                            tracing::warn!("ca: rekeyed, but not holding the new DEK: {}", e.msg);
                             false
                         }
                     };
-                    println!(
+                    tracing::info!(
                         "ca: rekeyed: a new DEK, one recovery-key slot ({}); {} slots removed",
                         slot_id,
                         removed_slots.len()
@@ -396,7 +396,7 @@ impl CaService {
                              removed",
                             dropped.join(", ")
                         );
-                        eprintln!("ca: WARNING: {}", msg);
+                        tracing::warn!("ca: WARNING: {}", msg);
                         if let Some(e) = &self.events {
                             e.emit(
                                 raidish_types::api_types::Level::Warn,
@@ -426,12 +426,8 @@ impl CaService {
                         held,
                     });
                 }
-                Err(e)
-                    if e.status == 409
-                        && e.msg.contains("make it again")
-                        && tries < REKEY_TRIES =>
-                {
-                    println!("ca: rekey: the CA changed meanwhile ({}): again", e.msg);
+                Err(e) if e.stale && tries < REKEY_TRIES => {
+                    tracing::warn!("ca: rekey: the CA changed meanwhile ({}): again", e.msg);
                 }
                 Err(e) => return Err(e),
             }

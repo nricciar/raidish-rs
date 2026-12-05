@@ -16,54 +16,36 @@
 // openraft's error types are large by design.
 #![allow(clippy::result_large_err)]
 
-pub(crate) use raidish_auth::{auth, net, tls};
-pub(crate) use raidish_types::types;
-
-#[cfg(not(target_arch = "wasm32"))]
+pub mod error;
+pub use error::ClusterError;
 pub mod lease;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod members;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod network;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod routes;
 pub use raidish_types::cluster_state as state;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod store;
 
-#[cfg(not(target_arch = "wasm32"))]
 use openraft::error::{CheckIsLeaderError, ClientWriteError, RaftError};
-#[cfg(not(target_arch = "wasm32"))]
 use openraft::{BasicNode, Raft};
 use serde::Deserialize;
 use state::ClusterState;
 pub use state::LeaseOp;
-#[cfg(not(target_arch = "wasm32"))]
 use state::{Request, Response};
-#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
 use std::io::Cursor;
-#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::Ordering::SeqCst;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-#[cfg(not(target_arch = "wasm32"))]
 use store::Store;
 
-#[cfg(not(target_arch = "wasm32"))]
 openraft::declare_raft_types!(
     pub TypeConfig:
         D = Request,
         R = Response,
-        NodeId = crate::types::NodeId,
+        NodeId = raidish_types::types::NodeId,
 );
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct ClusterConfig {
     /// Where this node keeps its Raft state (default `~/.raidish/<name>`).
@@ -71,46 +53,38 @@ pub struct ClusterConfig {
 }
 
 /// Header carrying the sender's layout fingerprint on Raft RPCs.
-#[cfg(not(target_arch = "wasm32"))]
 pub const FINGERPRINT_HEADER: &str = "X-Raidish-Layout";
 /// Header carrying the id the sender believes the receiver has. A node
 /// whose config disagrees about who is who gets refused.
-#[cfg(not(target_arch = "wasm32"))]
 pub const TO_HEADER: &str = "X-Raidish-To";
 /// `TO_HEADER`'s value for `id`: the bare number (`3`), not its name
 /// (`node-3`), which is what older nodes parse.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn to_header(id: NodeId) -> String {
     id.get().to_string()
 }
 
 /// Parse a `TO_HEADER` value (see `to_header`).
-#[cfg(not(target_arch = "wasm32"))]
 pub fn parse_to_header(v: &str) -> Option<NodeId> {
     v.parse().ok().map(NodeId::from_raw)
 }
 /// Header carrying the Raft protocol version the sender speaks.
-#[cfg(not(target_arch = "wasm32"))]
 pub const PROTOCOL_HEADER: &str = "X-Raidish-Raft";
 /// The version of the Raft messages and the entries in them (`LeaseOp`,
 /// the state machine's records). Bump it with any change to them: nodes
 /// of different versions refuse each other's Raft traffic, and a node
 /// won't start on Raft data of another version.
-#[cfg(not(target_arch = "wasm32"))]
 pub const RAFT_PROTOCOL: u32 = 1;
 
 /// How long a lease request waits for a leader (one that answers) before
 /// giving up: a few election timeouts, and under the clients' request
 /// timeout (see `lease::LeaseClient`).
-#[cfg(not(target_arch = "wasm32"))]
 pub const FORWARD_WAIT: Duration = Duration::from_secs(4);
 
-use crate::types::NodeId;
-pub use crate::types::now_ms;
+use raidish_types::types::NodeId;
+pub use raidish_types::types::now_ms;
 
 pub use state::{MemberView, Status};
 
-#[cfg(not(target_arch = "wasm32"))]
 pub struct Cluster {
     pub name: String,
     pub raft: Raft<TypeConfig>,
@@ -131,7 +105,6 @@ pub struct Cluster {
 }
 
 /// What a peer's answer says about this node's view of the pool.
-#[cfg(not(target_arch = "wasm32"))]
 enum PeerCheck {
     Agrees,
     /// It's another node than this one's config has at its address.
@@ -141,7 +114,6 @@ enum PeerCheck {
 }
 
 /// Why a vote request is refused (see [`Cluster::vote_refusal`]).
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// Catching up after losing its Raft state: no votes at all.
@@ -152,11 +124,9 @@ pub enum Refusal {
 
 /// In the data dir while the node is catching up: a restart midway
 /// resumes it (by then the node has a log, so that alone wouldn't tell).
-#[cfg(not(target_arch = "wasm32"))]
 pub const CATCHING_UP: &str = "catching-up";
 
 /// What this node's peers say, for a node starting without Raft state.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, PartialEq, Eq)]
 enum PeerView {
     /// Every peer answered and none has committed anything.
@@ -167,7 +137,6 @@ enum PeerView {
     Unknown(String),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Cluster {
     /// Start this node's Raft member. `fence` learns every grant as it is
     /// applied (the disk server fences with it).
@@ -190,7 +159,7 @@ impl Cluster {
         name: &str,
         members: members::Members,
         data_dir: PathBuf,
-        fence: Arc<dyn crate::types::FenceObserver>,
+        fence: Arc<dyn raidish_types::types::FenceObserver>,
     ) -> Result<Arc<Cluster>, String> {
         let config = openraft::Config {
             cluster_name: "raidish".into(),
@@ -205,7 +174,7 @@ impl Cluster {
         let store = Store::open(&data_dir, fence)?;
         let (log_store, state_machine) = openraft::storage::Adaptor::new(store.clone());
         let network = network::Network {
-            http: crate::tls::http_client(None)?,
+            http: raidish_auth::tls::http_client(None)?,
             peers: Arc::new(members.peers.clone()),
             fingerprint: members.fingerprint.clone(),
         };
@@ -215,7 +184,7 @@ impl Cluster {
 
         // Without Raft state, this node doesn't vote until it knows it may
         // (`bootstrap`). Recorded first, so a restart midway can't skip it.
-        let http = crate::tls::http_client(None)?;
+        let http = raidish_auth::tls::http_client(None)?;
         let marker = data_dir.join(CATCHING_UP);
         if !raft.is_initialized().await.map_err(|e| e.to_string())? {
             write_durably(&marker)?;
@@ -259,10 +228,10 @@ impl Cluster {
                         Ok(PeerCheck::Agrees) => agree += 1,
                         Ok(PeerCheck::OtherId(problem)) => {
                             other_id += 1;
-                            eprintln!("cluster: CONFIG MISMATCH: {}", problem);
+                            tracing::warn!("cluster: CONFIG MISMATCH: {}", problem);
                         }
                         Ok(PeerCheck::OtherLayout(problem)) => {
-                            eprintln!("cluster: CONFIG MISMATCH: {}", problem)
+                            tracing::warn!("cluster: CONFIG MISMATCH: {}", problem)
                         }
                         Err(_) => left.push(id),
                     }
@@ -279,7 +248,7 @@ impl Cluster {
                 // wrong nodes, which refuse them), and its ever newer term
                 // would make the others' candidates step down.
                 if agree == 0 && other_id * 2 > peers && !c.misconfigured.swap(true, SeqCst) {
-                    eprintln!(
+                    tracing::info!(
                         "cluster: this node's pool config disagrees with every peer about \
                          which node is which: taking no part in the cluster until it's fixed"
                     );
@@ -352,21 +321,21 @@ impl Cluster {
     /// to [`FORWARD_WAIT`] and tries again: losing the leader shouldn't
     /// cost healthy holders their leases, so their renewals have to reach
     /// the new leader as soon as there is one.
-    pub async fn lease(&self, op: &LeaseOp, forwarded: bool) -> Result<Response, String> {
+    pub async fn lease(&self, op: &LeaseOp, forwarded: bool) -> Result<Response, ClusterError> {
         let deadline = tokio::time::Instant::now() + FORWARD_WAIT;
         loop {
             let (leader, err) = match self.raft.client_write(op.clone().stamp(now_ms())).await {
                 Ok(resp) => return Ok(resp.data),
                 Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) if !forwarded => {
                     match f.leader_id.and_then(|id| self.members.peers.get(&id)) {
-                        None => (None, "no cluster leader (quorum lost?)".to_string()),
+                        None => (None, ClusterError::NoLeader),
                         Some(addr) => match self.forward(addr, op, deadline).await {
                             Ok(r) => return r,
                             Err(e) => (f.leader_id, e),
                         },
                     }
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(ClusterError::Raft(e.to_string())),
             };
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
@@ -392,7 +361,7 @@ impl Cluster {
         addr: &str,
         op: &LeaseOp,
         deadline: tokio::time::Instant,
-    ) -> Result<Result<Response, String>, String> {
+    ) -> Result<Result<Response, ClusterError>, ClusterError> {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let url = format!("{}/api/v1/cluster/lease?forwarded=true", addr);
         let resp = self
@@ -402,10 +371,10 @@ impl Cluster {
             .json(op)
             .send()
             .await
-            .map_err(|e| format!("forwarding to leader: {}", e))?;
-        resp.json::<Result<Response, String>>()
+            .map_err(|e| ClusterError::Unreachable(format!("forwarding to leader: {}", e)))?;
+        resp.json::<Result<Response, ClusterError>>()
             .await
-            .map_err(|e| format!("forwarding to leader: {}", e))
+            .map_err(|e| ClusterError::Unreachable(format!("forwarding to leader: {}", e)))
     }
 
     /// The cluster CA as this node has applied it (None: not set up, or
@@ -444,13 +413,13 @@ impl Cluster {
     }
 
     /// The service key, made (randomly, by this node) if there's none yet.
-    pub async fn ensure_service_key(&self) -> Result<Vec<u8>, String> {
+    pub async fn ensure_service_key(&self) -> Result<Vec<u8>, ClusterError> {
         if let Some(k) = self.service_key() {
             return Ok(k);
         }
         let mut key = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut key)
-            .map_err(|_| "no randomness")?;
+            .map_err(|_| ClusterError::Internal("no randomness".into()))?;
         self.lease(
             &LeaseOp::SetServiceKey {
                 key: hex::encode(key),
@@ -465,14 +434,19 @@ impl Cluster {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        Err("the service key didn't arrive".into())
+        Err(ClusterError::Internal(
+            "the service key didn't arrive".into(),
+        ))
     }
 
     /// The cluster state, linearizably: everything committed before this
     /// call is in it (a read index). The leader confirms it still leads
     /// and names its commit index; a follower asks the leader for that
     /// index. Either then waits until it has applied that far.
-    pub async fn linearizable_state(&self, timeout: Duration) -> Result<ClusterState, String> {
+    pub async fn linearizable_state(
+        &self,
+        timeout: Duration,
+    ) -> Result<ClusterState, ClusterError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let index = self.read_index(false, deadline).await?;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -480,7 +454,7 @@ impl Cluster {
             .wait(Some(left))
             .applied_index_at_least(index, "read index")
             .await
-            .map_err(|e| format!("applying up to the read index: {}", e))?;
+            .map_err(|e| ClusterError::Raft(format!("applying up to the read index: {}", e)))?;
         Ok(self.store.state())
     }
 
@@ -493,7 +467,7 @@ impl Cluster {
         &self,
         forwarded: bool,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<Option<u64>, ClusterError> {
         loop {
             let (leader, err) = match self.raft.get_read_log_id().await {
                 Ok((read, _applied)) => return Ok(read.map(|l| l.index)),
@@ -502,7 +476,7 @@ impl Cluster {
                         .leader_id
                         .and_then(|id| self.members.peers.get(&id).map(|a| (id, a)))
                     {
-                        None => (None, "no cluster leader (quorum lost?)".to_string()),
+                        None => (None, ClusterError::NoLeader),
                         Some((id, addr)) => match self.leaders_read_index(id, addr, deadline).await
                         {
                             Ok(r) => return Ok(r),
@@ -510,7 +484,7 @@ impl Cluster {
                         },
                     }
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(ClusterError::Raft(e.to_string())),
             };
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
@@ -533,9 +507,10 @@ impl Cluster {
         id: NodeId,
         addr: &str,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
-        let what =
-            |e: &dyn std::fmt::Display| format!("asking the leader for its read index: {}", e);
+    ) -> Result<Option<u64>, ClusterError> {
+        let what = |e: &dyn std::fmt::Display| {
+            ClusterError::Unreachable(format!("asking the leader for its read index: {}", e))
+        };
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let resp = self
             .http
@@ -552,13 +527,16 @@ impl Cluster {
             let body = resp.text().await.unwrap_or_default();
             return Err(what(&format!("{} {}", status, body.trim())));
         }
-        resp.json::<Result<Option<u64>, String>>()
+        resp.json::<Result<Option<u64>, ClusterError>>()
             .await
             .map_err(|e| what(&e))?
     }
 
     /// Lease `resource` as this node's applied state has it.
-    pub fn lease_state(&self, resource: &crate::types::LeaseResource) -> Option<state::Lease> {
+    pub fn lease_state(
+        &self,
+        resource: &raidish_types::types::LeaseResource,
+    ) -> Option<state::Lease> {
         self.store.lease(resource)
     }
 
@@ -580,13 +558,9 @@ impl Cluster {
                 })
                 .collect(),
             fingerprint: self.members.fingerprint.clone(),
-            state: ClusterState {
-                // Never handed out (status is for any reader): the service
-                // key, and the CA's sealed keys (`pki` below instead).
-                service_key: None,
-                pki: None,
-                ..self.store.state()
-            },
+            // Without the service key and the CA's sealed keys (`pki`
+            // below instead): status is for any reader.
+            state: self.store.state().view,
             pki: self.store.pki().map(|p| p.view()),
             now_ms: now_ms(),
             initialized: m.last_log_index.is_some() || m.vote != openraft::Vote::default(),
@@ -598,7 +572,6 @@ impl Cluster {
 
 /// Run in the background by a node that started without Raft state (or
 /// restarted while catching up), until it votes (see [`Cluster::start`]).
-#[cfg(not(target_arch = "wasm32"))]
 async fn bootstrap(weak: std::sync::Weak<Cluster>) {
     let mut said = String::new();
     loop {
@@ -607,7 +580,7 @@ async fn bootstrap(weak: std::sync::Weak<Cluster>) {
             Ok(true) => return,
             Ok(false) => {}
             Err(e) if e != said => {
-                eprintln!("cluster: {}", e);
+                tracing::warn!("cluster: {}", e);
                 said = e;
             }
             Err(_) => {}
@@ -617,7 +590,6 @@ async fn bootstrap(weak: std::sync::Weak<Cluster>) {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Cluster {
     /// One try at [`bootstrap`]: true once this node votes.
     async fn bootstrap_step(&self) -> Result<bool, String> {
@@ -655,7 +627,7 @@ impl Cluster {
                         ))) => {}
                         Err(e) => return Err(format!("initialize: {}", e)),
                     }
-                    eprintln!("cluster: every member is new: formed the group");
+                    tracing::info!("cluster: every member is new: formed the group");
                     self.start_voting()?;
                     return Ok(true);
                 }
@@ -679,7 +651,7 @@ impl Cluster {
                     e
                 )
             })?;
-        eprintln!("cluster: caught up with the group: voting again");
+        tracing::info!("cluster: caught up with the group: voting again");
         self.start_voting()?;
         Ok(true)
     }
@@ -752,7 +724,6 @@ impl Cluster {
 }
 
 /// Create `path` (empty) and make that durable.
-#[cfg(not(target_arch = "wasm32"))]
 fn write_durably(path: &std::path::Path) -> Result<(), String> {
     let what = |e: std::io::Error| format!("{}: {}", path.display(), e);
     std::fs::File::create(path)
@@ -761,7 +732,6 @@ fn write_durably(path: &std::path::Path) -> Result<(), String> {
     sync_parent(path).map_err(what)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn remove_durably(path: &std::path::Path) -> Result<(), String> {
     let what = |e: std::io::Error| format!("{}: {}", path.display(), e);
     match std::fs::remove_file(path) {
@@ -771,7 +741,6 @@ fn remove_durably(path: &std::path::Path) -> Result<(), String> {
     sync_parent(path).map_err(what)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
     match path.parent() {
         Some(dir) => std::fs::File::open(dir)?.sync_all(),
@@ -780,8 +749,15 @@ fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// `~/.raidish/<name>`, or `./.raidish/<name>` without a home directory.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn default_data_dir(name: &str) -> PathBuf {
     let base = std::env::var("HOME").map_or(PathBuf::from("."), PathBuf::from);
     base.join(".raidish").join(name)
 }
+
+/// An in-process cluster for tests (here and, with `testutil`, above).
+#[cfg(any(test, feature = "testutil"))]
+pub mod testing;
+
+#[cfg(test)]
+#[path = "tests/cluster_tests.rs"]
+mod cluster_tests;

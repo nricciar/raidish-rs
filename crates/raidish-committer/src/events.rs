@@ -24,7 +24,7 @@ use crate::btree::Txn;
 use crate::dataset::{Dataset, DatasetFormat};
 use crate::disk::PoolDevice;
 use crate::fs::FileSystemError;
-use crate::types::{Epoch, NodeId};
+use crate::types::{DatasetName, Epoch, NodeId};
 use crate::types::{HolderRole, LeaseResource};
 use raidish_core::role::Committer as CommitterRole;
 use raidish_core::role::CommitterFs;
@@ -188,7 +188,7 @@ impl<D: PoolDevice> EventLog<D> {
             .filter_map(|(k, v)| match parse(v) {
                 Ok(e) => Some(e),
                 Err(e) => {
-                    eprintln!("events: skipping unreadable event {:?}: {}", seq_of(k), e);
+                    tracing::warn!("events: skipping unreadable event {:?}: {}", seq_of(k), e);
                     None
                 }
             })
@@ -230,7 +230,8 @@ async fn prune<D: PoolDevice>(
 /// A lease, as last seen.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Held {
-    pub node: String,
+    #[serde(with = "crate::types::node_name")]
+    pub node: NodeId,
     pub epoch: Epoch,
 }
 
@@ -239,9 +240,10 @@ pub struct Held {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Observed {
     /// Every node ever seen → its lease epoch and whether it was live.
-    pub nodes: BTreeMap<String, (Epoch, bool)>,
+    #[serde(with = "crate::types::node_name::keys")]
+    pub nodes: BTreeMap<NodeId, (Epoch, bool)>,
     /// Running datasets → who runs them.
-    pub datasets: BTreeMap<String, Held>,
+    pub datasets: BTreeMap<DatasetName, Held>,
     pub committer: Option<Held>,
     /// The Raft leader's id.
     pub leader: Option<NodeId>,
@@ -249,7 +251,7 @@ pub struct Observed {
 
 /// What `state` shows at `now`. Nodes stay known once seen.
 pub fn observe(
-    state: &crate::cluster::state::ClusterState,
+    state: &crate::cluster::state::ClusterStateView,
     now: u64,
     committer: Held,
     leader: Option<NodeId>,
@@ -263,17 +265,19 @@ pub fn observe(
         let live = l.is_live(now);
         match r {
             LeaseResource::Node(n) => {
-                o.nodes.insert(n.clone(), (l.epoch, live));
+                o.nodes.insert(*n, (l.epoch, live));
             }
             // The committer replaying a log isn't running it.
             LeaseResource::Dataset(d) if live && l.holder.role != HolderRole::Replay => {
-                o.datasets.insert(
-                    d.clone(),
-                    Held {
-                        node: l.holder.node.clone().unwrap_or_default(),
-                        epoch: l.epoch,
-                    },
-                );
+                if let Some(node) = l.holder.node {
+                    o.datasets.insert(
+                        d.clone(),
+                        Held {
+                            node,
+                            epoch: l.epoch,
+                        },
+                    );
+                }
             }
             _ => {}
         }
@@ -289,7 +293,7 @@ pub type Noticed = (Level, EventKind, Subject, String);
 pub fn diff(
     old: Option<&Observed>,
     new: &Observed,
-    state: &crate::cluster::state::ClusterState,
+    state: &crate::cluster::state::ClusterStateView,
     format: &dyn Fn(&str) -> Option<DatasetFormat>,
 ) -> Vec<Noticed> {
     let mut out = Vec::new();
@@ -308,25 +312,25 @@ pub fn diff(
         Some(c) if c.node == me.node => out.push((
             Level::Info,
             EventKind::CommitterStarted,
-            Subject::node(&me.node),
+            Subject::node(me.node),
             format!("Committer restarted on {}", me.node),
         )),
         Some(c) => out.push((
             Level::Warn,
             EventKind::CommitterMoved,
-            Subject::node(&me.node),
+            Subject::node(me.node),
             format!("{} took over as committer from {}", me.node, c.node),
         )),
         None => out.push((
             Level::Info,
             EventKind::CommitterStarted,
-            Subject::node(&me.node),
+            Subject::node(me.node),
             format!("{} is the committer", me.node),
         )),
     }
     // Nodes.
     for (n, &(epoch, live)) in &new.nodes {
-        let subject = Subject::node(n);
+        let subject = Subject::node(*n);
         match old.nodes.get(n) {
             None | Some((_, false)) if live => out.push((
                 Level::Info,
@@ -343,7 +347,7 @@ pub fn diff(
             Some((_, true)) if !live => {
                 let released = state
                     .leases
-                    .get(&LeaseResource::node(n))
+                    .get(&LeaseResource::node(*n))
                     .is_some_and(|l| l.released && l.epoch == epoch);
                 if released {
                     out.push((
@@ -366,7 +370,7 @@ pub fn diff(
     }
     // Datasets whose node let go without saying so (its agent reports
     // clean starts and stops itself).
-    let live_nodes: BTreeSet<&String> = new
+    let live_nodes: BTreeSet<&NodeId> = new
         .nodes
         .iter()
         .filter(|(_, (_, live))| *live)
@@ -481,15 +485,15 @@ struct SinkState {
 /// [`EventSink::run`].
 #[derive(Clone)]
 pub struct EventSink {
-    node: String,
+    node: NodeId,
     state: Arc<parking_lot::Mutex<SinkState>>,
     wake: Arc<tokio::sync::Notify>,
 }
 
 impl EventSink {
-    pub fn new(node: &str) -> Self {
+    pub fn new(node: NodeId) -> Self {
         EventSink {
-            node: node.to_string(),
+            node,
             state: Arc::new(parking_lot::Mutex::new(SinkState {
                 queue: VecDeque::new(),
                 dropped: 0,
@@ -510,7 +514,7 @@ impl EventSink {
     ) {
         let e = NewEvent {
             ts_ms: crate::fs::now_ms(),
-            node: self.node.clone(),
+            node: self.node,
             level,
             kind,
             subject,
@@ -574,10 +578,10 @@ impl EventSink {
         if s.dropped > 0 {
             out.push(NewEvent {
                 ts_ms: crate::fs::now_ms(),
-                node: self.node.clone(),
+                node: self.node,
                 level: Level::Warn,
                 kind: EventKind::EventsDropped,
-                subject: Subject::node(&self.node),
+                subject: Subject::node(self.node),
                 message: format!(
                     "{} events from {} were dropped while no committer was reachable",
                     s.dropped, self.node

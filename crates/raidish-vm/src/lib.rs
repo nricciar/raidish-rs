@@ -8,7 +8,6 @@ pub(crate) use raidish_core::{btree, dataset, disk, fs, service_tree};
 pub(crate) use raidish_core::{test_util, vdev};
 pub(crate) use raidish_types::{api_types, types, vm_def};
 
-pub mod proc;
+pub use raidish_util::{proc, xml};
 pub mod vm;
 pub mod vm_store;
-pub mod xml;

@@ -5,10 +5,11 @@ edition = "2024"
 description = "The RAIDish node agent: places and runs volumes, services and VMs on each node; volume handoff and live migration."
 
 [dependencies]
+tracing = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 raidish-core = { workspace = true }
-raidish-auth = { workspace = true }
+raidish-auth = { workspace = true, features = ["http"] }
 raidish-vm = { workspace = true }
 raidish-cluster = { workspace = true }
 raidish-committer = { workspace = true }
@@ -26,7 +27,7 @@ tokio-rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
 [dev-dependencies]
 raidish-types = { workspace = true, features = ["testutil"] }
 raidish-core = { workspace = true, features = ["testutil"] }
-raidish-auth = { workspace = true, features = ["testutil"] }
+raidish-auth = { workspace = true, features = ["http", "testutil"] }
 raidish-cluster = { workspace = true, features = ["testutil"] }
 raidish-committer = { workspace = true, features = ["testutil"] }
 raidish-vm = { workspace = true, features = ["testutil"] }

@@ -3,7 +3,7 @@
 
 use crate::Agent;
 use crate::inode::{DatasetProps, Transport};
-use crate::types::DatasetName;
+use crate::types::{DatasetName, NodeId};
 use crate::vms::VmDemand;
 use crate::volume::VolumeInfo;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,10 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// MAINT-2) aren't chosen for it unless no other will do.
 pub fn place(
     props: &DatasetProps,
-    holder: Option<&str>,
-    live: &BTreeSet<String>,
-    avoid: &BTreeSet<String>,
-) -> Option<String> {
+    holder: Option<NodeId>,
+    live: &BTreeSet<NodeId>,
+    avoid: &BTreeSet<NodeId>,
+) -> Option<NodeId> {
     props.automount?;
     place_on(props, holder, live, avoid)
 }
@@ -29,11 +29,11 @@ pub fn place(
 /// first live one (not in `avoid`, if any is).
 pub fn place_attached(
     props: &DatasetProps,
-    holder: Option<&str>,
-    live: &BTreeSet<String>,
-    attached: &[String],
-    avoid: &BTreeSet<String>,
-) -> Option<String> {
+    holder: Option<NodeId>,
+    live: &BTreeSet<NodeId>,
+    attached: &[NodeId],
+    avoid: &BTreeSet<NodeId>,
+) -> Option<NodeId> {
     if attached.is_empty() {
         return place(props, holder, live, avoid);
     }
@@ -41,23 +41,23 @@ pub fn place_attached(
     if !props.enabled {
         return None;
     }
-    let ok = |n: &str| live.contains(n) && attached.iter().any(|a| a == n);
-    if let Some(m) = &props.move_to
+    let ok = |n: NodeId| live.contains(&n) && attached.contains(&n);
+    if let Some(m) = props.move_to
         && ok(m)
-        && !avoid.contains(m)
+        && !avoid.contains(&m)
     {
-        return Some(m.clone());
+        return Some(m);
     }
     if let Some(h) = holder
         && ok(h)
     {
-        return Some(h.to_string());
+        return Some(h);
     }
     attached
         .iter()
         .find(|n| live.contains(*n) && !avoid.contains(*n))
         .or_else(|| attached.iter().find(|n| live.contains(*n)))
-        .cloned()
+        .copied()
 }
 
 /// Which of the `live` nodes should run a dataset (enabled, by its node
@@ -67,56 +67,53 @@ pub fn place_attached(
 /// is it moved (`move_to`) to one.
 pub fn place_on(
     props: &DatasetProps,
-    holder: Option<&str>,
-    live: &BTreeSet<String>,
-    avoid: &BTreeSet<String>,
-) -> Option<String> {
+    holder: Option<NodeId>,
+    live: &BTreeSet<NodeId>,
+    avoid: &BTreeSet<NodeId>,
+) -> Option<NodeId> {
     if !props.enabled {
         return None;
     }
-    let allowed = |n: &str| props.nodes.is_empty() || props.nodes.iter().any(|x| x == n);
-    if let Some(m) = &props.move_to
-        && live.contains(m)
+    let allowed = |n: NodeId| props.nodes.is_empty() || props.nodes.contains(&n);
+    if let Some(m) = props.move_to
+        && live.contains(&m)
         && allowed(m)
-        && !avoid.contains(m)
+        && !avoid.contains(&m)
     {
-        return Some(m.clone());
+        return Some(m);
     }
     if let Some(h) = holder
-        && live.contains(h)
+        && live.contains(&h)
         && allowed(h)
     {
-        return Some(h.to_string());
+        return Some(h);
     }
-    let first = |ok: &dyn Fn(&str) -> bool| {
+    let first = |ok: &dyn Fn(NodeId) -> bool| {
         if props.nodes.is_empty() {
             // Any node: the lowest (node-2 before node-10).
-            live.iter()
-                .filter(|n| ok(n))
-                .min_by_key(|n| (n.len(), n.as_str()))
-                .cloned()
+            live.iter().copied().find(|n| ok(*n))
         } else {
             props
                 .nodes
                 .iter()
-                .find(|n| live.contains(*n) && ok(n))
-                .cloned()
+                .copied()
+                .find(|n| live.contains(n) && ok(*n))
         }
     };
-    first(&|n| !avoid.contains(n)).or_else(|| first(&|_| true))
+    first(&|n| !avoid.contains(&n)).or_else(|| first(&|_| true))
 }
 
 /// Where one tick wants each volume, from one look at the cluster state.
 #[derive(Clone)]
 pub(crate) struct Placement {
     /// This node.
-    pub(crate) me: String,
-    pub(crate) state: crate::cluster::state::ClusterState,
+    pub(crate) me: NodeId,
+    pub(crate) state: crate::cluster::state::ClusterStateView,
     pub(crate) now: u64,
     /// Nodes whose agents hold their `node/` lease.
-    pub(crate) live: BTreeSet<String>,
+    pub(crate) live: BTreeSet<NodeId>,
     /// Nodes in maintenance (MAINT-2): nothing new goes there.
-    pub(crate) avoid: BTreeSet<String>,
+    pub(crate) avoid: BTreeSet<NodeId>,
     /// Peer I/O is on: volumes can be proxied and handed over.
     pub(crate) peer_on: bool,
     pub(crate) volumes: BTreeMap<DatasetName, VolumeInfo>,
@@ -130,39 +127,29 @@ impl Placement {
     }
 
     /// The node whose lease on volume `name` is live, if any.
-    pub(crate) fn holder(&self, name: &DatasetName) -> Option<String> {
-        self.state.dataset_node(name, self.now).map(str::to_string)
+    pub(crate) fn holder(&self, name: &DatasetName) -> Option<NodeId> {
+        self.state.dataset_node(name, self.now)
     }
 
     /// The nodes volume `name` is attached to (only with peer I/O: without
     /// it there's no proxying, so no point).
-    pub(crate) fn attached(&self, name: &DatasetName) -> &[String] {
+    pub(crate) fn attached(&self, name: &DatasetName) -> &[NodeId] {
         match self.peer_on {
-            true => self
-                .state
-                .attached
-                .get(name.as_str())
-                .map_or(&[], |v| v.as_slice()),
+            true => self.state.attached.get(name).map_or(&[], |v| v.as_slice()),
             false => &[],
         }
     }
 
     /// The node volume `name` (with settings `own`) should run on.
-    pub(crate) fn target(&self, name: &DatasetName, own: &DatasetProps) -> Option<String> {
+    pub(crate) fn target(&self, name: &DatasetName, own: &DatasetProps) -> Option<NodeId> {
         if self.vm.migrating.contains(name) {
-            return Some(self.me.clone());
+            return Some(self.me);
         }
         let (props, holder) = match self.vm.place.get(name) {
-            Some((p, h)) => (p, h.clone()),
+            Some((p, h)) => (p, *h),
             None => (own, self.holder(name)),
         };
-        place_attached(
-            props,
-            holder.as_deref(),
-            &self.live,
-            self.attached(name),
-            &self.avoid,
-        )
+        place_attached(props, holder, &self.live, self.attached(name), &self.avoid)
     }
 
     /// How volume `name` (with settings `own`) is exported.
@@ -180,13 +167,13 @@ impl Agent {
     pub(crate) fn placement(&self, volumes: Vec<VolumeInfo>) -> Placement {
         let state = self.cluster.status().state;
         let now = crate::cluster::now_ms();
-        let live = state.live_nodes(now).map(|(n, _)| n.to_string()).collect();
-        let avoid = state.cordoned.keys().cloned().collect();
+        let live = state.live_nodes(now).map(|(n, _)| n).collect();
+        let avoid = state.cordoned.keys().copied().collect();
         let volumes: BTreeMap<DatasetName, VolumeInfo> =
             volumes.into_iter().map(|v| (v.name.clone(), v)).collect();
         let vm = self.vm_demand(&volumes, &state, now);
         Placement {
-            me: self.node.clone(),
+            me: self.node,
             state,
             now,
             live,
@@ -203,12 +190,12 @@ impl Agent {
 /// only to one not in `avoid` (cordoned). None: nowhere it may run.
 pub(crate) fn elsewhere(
     props: &DatasetProps,
-    attached: &[String],
-    me: &str,
-    live: &BTreeSet<String>,
-    avoid: &BTreeSet<String>,
-) -> Option<String> {
-    let others: BTreeSet<String> = live.iter().filter(|n| *n != me).cloned().collect();
+    attached: &[NodeId],
+    me: NodeId,
+    live: &BTreeSet<NodeId>,
+    avoid: &BTreeSet<NodeId>,
+) -> Option<NodeId> {
+    let others: BTreeSet<NodeId> = live.iter().filter(|n| **n != me).copied().collect();
     let props = DatasetProps {
         move_to: None,
         ..props.clone()
@@ -221,7 +208,7 @@ pub(crate) fn elsewhere(
 pub(crate) struct Drain {
     /// Volumes (a VM's anchor, for a VM's disks) to ask to move, and where:
     /// their `move_to` isn't set to anywhere that will take them yet.
-    pub(crate) moves: Vec<(DatasetName, String)>,
+    pub(crate) moves: Vec<(DatasetName, NodeId)>,
     /// Asked to move already, not gone yet.
     pub(crate) moving: Vec<DatasetName>,
     /// Written here with nowhere else to go (no other live node, not
@@ -246,8 +233,8 @@ pub(crate) fn plan_drain(
     here: &dyn crate::volumes::VolumeView,
     anchor_of: &BTreeMap<DatasetName, DatasetName>,
 ) -> Drain {
-    let open = |n: &str| n != p.me && p.live.contains(n) && !p.avoid.contains(n);
-    let others: BTreeSet<String> = p.live.iter().filter(|n| **n != p.me).cloned().collect();
+    let open = |n: NodeId| n != p.me && p.live.contains(&n) && !p.avoid.contains(&n);
+    let others: BTreeSet<NodeId> = p.live.iter().filter(|n| **n != p.me).copied().collect();
     let mut seen = BTreeSet::new();
     let mut d = Drain::default();
     for (name, _) in here.running() {
@@ -271,15 +258,14 @@ pub(crate) fn plan_drain(
         // allowed on, and attached to if it's attached anywhere): placement
         // will take it there. A `move_to` it may not go to is ignored by
         // placement, so it's asked again, to somewhere it may.
-        if let Some(m) = props.move_to.as_deref()
+        if let Some(m) = props.move_to
             && open(m)
-            && place_attached(&props, None, &others, p.attached(&key), &p.avoid).as_deref()
-                == Some(m)
+            && place_attached(&props, None, &others, p.attached(&key), &p.avoid) == Some(m)
         {
             d.moving.push(key);
             continue;
         }
-        match elsewhere(&props, p.attached(&key), &p.me, &p.live, &p.avoid) {
+        match elsewhere(&props, p.attached(&key), p.me, &p.live, &p.avoid) {
             Some(to) => d.moves.push((key, to)),
             None => d.stuck.push(key),
         }

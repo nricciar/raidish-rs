@@ -129,7 +129,7 @@ fn host(f: &NodeFacts, v: &FactsView) -> Html {
     html! {
         <li>
             <div class="host-head">
-                <span class="mono">{ f.node.clone() }</span>
+                <span class="mono">{ f.node.name() }</span>
                 <span class="muted">{ f.host.hostname.clone() }</span>
                 <span class={classes!("tag", cls)}>{ tag }</span>
             </div>

@@ -38,8 +38,6 @@ pub mod snapshot;
 pub mod stripe;
 pub mod trace;
 pub mod tx;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod ui;
 pub mod vdev;
 pub mod volume;
 pub mod websocket;

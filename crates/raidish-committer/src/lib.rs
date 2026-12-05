@@ -23,7 +23,7 @@ pub mod object_lease;
 pub use crate::api_types::{CreateVolume, NewName, PropsSwap};
 use crate::cluster::lease::{HeldLease, LeaseClient};
 use crate::cluster::state::MetaslabGrant;
-use crate::cluster::state::{ClusterState, POOL, Response};
+use crate::cluster::state::{ClusterStateView, POOL, Response};
 use crate::cluster::{Cluster, LeaseOp, now_ms};
 use crate::dataset::{DatasetFormat, DatasetInfo};
 use crate::disk::PoolDevice;
@@ -34,13 +34,14 @@ use crate::send::StreamReport;
 use crate::snapshot::SnapshotInfo;
 use crate::types::DatasetName;
 use crate::types::ErrorKind;
-use crate::types::MetaslabIdx;
 use crate::types::{Epoch, Holder, HolderRole, Holding, LeaseRef, LeaseResource, Txg};
+use crate::types::{MetaslabIdx, NodeId};
 use crate::volume::VolumeInfo;
 use crate::writer::{
     CommitError, CommitSink, Committed, DatasetCommit, FsCommit, FsCommitted, LentMetaslab,
 };
 use async_trait::async_trait;
+pub use raidish_cluster::ClusterError;
 use raidish_core::role::CommitterFs;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -50,9 +51,9 @@ use std::time::Duration;
 /// Where the committer gets leases and the cluster's view from.
 #[async_trait]
 pub trait Authority: Send + Sync {
-    async fn propose(&self, op: LeaseOp) -> Result<Response, String>;
-    /// This node's applied cluster state.
-    fn state(&self) -> ClusterState;
+    async fn propose(&self, op: LeaseOp) -> Result<Response, ClusterError>;
+    /// This node's applied cluster state (without its secrets).
+    fn state(&self) -> ClusterStateView;
     /// The Raft leader's id.
     fn leader(&self) -> Option<crate::types::NodeId> {
         None
@@ -65,10 +66,10 @@ pub trait Authority: Send + Sync {
 
 #[async_trait]
 impl Authority for Cluster {
-    async fn propose(&self, op: LeaseOp) -> Result<Response, String> {
+    async fn propose(&self, op: LeaseOp) -> Result<Response, ClusterError> {
         self.lease(&op, false).await
     }
-    fn state(&self) -> ClusterState {
+    fn state(&self) -> ClusterStateView {
         self.status().state
     }
     fn leader(&self) -> Option<crate::types::NodeId> {
@@ -86,22 +87,22 @@ impl Authority for Cluster {
 /// A cluster state machine in memory (tests).
 #[cfg(any(test, feature = "testutil"))]
 #[derive(Default)]
-pub struct LocalAuthority(pub parking_lot::Mutex<ClusterState>);
+pub struct LocalAuthority(pub parking_lot::Mutex<crate::cluster::state::ClusterState>);
 
 #[cfg(any(test, feature = "testutil"))]
 #[async_trait]
 impl Authority for LocalAuthority {
-    async fn propose(&self, op: LeaseOp) -> Result<Response, String> {
+    async fn propose(&self, op: LeaseOp) -> Result<Response, ClusterError> {
         Ok(self.0.lock().apply(&op.stamp(now_ms())))
     }
-    fn state(&self) -> ClusterState {
-        self.0.lock().clone()
+    fn state(&self) -> ClusterStateView {
+        self.0.lock().view.clone()
     }
 }
 
 /// Is `resource` held by `holder`? See `check_lease`.
 fn check_held(
-    state: &ClusterState,
+    state: &ClusterStateView,
     resource: &LeaseResource,
     holder: &Holding,
 ) -> Result<(), CommitError> {
@@ -112,7 +113,7 @@ fn check_held(
 }
 
 /// Is `lease` live (whoever holds it)? See `check_lease`.
-fn check_live(state: &ClusterState, lease: &LeaseRef) -> Result<(), CommitError> {
+fn check_live(state: &ClusterStateView, lease: &LeaseRef) -> Result<(), CommitError> {
     if state.is_live(lease, now_ms()) {
         return Ok(());
     }
@@ -123,7 +124,7 @@ fn check_live(state: &ClusterState, lease: &LeaseRef) -> Result<(), CommitError>
 /// `Err(Refused)` if it never will be again (taken over, released),
 /// `Err(Retry)` if it's not visible or has lapsed but may still be renewed.
 pub fn check_lease(
-    state: &ClusterState,
+    state: &ClusterStateView,
     resource: &LeaseResource,
     owner: Option<&str>,
     epoch: Epoch,
@@ -167,14 +168,21 @@ pub fn describe_props(old: &DatasetProps, new: &DatasetProps) -> String {
     if new.move_to.is_some() && new.move_to != old.move_to {
         out.push(format!(
             "moving to {}",
-            new.move_to.as_deref().unwrap_or("")
+            new.move_to.map(|n| n.to_string()).unwrap_or_default()
         ));
     }
     if old.nodes != new.nodes {
         out.push(if new.nodes.is_empty() {
             "may run on any node".to_string()
         } else {
-            format!("nodes {}", new.nodes.join(", "))
+            format!(
+                "nodes {}",
+                new.nodes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         });
     }
     if old.automount != new.automount {
@@ -207,7 +215,7 @@ fn disk_label(d: usize, path: &str, me: &str) -> String {
     }
 }
 
-pub fn dataset_resource(name: &str) -> LeaseResource {
+pub fn dataset_resource(name: &DatasetName) -> LeaseResource {
     LeaseResource::dataset(name)
 }
 
@@ -219,7 +227,7 @@ pub fn object_resource(id: crate::disk::FileId) -> LeaseResource {
 /// May `c` change object `id`? With an `obj/<id>` lease: only if it's
 /// held. Without one: only if no one else holds it.
 fn object_lease_ok(
-    state: &ClusterState,
+    state: &ClusterStateView,
     c: &FsCommit,
     id: crate::disk::FileId,
 ) -> Result<(), CommitError> {
@@ -251,7 +259,7 @@ pub enum Orphan {
 /// metaslab may be taken back: its lease taken over (a newer epoch),
 /// released, or lapsed past the grace. As in `check_lease`, an older epoch
 /// in this view (or none at all) means the view lags, not that it's gone.
-pub fn writer_gone(state: &ClusterState, writer: &LeaseRef, now: u64) -> bool {
+pub fn writer_gone(state: &ClusterStateView, writer: &LeaseRef, now: u64) -> bool {
     match state.leases.get(&writer.resource) {
         Some(l) if l.epoch < writer.epoch => false,
         Some(l) if l.epoch > writer.epoch => true,
@@ -293,7 +301,7 @@ pub struct Committer<D: PoolDevice> {
     /// Its `pool` lease.
     pool: Holding,
     /// The node it runs on (for status).
-    node: String,
+    node: NodeId,
     /// Metaslab → its lend. The committer's own record is authoritative:
     /// this node's view of the cluster may not show a lend it just made yet.
     lends: parking_lot::Mutex<std::collections::HashMap<MetaslabIdx, Lend>>,
@@ -347,7 +355,7 @@ impl AdminHold {
     async fn release(mut self) {
         self.renew.abort();
         if let Err(e) = self.auth.propose(self.release_op()).await {
-            eprintln!("committer: releasing {}: {} (it lapses)", self.resource, e);
+            tracing::warn!("committer: releasing {}: {} (it lapses)", self.resource, e);
         }
         // Only now: dropped mid-release, `Drop` sends it (again: a
         // release of a released grant is harmless).
@@ -411,7 +419,8 @@ const RECLAIM_GRACE_MS: u64 = 3000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CommitterInfo {
-    pub node: String,
+    #[serde(with = "crate::types::node_name")]
+    pub node: NodeId,
     pub epoch: Epoch,
 }
 
@@ -423,7 +432,7 @@ impl<D: PoolDevice> Committer<D> {
         auth: Arc<dyn Authority>,
         owner: String,
         epoch: Epoch,
-        node: String,
+        node: NodeId,
     ) -> Self {
         fs.dev.pool().disks().fence().set_pool_epoch(epoch);
         let state = auth.state();
@@ -511,7 +520,7 @@ impl<D: PoolDevice> Committer<D> {
     ) {
         let e = NewEvent {
             ts_ms: now_ms(),
-            node: self.node.clone(),
+            node: self.node,
             level,
             kind,
             subject,
@@ -519,7 +528,7 @@ impl<D: PoolDevice> Committer<D> {
             by,
         };
         if let Err(err) = self.record(vec![e]).await {
-            eprintln!("committer: recording an event: {}", err);
+            tracing::warn!("committer: recording an event: {}", err);
         }
     }
 
@@ -534,7 +543,7 @@ impl<D: PoolDevice> Committer<D> {
         let state = self.auth.state();
         let now = now_ms();
         let me = Held {
-            node: self.node.clone(),
+            node: self.node,
             epoch: self.pool.epoch,
         };
         let new = crate::events::observe(&state, now, me, self.auth.leader());
@@ -560,7 +569,7 @@ impl<D: PoolDevice> Committer<D> {
             .into_iter()
             .map(|(level, kind, subject, message)| NewEvent {
                 ts_ms: now,
-                node: self.node.clone(),
+                node: self.node,
                 level,
                 kind,
                 subject,
@@ -589,7 +598,7 @@ impl<D: PoolDevice> Committer<D> {
             let before = last.as_ref().and_then(|l| l.get(d).copied());
             let name = match nodes.get(&d) {
                 Some(n) => format!("Disk {} ({})", d, n),
-                None => disk_label(d, pool.disks().disk(idx).path(), &self.node),
+                None => disk_label(d, pool.disks().disk(idx).path(), &self.node.name()),
             };
             match (before, online) {
                 (Some(true), false) | (None, false) => out.push((
@@ -613,7 +622,7 @@ impl<D: PoolDevice> Committer<D> {
 
     pub fn info(&self) -> CommitterInfo {
         CommitterInfo {
-            node: self.node.clone(),
+            node: self.node,
             epoch: self.pool.epoch,
         }
     }
@@ -763,7 +772,7 @@ impl<D: PoolDevice> Committer<D> {
                 if let Some(epoch) = applied {
                     return Ok(Some(epoch));
                 }
-                eprintln!("committer: metaslab {} wasn't lent after all: {}", idx, m);
+                tracing::info!("committer: metaslab {} wasn't lent after all: {}", idx, m);
                 Ok(None)
             }
             other => Err(CommitError::Retry(format!("lend in doubt: {:?}", other))),
@@ -912,7 +921,7 @@ impl<D: PoolDevice> Committer<D> {
         let leases_ok = || check_live(&self.auth.state(), &c.writer);
         leases_ok()?;
         // The `obj/<id>` leases, as of under the tx (a state taken then).
-        let state = parking_lot::Mutex::new(None::<ClusterState>);
+        let state = parking_lot::Mutex::new(None::<ClusterStateView>);
         self.fs
             .apply_fs_commit(
                 c,
@@ -992,7 +1001,7 @@ impl<D: PoolDevice> Committer<D> {
                 },
             };
             if let Err(e) = self.fs.replay_dataset_log(&name, &l).await {
-                eprintln!("committer: replaying the log of '{}': {}", name, e);
+                tracing::warn!("committer: replaying the log of '{}': {}", name, e);
             }
             // The log's holder is superseded either way (a failed replay is
             // retried next time as `Gone`); let the next node have it.
@@ -1002,7 +1011,7 @@ impl<D: PoolDevice> Committer<D> {
                     holder: Holding::new(self.replay_owner(), epoch),
                 };
                 if let Err(e) = self.auth.propose(op).await {
-                    eprintln!("committer: releasing {}: {}", resource, e);
+                    tracing::warn!("committer: releasing {}: {}", resource, e);
                 }
             }
         }
@@ -1025,7 +1034,7 @@ impl<D: PoolDevice> Committer<D> {
         let op = LeaseOp::Acquire {
             resource: resource.clone(),
             owner: self.replay_owner(),
-            holder: Holder::new(HolderRole::Replay, Some(&self.node))
+            holder: Holder::new(HolderRole::Replay, Some(self.node))
                 .with_detail(format!("{}'s intent log", l.writer.resource)),
             ttl_ms: crate::cluster::lease::LEASE_TTL.as_millis() as u64,
         };
@@ -1037,7 +1046,7 @@ impl<D: PoolDevice> Committer<D> {
             Ok(Response::Granted { epoch, .. }) if epoch > l.ds.epoch => Some(epoch),
             Ok(_) => None,
             Err(e) => {
-                eprintln!("committer: fencing {}: {}", resource, e);
+                tracing::warn!("committer: fencing {}: {}", resource, e);
                 None
             }
         }
@@ -1051,7 +1060,7 @@ impl<D: PoolDevice> Committer<D> {
         match self.fs.dataset_logs().await {
             Ok(logs) => !logs.iter().any(|(_, l)| l.writer == *writer),
             Err(e) => {
-                eprintln!("committer: reading the intent logs: {}; not reclaiming", e);
+                tracing::warn!("committer: reading the intent logs: {}; not reclaiming", e);
                 false
             }
         }
@@ -1092,13 +1101,26 @@ impl<D: PoolDevice> Committer<D> {
                 }
             };
             if gone && let Err(e) = self.take_back(&slot, idx, true).await {
-                eprintln!("committer: taking back metaslab {}: {}", idx, e);
+                tracing::warn!("committer: taking back metaslab {}: {}", idx, e);
             }
         }
     }
 
     pub async fn volumes(&self) -> Result<Vec<VolumeInfo>, FileSystemError> {
         self.fs.list_volumes().await
+    }
+
+    /// Every volume with its snapshots, in one go (H-32: the dashboard
+    /// asked for each volume's apart). One gone meanwhile has none.
+    pub async fn volumes_with_snapshots(
+        &self,
+    ) -> Result<Vec<(VolumeInfo, Vec<SnapshotInfo>)>, FileSystemError> {
+        let mut out = Vec::new();
+        for v in self.fs.list_volumes().await? {
+            let snaps = self.fs.list_snapshots(&v.name).await.unwrap_or_default();
+            out.push((v, snaps));
+        }
+        Ok(out)
     }
 
     pub async fn create_volume(
@@ -1142,7 +1164,7 @@ impl<D: PoolDevice> Committer<D> {
         let op = LeaseOp::Acquire {
             resource: resource.clone(),
             owner: owner.clone(),
-            holder: Holder::new(HolderRole::Committer, Some(&self.node)).with_detail(doing),
+            holder: Holder::new(HolderRole::Committer, Some(self.node)).with_detail(doing),
             ttl_ms: ttl.as_millis() as u64,
         };
         let epoch = match self.auth.propose(op).await {
@@ -1167,7 +1189,7 @@ impl<D: PoolDevice> Committer<D> {
                         ttl_ms: ttl.as_millis() as u64,
                     };
                     if let Ok(Response::Lost) = auth.propose(op).await {
-                        eprintln!("committer: lost {} during an admin op", resource);
+                        tracing::warn!("committer: lost {} during an admin op", resource);
                         return;
                     }
                 }
@@ -1512,7 +1534,7 @@ pub async fn run(
     cluster: Arc<Cluster>,
     access: PoolAccess,
     leases: LeaseClient,
-    node: String,
+    node: NodeId,
     events: crate::events::EventSink,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1527,7 +1549,7 @@ pub async fn run(
         let held = match HeldLease::acquire(
             leases.clone(),
             POOL,
-            Holder::new(HolderRole::Committer, Some(&node)),
+            Holder::new(HolderRole::Committer, Some(node)),
         )
         .await
         {
@@ -1546,7 +1568,7 @@ pub async fn run(
         let lost = Arc::new(AtomicBool::new(false));
         let flag = lost.clone();
         held.hold(move |msg| {
-            eprintln!("committer: {}; stepping down", msg);
+            tracing::info!("committer: {}; stepping down", msg);
             flag.store(true, Ordering::SeqCst);
         });
         let pool = access.open().await;
@@ -1555,7 +1577,7 @@ pub async fn run(
             Ok(fs) => Arc::new(fs),
             Err(e) => {
                 // Not formatted yet (or unreadable): let `format` have the lease.
-                eprintln!("committer: pool not available ({}); retrying", e);
+                tracing::warn!("committer: pool not available ({}); retrying", e);
                 held.release().await;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -1571,7 +1593,7 @@ pub async fn run(
         // have been granted through the leader, ahead of what this node
         // has applied (audit R2b).
         if let Err(e) = cluster.linearizable_state(Duration::from_secs(10)).await {
-            eprintln!(
+            tracing::warn!(
                 "committer: no linearizable read of the cluster ({}); retrying",
                 e
             );
@@ -1597,14 +1619,14 @@ pub async fn run(
                 cluster.clone(),
                 held.owner.clone(),
                 held.epoch,
-                node.clone(),
+                node,
             )
             .await,
         );
         if lost.load(Ordering::SeqCst) {
             continue;
         }
-        println!(
+        tracing::info!(
             "committer: this node commits the pool (epoch {})",
             held.epoch
         );
@@ -1618,7 +1640,7 @@ pub async fn run(
             if fenced_out() {
                 // A disk server refused our pool epoch: a newer committer
                 // has the pool, whatever our lease renewals say (audit R2a).
-                eprintln!("committer: a disk refused our pool epoch; stepping down");
+                tracing::warn!("committer: a disk refused our pool epoch; stepping down");
                 held.release().await;
                 break;
             }
@@ -1626,7 +1648,7 @@ pub async fn run(
                 // An uberblock write failed partway: this pool can't commit
                 // until it's reopened. The next term opens it afresh
                 // (structural triage I-2).
-                eprintln!("committer: an uberblock write failed partway; stepping down");
+                tracing::warn!("committer: an uberblock write failed partway; stepping down");
                 held.release().await;
                 break;
             }
@@ -1639,7 +1661,7 @@ pub async fn run(
             match committer.observe().await {
                 Ok(()) => observe_failing = false,
                 Err(e) if !observe_failing => {
-                    eprintln!("committer: activity log: {}", e);
+                    tracing::warn!("committer: activity log: {}", e);
                     observe_failing = true;
                 }
                 Err(_) => {}
@@ -1662,7 +1684,7 @@ pub async fn run(
             }
             monitor.abort();
             held.release().await;
-            println!("committer: stopped; the pool lease is given back");
+            tracing::info!("committer: stopped; the pool lease is given back");
             return;
         }
         // It holds the pool (and its disk connections) for as long as it

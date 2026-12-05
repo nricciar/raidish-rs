@@ -9,8 +9,9 @@
 //! proxy sends one line, `RAIDISH-VOL/1 <volume> <epoch>`, naming the lease
 //! epoch it believes the writer holds; the writer answers `OK <size>
 //! <from>` if it does (and serves the volume), else `ERR <why>` and hangs
-//! up. `<from>` is the epoch of the writer it took the volume over from in
-//! a clean handoff (0: none), see below. Then it's
+//! up. `<from>` is the epochs of the writers it descends from by clean
+//! handoffs, newest first, comma-separated (0: none; see
+//! [`DurabilityChain`] and below). Then it's
 //! the NBD transmission phase, exactly as an NBD client speaks it (see
 //! `crate::nbd::serve_requests`): concurrent requests matched by handle.
 //!
@@ -22,8 +23,8 @@
 //! A write the writer acknowledged lives in its memory until a flush (or
 //! its next commit). So the proxy remembers whether writes acknowledged
 //! under the writer's epoch are still unflushed, and when it next reaches
-//! a writer of another epoch, one that didn't take the volume over from
-//! that one in a clean handoff (which commits everything first), the next
+//! a writer of another epoch, one that doesn't descend from that one by
+//! clean handoffs (each commits everything first), the next
 //! FLUSH fails: those writes may be gone, and the flush must not say
 //! otherwise (audit A2).
 //!
@@ -79,10 +80,79 @@ pub struct PeerExport {
     pub size: u64,
     pub io: Arc<SwitchableIo>,
     pub session: ExportSession,
-    /// The epoch of the writer this one took the volume over from in a
-    /// clean handoff (`Epoch::NONE`: it didn't). Writes that one
-    /// acknowledged were all committed before the handoff.
-    pub from: Epoch,
+    /// The writers this one took the volume over from in clean handoffs
+    /// (empty: it didn't). Writes they acknowledged were all committed
+    /// before each handed it on.
+    pub from: DurabilityChain,
+}
+
+/// The writers a volume's writer descends from by clean handoffs (H-19):
+/// the epoch of the one it took the volume over from, that one's, and so
+/// on, newest first. Each clean handoff commits everything its writer
+/// acknowledged, so a proxy's unflushed writes acknowledged by any of them
+/// are durable. It keeps [`DurabilityChain::MAX`] hops: writes acknowledged
+/// further back, and never flushed, count as lost (which fails safe).
+///
+/// On the wire: the epochs, comma-separated; `0` for none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DurabilityChain(Vec<Epoch>);
+
+impl DurabilityChain {
+    /// Hops kept.
+    pub const MAX: usize = 8;
+
+    /// Taken over cleanly from the writer at `from`, itself descended
+    /// from `prior`.
+    pub fn after(from: Epoch, prior: &DurabilityChain) -> Self {
+        let mut chain = vec![from];
+        chain.extend(prior.0.iter().copied().filter(|e| *e != from));
+        chain.truncate(Self::MAX);
+        DurabilityChain(chain)
+    }
+
+    /// Whether writes the writer at `epoch` acknowledged were committed in
+    /// a clean handoff on the way here.
+    pub fn contains(&self, epoch: Epoch) -> bool {
+        epoch != Epoch::NONE && self.0.contains(&epoch)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn epochs(&self) -> &[Epoch] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for DurabilityChain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("0");
+        }
+        for (i, e) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{}", e)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for DurabilityChain {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let mut chain = Vec::new();
+        for e in s.split(',') {
+            let e: Epoch = e.parse().map_err(|_| format!("bad epoch in '{}'", s))?;
+            if e != Epoch::NONE && !chain.contains(&e) {
+                chain.push(e);
+            }
+        }
+        chain.truncate(Self::MAX);
+        Ok(DurabilityChain(chain))
+    }
 }
 
 /// A peer session's stream: TLS, ended if the peer is revoked.
@@ -131,7 +201,7 @@ pub async fn serve(
         let fences = fences.clone();
         async move {
             if let Err(e) = serve_conn(sock, tls, volumes, conns.as_deref(), &fences).await {
-                eprintln!("peer-io: {}: {}", peer, e);
+                tracing::warn!("peer-io: {}: {}", peer, e);
             }
         }
     })
@@ -261,7 +331,7 @@ impl Fences {
                 // done is the very race this prevents.
                 match tokio::time::timeout(CONNECT_TIMEOUT, old.busy.recv()).await {
                     Ok(_) => break, // nothing sends: every sender is gone
-                    Err(_) => eprintln!(
+                    Err(_) => tracing::info!(
                         "peer-io: '{}': {}'s new connection still waiting ({:?}) for \
                          requests on its previous one to finish",
                         volume,
@@ -337,10 +407,10 @@ type Reply = Result<Vec<u8>, u32>;
 
 /// One connection to the writer, shared by every request.
 struct Conn {
-    /// The writer's lease epoch, and the one it took the volume over from
-    /// cleanly (see `PeerExport::from`).
+    /// The writer's lease epoch, and the ones it descends from by clean
+    /// handoffs (see `PeerExport::from`).
     epoch: Epoch,
-    from: Epoch,
+    from: DurabilityChain,
     writer: Mutex<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
     /// Requests sent and not answered: handle → (read length, reply).
     pending: SyncMutex<HashMap<u64, (Option<u32>, oneshot::Sender<Reply>)>>,
@@ -388,7 +458,7 @@ struct Durability {
 
 impl Durability {
     fn from_lost(&self, c: &Conn) -> bool {
-        c.from != self.epoch
+        !c.from.contains(self.epoch)
     }
 }
 
@@ -467,9 +537,12 @@ impl PeerIo {
             .map_err(|e| format!("{}:{}: {}", addr, port, e))?;
         *slot = Some(c.clone());
         self.reached(&c);
-        println!(
+        tracing::info!(
             "peer-io: '{}' proxied to {}:{} (epoch {})",
-            self.volume, addr, port, epoch
+            self.volume,
+            addr,
+            port,
+            epoch
         );
         Ok(c)
     }
@@ -483,11 +556,13 @@ impl PeerIo {
             return;
         }
         if d.acked > d.flushed && d.from_lost(c) {
-            eprintln!(
+            tracing::warn!(
                 "peer-io: '{}': writes acknowledged at epoch {} were never flushed, and the \
                  writer now (epoch {}) didn't take over from that one cleanly: the next \
                  flush fails",
-                self.volume, d.epoch, c.epoch
+                self.volume,
+                d.epoch,
+                c.epoch
             );
             d.lost = true;
         }
@@ -511,16 +586,16 @@ impl PeerIo {
         self.durability.lock().lost
     }
 
-    /// Whether a clean handoff from the writer at `from` still owes a
-    /// failed flush (I-22): writes already known lost, or acknowledged by
-    /// some other writer and never flushed. An idle proxy never reconnected
-    /// after that writer went, so `reached` never judged them; `from` made
-    /// durable only what it acknowledged itself. (Whether `from` took over
-    /// cleanly from theirs is a hop further back than a proxy knows: count
-    /// them lost, which fails safe.) Ask once nothing is in flight.
-    pub fn owed_on_handoff(&self, from: Epoch) -> bool {
+    /// Whether a clean takeover, by a writer descended by clean handoffs
+    /// from the writers in `from`, still owes a failed flush (I-22):
+    /// writes already known lost, or acknowledged by a writer outside that
+    /// chain and never flushed. An idle proxy never reconnected after its
+    /// writer went, so `reached` never judged them; the chain made durable
+    /// only what its writers acknowledged (H-19: any number of clean hops
+    /// back, up to `DurabilityChain::MAX`). Ask once nothing is in flight.
+    pub fn owed_on_handoff(&self, from: &DurabilityChain) -> bool {
         let d = self.durability.lock();
-        d.lost || (d.epoch != from && d.acked > d.flushed)
+        d.lost || (!from.contains(d.epoch) && d.acked > d.flushed)
     }
 
     async fn connect(&self, addr: &str, port: u16, epoch: Epoch) -> Result<Arc<Conn>, String> {
@@ -538,7 +613,7 @@ impl PeerIo {
         let from = ok
             .split(' ')
             .nth(1)
-            .and_then(|f| f.parse::<Epoch>().ok())
+            .and_then(|f| f.parse::<DurabilityChain>().ok())
             .ok_or_else(|| format!("bad answer: {}", answer))?;
         let conn = Arc::new(Conn {
             epoch,
@@ -554,7 +629,7 @@ impl PeerIo {
             if let Err(e) = read_replies(rd, &c).await
                 && !c.dead.load(Ordering::SeqCst)
             {
-                eprintln!("peer-io: connection lost: {}", e);
+                tracing::warn!("peer-io: connection lost: {}", e);
             }
             c.kill();
         });
@@ -686,7 +761,7 @@ impl PeerIo {
                     .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
             {
-                eprintln!("peer-io: '{}': {}; retrying", self.volume, why);
+                tracing::warn!("peer-io: '{}': {}; retrying", self.volume, why);
             }
             if Instant::now() >= deadline {
                 return Err(FileSystemError::Unavailable(format!(

@@ -39,7 +39,7 @@ const READY_WAIT: Duration = Duration::from_secs(60);
 
 /// A live migration from this node, under way.
 pub(crate) struct Migration {
-    pub to: String,
+    pub to: crate::types::NodeId,
     pub volumes: Vec<DatasetName>,
     pub started: Instant,
     pub task: JoinHandle<Result<(), Failure>>,
@@ -68,7 +68,7 @@ impl From<crate::vm::VmError> for Failure {
 
 /// Migrated away: its volumes being handed to `to`.
 pub(crate) struct Migrated {
-    pub to: String,
+    pub to: crate::types::NodeId,
     pub volumes: Vec<DatasetName>,
     /// This node detached from them (so they're handed over).
     pub detached: bool,
@@ -76,7 +76,7 @@ pub(crate) struct Migrated {
 
 /// A live migration that failed, until where its guest runs is known.
 pub(crate) struct Unsettled {
-    pub to: String,
+    pub to: crate::types::NodeId,
     pub volumes: Vec<DatasetName>,
     pub why: String,
     /// It was said that B couldn't be asked (said once).
@@ -132,14 +132,14 @@ pub(crate) async fn runs_there(http: &reqwest::Client, url: &str, name: &str) ->
 pub(crate) async fn begin(
     leases: &LeaseClient,
     vm: &crate::types::VmName,
-    from: &str,
-    to: &str,
+    from: crate::types::NodeId,
+    to: crate::types::NodeId,
     volumes: &[DatasetName],
 ) -> Result<(), String> {
     recorded(leases.call(&LeaseOp::BeginMigration {
         vm: vm.clone(),
-        from: from.to_string(),
-        to: to.to_string(),
+        from,
+        to,
         volumes: volumes.to_vec(),
     }))
     .await
@@ -149,22 +149,24 @@ pub(crate) async fn begin(
 pub(crate) async fn end(
     leases: &LeaseClient,
     vm: &crate::types::VmName,
-    from: &str,
-    to: &str,
+    from: crate::types::NodeId,
+    to: crate::types::NodeId,
 ) -> Result<(), String> {
     recorded(leases.call(&LeaseOp::EndMigration {
         vm: vm.clone(),
-        from: from.to_string(),
-        to: to.to_string(),
+        from,
+        to,
     }))
     .await
 }
 
 /// A record op's answer: `Refused` is an error too.
 async fn recorded(
-    call: impl std::future::Future<Output = Result<crate::cluster::state::Response, String>>,
+    call: impl std::future::Future<
+        Output = Result<crate::cluster::state::Response, crate::cluster::ClusterError>,
+    >,
 ) -> Result<(), String> {
-    match call.await? {
+    match call.await.map_err(|e| e.to_string())? {
         crate::cluster::state::Response::Refused(why) => Err(why),
         _ => Ok(()),
     }
@@ -173,18 +175,19 @@ async fn recorded(
 /// Attach `volume` to `node` too, or (`on: false`) no longer.
 pub(crate) async fn attach(
     leases: &LeaseClient,
-    volume: &str,
-    node: &str,
+    volume: &DatasetName,
+    node: crate::types::NodeId,
     on: bool,
 ) -> Result<(), String> {
     leases
         .call(&LeaseOp::Attach {
-            volume: volume.to_string(),
-            node: node.to_string(),
+            volume: volume.clone(),
+            node,
             on,
         })
         .await
         .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Everything a migration needs, taken from the agent when it starts.
@@ -197,8 +200,8 @@ pub(crate) struct Job {
     pub host: String,
     pub name: crate::types::VmName,
     pub volumes: Vec<DatasetName>,
-    pub me: String,
-    pub to: String,
+    pub me: crate::types::NodeId,
+    pub to: crate::types::NodeId,
     pub virsh: Virsh,
     /// The domain's metadata here.
     pub meta: DomMeta,
@@ -220,10 +223,10 @@ impl Job {
         }
         // Its intent first, so it's finished even if this agent restarts
         // or is gone (`state::recovery`): ended once both are detached.
-        begin(&self.leases, &self.name, &self.me, &self.to, &self.volumes)
+        begin(&self.leases, &self.name, self.me, self.to, &self.volumes)
             .await
             .map_err(|e| format!("recording the migration: {}", e))?;
-        for node in [&self.me, &self.to] {
+        for node in [self.me, self.to] {
             for v in &self.volumes {
                 attach(&self.leases, v, node, true)
                     .await
@@ -251,24 +254,18 @@ impl Job {
             Ok(n) => n,
             Err(e) => {
                 let mut n = crate::vm_check::Needs::default();
-                eprintln!("agent: reading VM '{}': {}", self.name, e);
+                tracing::warn!("agent: reading VM '{}': {}", self.name, e);
                 n.virt_type = "kvm".into();
                 n
             }
         };
-        let me = self.facts.with_fresh_probe(&self.to).await;
+        let me = self.facts.with_fresh_probe(self.to).await;
         let target = match self.committer.node_facts().await {
             Ok(mut all) => all.remove(&self.to),
             Err(_) => None,
         };
         let live = ask_live(&self.http, &self.url, cpu_to_compare(&needs, me.as_ref())).await;
-        check(
-            &needs,
-            &self.to,
-            me.as_ref(),
-            target.as_ref(),
-            live.as_ref(),
-        )
+        check(&needs, self.to, me.as_ref(), target.as_ref(), live.as_ref())
     }
 
     /// B, once it exports every volume (proxied here).

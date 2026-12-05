@@ -166,7 +166,7 @@ where
     /// Serve connections from an already-bound listener.
     pub async fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
         ensure_sync_loop(&self.fs, "nbd");
-        println!(
+        tracing::info!(
             "NBD server listening on {} (exports: {})",
             listener.local_addr()?,
             self.exports.keys().join(", ")
@@ -176,7 +176,7 @@ where
             let exports = exports.clone();
             async move {
                 if let Err(e) = handle_client(stream, addr, exports).await {
-                    eprintln!("nbd: {}: {}", addr, e);
+                    tracing::warn!("nbd: {}: {}", addr, e);
                 }
             }
         })
@@ -276,7 +276,7 @@ fn refused(addr: std::net::SocketAddr, name: &str) {
             0 => String::new(),
             n => format!(" (and {} more times since last said)", n),
         };
-        eprintln!("nbd: {} asked for unknown export '{}'{}", addr, name, also);
+        tracing::warn!("nbd: {} asked for unknown export '{}'{}", addr, name, also);
     }
 }
 
@@ -434,7 +434,7 @@ async fn transmission_phase(
     export: &Export,
     session: ExportSession,
 ) -> std::io::Result<()> {
-    println!("nbd: {} attached to '{}'", addr, export.name);
+    tracing::info!("nbd: {} attached to '{}'", addr, export.name);
     let (reader, writer) = stream.into_split();
     let r = serve_requests(
         reader,
@@ -445,7 +445,7 @@ async fn transmission_phase(
         None,
     )
     .await;
-    println!("nbd: {} detached from '{}'", addr, export.name);
+    tracing::info!("nbd: {} detached from '{}'", addr, export.name);
     r
 }
 
@@ -493,7 +493,7 @@ where
                 while let Some(res) = tasks.join_next().await {
                     res.map_err(std::io::Error::other)??;
                 }
-                println!("nbd: export '{}' removed; closing client", name);
+                tracing::info!("nbd: export '{}' removed; closing client", name);
                 return Ok(());
             }
             _ = export_closed(&mut fenced) => {
@@ -510,9 +510,11 @@ where
         // WRITE_ZEROES can legitimately cover huge ranges (the kernel issues
         // discards up to ~4 GiB).
         if length > MAX_REQUEST_BYTES && matches!(cmd, NBD_CMD_READ | NBD_CMD_WRITE) {
-            eprintln!(
+            tracing::info!(
                 "nbd: rejecting cmd {} of {} bytes (max {})",
-                cmd, length, MAX_REQUEST_BYTES
+                cmd,
+                length,
+                MAX_REQUEST_BYTES
             );
             if cmd == NBD_CMD_WRITE {
                 // Can't skip the payload safely; drop the connection.
@@ -552,7 +554,7 @@ where
                             reply(&writer, handle, 0, &buf).await
                         }
                         Err(e) => {
-                            eprintln!("nbd: read {}+{}: {}", offset, length, e);
+                            tracing::warn!("nbd: read {}+{}: {}", offset, length, e);
                             reply(&writer, handle, EIO, &[]).await
                         }
                     }
@@ -576,7 +578,7 @@ where
                         Ok(n) if n == buf.len() => 0,
                         Ok(_) => EIO,
                         Err(e) => {
-                            eprintln!("nbd: write {}+{}: {}", offset, length, e);
+                            tracing::warn!("nbd: write {}+{}: {}", offset, length, e);
                             errno(&e)
                         }
                     };
@@ -591,7 +593,7 @@ where
                     let error = match r {
                         Ok(_) => 0,
                         Err(e) => {
-                            eprintln!("nbd: zero {}+{}: {}", offset, length, e);
+                            tracing::warn!("nbd: zero {}+{}: {}", offset, length, e);
                             errno(&e)
                         }
                     };
@@ -606,7 +608,7 @@ where
                     let error = match r {
                         Ok(()) => 0,
                         Err(e) => {
-                            eprintln!("nbd: flush: {}", e);
+                            tracing::warn!("nbd: flush: {}", e);
                             errno(&e)
                         }
                     };
@@ -618,12 +620,12 @@ where
                     res.map_err(std::io::Error::other)??;
                 }
                 if let Err(e) = io.sync().await {
-                    eprintln!("nbd: sync on disconnect: {}", e);
+                    tracing::warn!("nbd: sync on disconnect: {}", e);
                 }
                 return Ok(());
             }
             _ => {
-                eprintln!("nbd: unsupported command {}", cmd);
+                tracing::info!("nbd: unsupported command {}", cmd);
                 reply(&writer, handle, EINVAL, &[]).await?;
             }
         }
@@ -641,7 +643,7 @@ async fn stopped_by_fence(
 ) -> std::io::Result<()> {
     drop(busy);
     while tasks.join_next().await.is_some() {}
-    println!(
+    tracing::info!(
         "nbd: '{}': a newer connection from the same peer replaced this one",
         name
     );

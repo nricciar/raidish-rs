@@ -192,7 +192,7 @@ impl<D: PoolDevice + 'static, R: Mutable> Server<D, R> {
         let res = go.await;
         Ok(match res {
             Ok(()) => {
-                write_stateid(w, &Stateid::INVALID);
+                write_stateid(w, &Stateid::Invalid);
                 err::OK
             }
             Err(e) => e,

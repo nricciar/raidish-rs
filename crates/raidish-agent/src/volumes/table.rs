@@ -118,9 +118,10 @@ impl Export {
 pub(crate) struct Owned {
     pub lease: Arc<HeldLease>,
     pub lost: Lost,
-    /// Taken over in a clean handoff: the epoch of the writer it came from
-    /// (what peer proxies are told, see `PeerExport::from`).
-    pub handed_from: Option<Epoch>,
+    /// Taken over in clean handoffs: the epochs of the writers it came
+    /// from, newest first (empty: it wasn't; what peer proxies are told,
+    /// see `PeerExport::from`).
+    pub handed_from: crate::peer_io::DurabilityChain,
     pub export: Export,
     /// Its kernel device here.
     pub attach: Attach,
@@ -150,7 +151,7 @@ impl Proxied {
     pub async fn take_down(self, volume: &DatasetName) {
         self.retire();
         if let Err(e) = self.export.close().await {
-            eprintln!("agent: unexporting proxied '{}': {}", volume, e);
+            tracing::warn!("agent: unexporting proxied '{}': {}", volume, e);
         }
     }
 }
@@ -431,7 +432,7 @@ impl Volumes {
                 volume, vol.lease.epoch, epoch
             ));
         }
-        let from = vol.handed_from.unwrap_or(Epoch::NONE);
+        let from = vol.handed_from.clone();
         vol.export
             .peer_export()
             .map(|e| PeerExport { from, ..e })

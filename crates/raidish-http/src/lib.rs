@@ -63,14 +63,14 @@ pub(crate) use raidish_block::volume_io;
 pub mod volumes_api;
 
 #[cfg(test)]
-#[path = "tests/cluster_tests.rs"]
-mod cluster_tests;
-#[cfg(test)]
 #[path = "tests/disk_remote_tests.rs"]
 mod disk_remote_tests;
 #[cfg(test)]
 #[path = "tests/fault_tests.rs"]
 mod fault_tests;
+#[cfg(test)]
+#[path = "tests/fence_barrier_tests.rs"]
+mod fence_barrier_tests;
 #[cfg(test)]
 #[path = "tests/multinode_tests.rs"]
 mod multinode_tests;

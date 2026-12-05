@@ -54,7 +54,7 @@ async fn server(pool: &TestPool) -> S3 {
             port: None,
             created_ms: 1,
             owner: Some(Owner {
-                node: "n1".into(),
+                node: crate::types::NodeId::from_raw(1),
                 addr: "127.0.0.1".into(),
             }),
         },
@@ -587,7 +587,14 @@ async fn a_cancelled_delete_service_enables_it_again() {
         panic!("pool lease");
     };
     let committer = Arc::new(
-        crate::committer::Committer::new(fs.clone(), auth, "c".into(), epoch, "n0".into()).await,
+        crate::committer::Committer::new(
+            fs.clone(),
+            auth,
+            "c".into(),
+            epoch,
+            crate::types::NodeId::from_raw(0),
+        )
+        .await,
     );
     let slot: crate::committer::CommitterSlot =
         Arc::new(tokio::sync::RwLock::new(Some(committer.clone())));
@@ -601,7 +608,7 @@ async fn a_cancelled_delete_service_enables_it_again() {
             port: None,
             created_ms: 1,
             owner: Some(Owner {
-                node: "n1".into(),
+                node: crate::types::NodeId::from_raw(1),
                 addr: "127.0.0.1".into(),
             }),
         },

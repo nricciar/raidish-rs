@@ -5,27 +5,46 @@ edition = "2024"
 description = "RAIDish identity and transport: the cluster PKI, TLS, request authentication, HTTP serving (axum), the TCP accept loop."
 
 [features]
+default = ["http"]
 testutil = ["dep:tempfile", "raidish-types/testutil"]
+# Serving and calling HTTP: axum serving and extractors (`http::serve`,
+# `auth::Authed`, ...), reqwest/websocket clients (`tls::http_client`).
+# Without it, the crate is the PKI, TLS setup and connection tracking
+# alone (H-30), which is all the block exports need.
+http = [
+    "dep:axum",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http-body-util",
+    "dep:tower",
+    "dep:tokio-util",
+    "dep:futures-util",
+    "dep:serde_urlencoded",
+    "dep:reqwest",
+    "dep:tokio-tungstenite",
+]
 
 [dependencies]
+tracing = { workspace = true }
+raidish-util = { workspace = true }
 parking_lot = { workspace = true }
 raidish-types = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time", "io-util", "sync"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true }
-axum = { workspace = true, features = ["http1", "http2", "json", "ws", "tokio", "query"] }
-hyper = { workspace = true, features = ["server", "http1", "http2"] }
-hyper-util = { workspace = true, features = ["tokio", "server", "server-auto", "http1", "http2"] }
-http-body-util = { workspace = true }
-tower = { workspace = true, features = ["util"] }
-tokio-util = { workspace = true, features = ["io"] }
-futures-util = { workspace = true }
-serde_urlencoded = { workspace = true }
-reqwest = { workspace = true, features = ["json", "rustls-tls-manual-roots", "stream"] }
+axum = { workspace = true, features = ["http1", "http2", "json", "ws", "tokio", "query"], optional = true }
+hyper = { workspace = true, features = ["server", "http1", "http2"], optional = true }
+hyper-util = { workspace = true, features = ["tokio", "server", "server-auto", "http1", "http2"], optional = true }
+http-body-util = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+tokio-util = { workspace = true, features = ["io"], optional = true }
+futures-util = { workspace = true, optional = true }
+serde_urlencoded = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json", "rustls-tls-manual-roots", "stream"], optional = true }
 rustls = { workspace = true, features = ["std", "tls12", "ring", "logging"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
-tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
+tokio-tungstenite = { workspace = true, features = ["__rustls-tls"], optional = true }
 rcgen = { workspace = true, features = ["crypto", "pem", "ring", "x509-parser"] }
 x509-parser = { workspace = true }
 ring = { workspace = true }

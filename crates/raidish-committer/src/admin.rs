@@ -46,6 +46,10 @@ macro_rules! pool_admin {
 
 pool_admin! {
     async fn volumes(&self) -> Result<Vec<VolumeInfo>, CommitError>;
+    /// Every volume with its snapshots, in one call.
+    async fn volumes_with_snapshots(
+        &self,
+    ) -> Result<Vec<(VolumeInfo, Vec<SnapshotInfo>)>, CommitError>;
     async fn create_volume(&self, name: &DatasetName, size_bytes: u64) -> Result<(), CommitError>;
     async fn delete_volume(&self, name: &DatasetName) -> Result<(), CommitError>;
     async fn set_props(&self, name: &DatasetName, props: &DatasetProps) -> Result<(), CommitError>;
@@ -82,7 +86,7 @@ pool_admin! {
     /// `change`: refuse unless the stored one is that change.
     async fn delete_vm(&self, name: &VmName, change: Option<u64>) -> Result<(), CommitError>;
 
-    async fn node_facts(&self) -> Result<BTreeMap<String, NodeFacts>, CommitError>;
+    async fn node_facts(&self) -> Result<crate::api_types::NodesFacts, CommitError>;
     async fn put_node_facts(&self, facts: &NodeFacts) -> Result<(), CommitError>;
 
     async fn events(&self, q: &EventQuery) -> Result<EventPage, CommitError>;
@@ -188,6 +192,12 @@ impl<D: PoolDevice + 'static> LocalAdmin<D> {
 impl<D: PoolDevice + 'static> PoolAdmin for LocalAdmin<D> {
     async fn volumes(&self) -> Result<Vec<VolumeInfo>, CommitError> {
         Ok(self.committer.volumes().await?)
+    }
+
+    async fn volumes_with_snapshots(
+        &self,
+    ) -> Result<Vec<(VolumeInfo, Vec<SnapshotInfo>)>, CommitError> {
+        Ok(self.committer.volumes_with_snapshots().await?)
     }
 
     async fn create_volume(&self, name: &DatasetName, size_bytes: u64) -> Result<(), CommitError> {
@@ -335,8 +345,10 @@ impl<D: PoolDevice + 'static> PoolAdmin for LocalAdmin<D> {
         .await
     }
 
-    async fn node_facts(&self) -> Result<BTreeMap<String, NodeFacts>, CommitError> {
-        Ok(self.vm_store().await?.nodes().await?)
+    async fn node_facts(&self) -> Result<crate::api_types::NodesFacts, CommitError> {
+        Ok(crate::api_types::NodesFacts(
+            self.vm_store().await?.nodes().await?,
+        ))
     }
 
     async fn put_node_facts(&self, facts: &NodeFacts) -> Result<(), CommitError> {

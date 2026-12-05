@@ -26,7 +26,7 @@ use std::time::Duration;
 pub(crate) struct VmDemand {
     /// VM volumes, placed by their VM's anchor: its settings (exported
     /// over NBD for qemu, not attached to the host kernel) and its holder.
-    pub(crate) place: BTreeMap<DatasetName, (DatasetProps, Option<String>)>,
+    pub(crate) place: BTreeMap<DatasetName, (DatasetProps, Option<crate::types::NodeId>)>,
     /// Volumes of VMs migrating away from here: kept here until they're
     /// gone (see `migrate`), whatever their placement says.
     pub(crate) migrating: BTreeSet<DatasetName>,
@@ -61,7 +61,7 @@ impl VmDemand {
 pub(crate) fn anchor_here(p: &Placement, spec: &crate::vm::VmSpec) -> bool {
     spec.anchor().is_some_and(|n| {
         p.volume(n)
-            .is_some_and(|a| p.target(n, &a.props).as_deref() == Some(p.me.as_str()))
+            .is_some_and(|a| p.target(n, &a.props) == Some(p.me))
     })
 }
 
@@ -129,7 +129,7 @@ impl Agent {
     pub(crate) fn vm_demand(
         &self,
         volumes: &BTreeMap<DatasetName, VolumeInfo>,
-        state: &crate::cluster::state::ClusterState,
+        state: &crate::cluster::state::ClusterStateView,
         now: u64,
     ) -> VmDemand {
         let mut place = BTreeMap::new();
@@ -144,11 +144,9 @@ impl Agent {
                     automount: Some(Transport::Nbd),
                     ..anchor.props.clone()
                 };
-                let h = state.dataset_node(anchor_name, now).map(str::to_string);
+                let h = state.dataset_node(anchor_name, now);
                 for v in spec.volumes() {
-                    place
-                        .entry(v.clone())
-                        .or_insert_with(|| (props.clone(), h.clone()));
+                    place.entry(v.clone()).or_insert_with(|| (props.clone(), h));
                 }
             }
         }
@@ -194,7 +192,7 @@ impl Agent {
                 crate::vm::mark_conflicts(&mut specs);
                 self.vms.specs = specs;
             }
-            Err(e) => eprintln!("agent: reading VM definitions: {}", e),
+            Err(e) => tracing::warn!("agent: reading VM definitions: {}", e),
         }
     }
 
@@ -204,7 +202,7 @@ impl Agent {
         let listed = match &self.vm {
             Some(vm) if vm.ident().is_none() => Err("the pool's GUID isn't known yet".to_string()),
             Some(vm) => vm.virsh.list().await.map_err(|e| {
-                eprintln!("agent: {}", e);
+                tracing::warn!("agent: {}", e);
                 e.to_string()
             }),
             None => Ok(Vec::new()),
@@ -223,7 +221,7 @@ impl Agent {
                     Ok(Some(v)) => ours.push(v),
                     Ok(None) => {}
                     Err(e) => {
-                        eprintln!("agent: who owns domain '{}' is unknown: {}", d.name, e);
+                        tracing::warn!("agent: who owns domain '{}' is unknown: {}", d.name, e);
                         unknown.get_or_insert(format!("domain '{}': {}", d.name, e));
                     }
                 }
@@ -255,7 +253,7 @@ impl Agent {
             let move_to = specs
                 .get(vm)
                 .and_then(|s| p.volume(s.anchor()?))
-                .and_then(|a| a.props.move_to.as_deref());
+                .and_then(|a| a.props.move_to);
             s.cold_to = state::keep_cold_to(s.cold_to.take(), move_to);
             !s.idle()
         });
@@ -326,7 +324,7 @@ impl Agent {
             VmAction::Arrived(_) => self.arrived(vm, v).await,
             VmAction::DestroyOrphan(_) => {
                 if let Err(e) = vm.virsh.destroy(&name).await {
-                    eprintln!("agent: {}", e);
+                    tracing::warn!("agent: {}", e);
                 }
                 self.note(
                     Level::Warn,
@@ -342,7 +340,7 @@ impl Agent {
             VmAction::DetachLeaked(_, volumes) => {
                 for x in volumes {
                     let op = crate::cluster::LeaseOp::SetAttached {
-                        volume: x.to_string(),
+                        volume: x.clone(),
                         nodes: Vec::new(),
                     };
                     match self.leases.call(&op).await {
@@ -356,10 +354,10 @@ impl Agent {
                                 x,
                                 name,
                                 self.node,
-                                p.attached(&x).join(", ")
+                                crate::types::NodeId::join(p.attached(&x))
                             ),
                         ),
-                        Err(e) => eprintln!("agent: detaching '{}': {}", x, e),
+                        Err(e) => tracing::warn!("agent: detaching '{}': {}", x, e),
                     }
                 }
             }
@@ -372,7 +370,7 @@ impl Agent {
                 ..
             } => {
                 if let Some(to) = migrate_to
-                    && self.start_migration(vm, v, &to)
+                    && self.start_migration(vm, v, to)
                 {
                     return;
                 }
@@ -386,7 +384,7 @@ impl Agent {
                             format!("VM '{}' shutting down on {}", name, self.node),
                         );
                         if let Err(e) = vm.virsh.shutdown(&name).await {
-                            eprintln!("agent: {}", e);
+                            tracing::warn!("agent: {}", e);
                         }
                         self.vms.states.insert(
                             name,
@@ -407,7 +405,7 @@ impl Agent {
                             ),
                         );
                         if let Err(e) = vm.virsh.destroy(&name).await {
-                            eprintln!("agent: {}", e);
+                            tracing::warn!("agent: {}", e);
                         }
                     }
                     StopStep::Wait => {}
@@ -518,10 +516,11 @@ impl Agent {
         let doms = match vm.virsh.list().await {
             Ok(d) => d,
             Err(e) => {
-                eprintln!(
+                tracing::warn!(
                     "agent: the leases of {:?} are gone, but libvirt can't be asked what \
                      uses them: {}",
-                    volumes, e
+                    volumes,
+                    e
                 );
                 return;
             }
@@ -536,9 +535,11 @@ impl Agent {
                 Err(e) => match vm.exported_volumes_of(&d.name, volumes).await {
                     Ok(used) => !used.is_empty(),
                     Err(e2) => {
-                        eprintln!(
+                        tracing::warn!(
                             "agent: whether domain '{}' uses a lost volume is unknown: {}; {}",
-                            d.name, e, e2
+                            d.name,
+                            e,
+                            e2
                         );
                         false
                     }
@@ -550,14 +551,17 @@ impl Agent {
             self.note(
                 Level::Error,
                 EventKind::VmKilled,
-                Subject::vm(&d.name),
+                match d.name.parse::<crate::types::VmName>() {
+                    Ok(n) => Subject::vm(&n),
+                    Err(_) => Subject::node(self.node),
+                },
                 format!(
                     "VM '{}' was killed on {}: its volume lease was lost",
                     d.name, self.node
                 ),
             );
             if let Err(e) = vm.virsh.destroy(&d.name).await {
-                eprintln!("agent: {}", e);
+                tracing::warn!("agent: {}", e);
             }
             let name = d.name.as_str();
             if matches!(self.vms.states.get(name), Some(VmState::Stopping(_))) {
@@ -573,21 +577,20 @@ impl Agent {
         &mut self,
         vm: &Arc<crate::vm::VmRuntime>,
         v: &crate::vm::LocalVm,
-        to: &str,
+        to: crate::types::NodeId,
     ) -> bool {
         let name = &v.name;
         let Some(spec) = self.vms.specs.get(name) else {
             return false;
         };
-        let to = to.to_string();
         let peers = &self.cluster.members.peers;
-        let (Some(url), Some(host)) = (peer_url(peers, &to), peer_host(peers, &to)) else {
+        let (Some(url), Some(host)) = (peer_url(peers, to), peer_host(peers, to)) else {
             return false;
         };
         let http = match crate::tls::http_client(Some(Duration::from_secs(10))) {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("agent: migrating VM '{}': {}", name, e);
+                tracing::warn!("agent: migrating VM '{}': {}", name, e);
                 return false;
             }
         };
@@ -598,15 +601,15 @@ impl Agent {
             host,
             name: name.clone(),
             volumes: spec.volumes().to_vec(),
-            me: self.node.clone(),
-            to: to.clone(),
+            me: self.node,
+            to,
             virsh: vm.virsh.clone(),
             meta: v.meta.clone(),
             timeout: vm.migrate_timeout,
             facts: self.facts.clone(),
             committer: self.committer.clone(),
         };
-        println!("agent: moving VM '{}' to {} (live, if it can be)", name, to);
+        tracing::info!("agent: moving VM '{}' to {} (live, if it can be)", name, to);
         // Done, it pokes the loop: what follows (the volumes handed over,
         // or the VM moved cold) starts at once.
         let wake = self.wake().clone();
@@ -645,7 +648,7 @@ impl Agent {
             // A failure is noted once it's settled (`settle_failed`).
             match &result {
                 Ok(()) => {
-                    self.facts.note_migration(&m.to, &Ok(()));
+                    self.facts.note_migration(m.to, &Ok(()));
                     self.note(
                         Level::Info,
                         EventKind::VmMigrated,
@@ -688,8 +691,8 @@ impl Agent {
             if !m.detached {
                 let mut ok = true;
                 for v in &m.volumes {
-                    if let Err(e) = migrate::attach(&self.leases, v, &self.node, false).await {
-                        eprintln!("agent: detaching '{}' from {}: {}", v, self.node, e);
+                    if let Err(e) = migrate::attach(&self.leases, v, self.node, false).await {
+                        tracing::warn!("agent: detaching '{}' from {}: {}", v, self.node, e);
                         ok = false;
                     }
                 }
@@ -703,17 +706,17 @@ impl Agent {
             }
             let mut ok = true;
             for v in &m.volumes {
-                if let Err(e) = migrate::attach(&self.leases, v, &m.to, false).await {
-                    eprintln!("agent: detaching '{}' from {}: {}", v, m.to, e);
+                if let Err(e) = migrate::attach(&self.leases, v, m.to, false).await {
+                    tracing::warn!("agent: detaching '{}' from {}: {}", v, m.to, e);
                     ok = false;
                 }
             }
             // Detached from both: its record goes (tried again until it does).
             if ok {
-                match migrate::end(&self.leases, &name, &self.node, &m.to).await {
+                match migrate::end(&self.leases, &name, self.node, m.to).await {
                     Ok(()) => {}
                     Err(e) => {
-                        eprintln!("agent: ending VM '{}''s migration record: {}", name, e);
+                        tracing::warn!("agent: ending VM '{}''s migration record: {}", name, e);
                         ok = false;
                     }
                 }
@@ -766,7 +769,7 @@ impl Agent {
             }
             // B only matters if it isn't here.
             let there = if here == Some(false) {
-                self.ask_runs_there(&u.to, &name).await
+                self.ask_runs_there(u.to, &name).await
             } else {
                 None
             };
@@ -788,7 +791,7 @@ impl Agent {
                     }
                 }
                 migrate::Whereabouts::There => {
-                    self.facts.note_migration(&u.to, &Ok(()));
+                    self.facts.note_migration(u.to, &Ok(()));
                     let msg = match u.recovered {
                         true => format!(
                             "VM '{}' runs on {}: finishing its migration from {} ({})",
@@ -807,7 +810,7 @@ impl Agent {
                     } else {
                         "it runs nowhere".to_string()
                     };
-                    self.facts.note_migration(&u.to, &Err(u.why.clone()));
+                    self.facts.note_migration(u.to, &Err(u.why.clone()));
                     self.note(
                         Level::Warn,
                         EventKind::VmMigrateFailed,
@@ -819,9 +822,9 @@ impl Agent {
                     );
                     let mut ok = true;
                     for v in &u.volumes {
-                        for node in [u.to.as_str(), self.node.as_str()] {
+                        for node in [u.to, self.node] {
                             if let Err(e) = migrate::attach(&self.leases, v, node, false).await {
-                                eprintln!("agent: detaching '{}' from {}: {}", v, node, e);
+                                tracing::warn!("agent: detaching '{}' from {}: {}", v, node, e);
                                 ok = false;
                             }
                         }
@@ -829,10 +832,14 @@ impl Agent {
                     // Left recorded on failure: settled again once this
                     // VM's stop is over (`recover_migrations`).
                     if ok {
-                        match migrate::end(&self.leases, &name, &self.node, &u.to).await {
+                        match migrate::end(&self.leases, &name, self.node, u.to).await {
                             Ok(()) => {}
                             Err(e) => {
-                                eprintln!("agent: ending VM '{}''s migration record: {}", name, e)
+                                tracing::warn!(
+                                    "agent: ending VM '{}''s migration record: {}",
+                                    name,
+                                    e
+                                )
                             }
                         }
                     }
@@ -853,9 +860,10 @@ impl Agent {
     /// that's over must not be finished again. The read is made only when
     /// the view shows one to finish.
     pub(crate) async fn recover_migrations(&mut self, p: &Placement) {
-        let me = self.node.as_str();
+        let me = self.node;
         let states = &self.vms.states;
-        let to_finish = |s: &crate::cluster::state::ClusterState, live: &BTreeSet<String>| {
+        let to_finish = |s: &crate::cluster::state::ClusterStateView,
+                         live: &BTreeSet<crate::types::NodeId>| {
             s.migrations.iter().any(|(n, r)| {
                 state::recovery(r, me, live, states.contains_key(n)) != Recovery::Nothing
             })
@@ -870,26 +878,28 @@ impl Agent {
         {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("agent: reading the recorded migrations: {}", e);
+                tracing::warn!("agent: reading the recorded migrations: {}", e);
                 return;
             }
         };
         let now = crate::cluster::now_ms();
-        let live: BTreeSet<String> = fresh.live_nodes(now).map(|(n, _)| n.to_string()).collect();
+        let live: BTreeSet<crate::types::NodeId> = fresh.live_nodes(now).map(|(n, _)| n).collect();
         for (name, rec) in &fresh.migrations {
             let has_state = self.vms.states.contains_key(name);
-            match state::recovery(rec, &self.node, &live, has_state) {
+            match state::recovery(rec, self.node, &live, has_state) {
                 Recovery::Nothing => {}
                 Recovery::Resettle => {
-                    println!(
+                    tracing::info!(
                         "agent: VM '{}''s migration from {} to {} is recorded but runs nowhere \
                          here: settling it",
-                        name, rec.from, rec.to
+                        name,
+                        rec.from,
+                        rec.to
                     );
                     self.vms.states.insert(
                         name.clone(),
                         VmState::Unsettled(migrate::Unsettled {
-                            to: rec.to.clone(),
+                            to: rec.to,
                             volumes: rec.volumes.clone(),
                             why: format!("interrupted: the agent on {} restarted", self.node),
                             told: false,
@@ -900,28 +910,36 @@ impl Agent {
                 Recovery::StandIn => {
                     let step = state::stand_in_step(
                         rec,
-                        &self.node,
-                        |v| fresh.attached.get(v.as_str()).cloned().unwrap_or_default(),
-                        |v| fresh.dataset_node(v, now).map(str::to_string),
+                        self.node,
+                        |v| fresh.attached.get(v).cloned().unwrap_or_default(),
+                        |v| fresh.dataset_node(v, now),
                     );
                     match step {
                         StandInStep::Wait => {}
                         StandInStep::Detach(node, volumes) => {
                             for v in &volumes {
-                                match migrate::attach(&self.leases, v, &node, false).await {
-                                    Ok(()) => println!(
+                                match migrate::attach(&self.leases, v, node, false).await {
+                                    Ok(()) => tracing::info!(
                                         "agent: VM '{}''s migration from {} (gone): detached \
                                          '{}' from {}",
-                                        name, rec.from, v, node
+                                        name,
+                                        rec.from,
+                                        v,
+                                        node
                                     ),
                                     Err(e) => {
-                                        eprintln!("agent: detaching '{}' from {}: {}", v, node, e)
+                                        tracing::warn!(
+                                            "agent: detaching '{}' from {}: {}",
+                                            v,
+                                            node,
+                                            e
+                                        )
                                     }
                                 }
                             }
                         }
                         StandInStep::End => {
-                            match migrate::end(&self.leases, name, &rec.from, &rec.to).await {
+                            match migrate::end(&self.leases, name, rec.from, rec.to).await {
                                 Ok(()) => {
                                     self.note(
                                         Level::Warn,
@@ -934,9 +952,10 @@ impl Agent {
                                         ),
                                     );
                                 }
-                                Err(e) => eprintln!(
+                                Err(e) => tracing::warn!(
                                     "agent: ending VM '{}''s migration record: {}",
-                                    name, e
+                                    name,
+                                    e
                                 ),
                             }
                         }
@@ -949,7 +968,7 @@ impl Agent {
     /// Does `node` run VM `name`? None: it couldn't be asked.
     pub(crate) async fn ask_runs_there(
         &self,
-        node: &str,
+        node: crate::types::NodeId,
         name: &crate::types::VmName,
     ) -> Option<bool> {
         let url = peer_url(&self.cluster.members.peers, node)?;
@@ -966,7 +985,7 @@ impl Agent {
         };
         let meta = crate::vm::DomMeta {
             owner: crate::vm::DomOwner::Lease(owner),
-            node: self.node.clone(),
+            node: self.node.name(),
             ..v.meta.clone()
         };
         match vm.virsh.set_meta(name, &meta).await {
@@ -978,7 +997,7 @@ impl Agent {
                     format!("VM '{}' now runs on {} (migrated)", name, self.node),
                 );
             }
-            Err(e) => eprintln!("agent: taking migrated VM '{}' on: {}", name, e),
+            Err(e) => tracing::warn!("agent: taking migrated VM '{}' on: {}", name, e),
         }
     }
 }

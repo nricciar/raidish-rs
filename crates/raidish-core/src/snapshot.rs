@@ -188,16 +188,21 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             let unique = self
                 .unique_blocks(&d.tree, d.blksz as usize, prev, Some(&next))
                 .await?;
+            // A clone whose id no longer names a dataset is left out (`fsck`
+            // reports the broken link).
             let clones = match d.snap() {
                 Some(s) => s
                     .clones
                     .iter()
-                    .map(|c| names.get(c).cloned().unwrap_or_else(|| format!("#{}", c)))
+                    .filter_map(|c| names.get(c)?.parse::<DatasetName>().ok())
                     .collect(),
                 None => Vec::new(),
             };
+            let snap_name = r.name.parse().map_err(|e| {
+                FileSystemError::InvalidArgument(format!("snapshot '{}': {}", r.name, e))
+            })?;
             out.push(SnapshotInfo {
-                name: r.name.clone(),
+                name: snap_name,
                 txg: r.txg,
                 guid: r.guid,
                 created_ns: d.attrs.ctime_ns,

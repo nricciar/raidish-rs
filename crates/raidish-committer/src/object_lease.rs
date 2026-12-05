@@ -50,7 +50,7 @@ impl ObjectLeases for LeaseClient {
     ) -> Result<Box<dyn ObjectGuard>, String> {
         let held = Arc::new(HeldLease::acquire(self.clone(), resource, desc).await?);
         // If it's lost, the upload's commit is refused: nothing to do here.
-        held.hold(|m| eprintln!("object lease: {}", m));
+        held.hold(|m| tracing::info!("object lease: {}", m));
         Ok(Box::new(Held(held)))
     }
 }

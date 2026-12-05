@@ -340,9 +340,10 @@ impl MetaslabState {
             return;
         }
         if self.overlaps_released(start, len) {
-            eprintln!(
+            tracing::warn!(
                 "WARNING: abandoning already-free extent {{{}:{}}}",
-                start, len
+                start,
+                len
             );
             return;
         }
@@ -667,7 +668,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
         let ms_idx = match self.layout.metaslab_for_block(start) {
             Some(idx) => idx,
             None => {
-                eprintln!("WARNING: free of block {} outside any metaslab", start);
+                tracing::warn!("WARNING: free of block {} outside any metaslab", start);
                 return Ok(());
             }
         };
@@ -677,16 +678,19 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             .checked_add(len)
             .is_none_or(|end| end > ms.start_block + ms.block_count)
         {
-            eprintln!(
+            tracing::warn!(
                 "WARNING: free {{{}:{}}} crosses metaslab {} boundary",
-                start, len, ms_idx
+                start,
+                len,
+                ms_idx
             );
             return Ok(());
         }
         if ms.overlaps_released(start, len) {
-            eprintln!(
+            tracing::warn!(
                 "WARNING: attempted to free already-free extent {{{}:{}}}",
-                start, len
+                start,
+                len
             );
             return Ok(());
         }
@@ -981,7 +985,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
                 None => {
                     // Treat as fully allocated: leaking space is safe, double
                     // allocating it is not.
-                    eprintln!(
+                    tracing::warn!(
                         "WARNING: metaslab {} has no valid space map slot; treating as full",
                         ms_idx
                     );
@@ -1058,7 +1062,7 @@ impl<D: PoolDevice, R: Role> FileSystem<D, R> {
             let mut bytes = Vec::new();
             for (b, (_, payload, healed)) in picks.into_iter().enumerate() {
                 if let Some(block) = healed {
-                    eprintln!(
+                    tracing::warn!(
                         "space map: block {} was stale; rebuilt from parity",
                         lba + b as u64
                     );
